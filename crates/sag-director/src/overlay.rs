@@ -284,9 +284,11 @@ pub fn compute_entity_highlight(
     ledger: &[ChangeLedgerEntry],
     layers: &LayerVisibility,
 ) -> u32 {
-    let target_canonical = EntityId(entity_id).canonical();
+    let target_canonical = EntityId::upgrade_legacy_v1_raw(entity_id).canonical();
 
-    if selected_entity.is_some_and(|sel| EntityId(sel).canonical() == target_canonical) {
+    if selected_entity
+        .is_some_and(|sel| EntityId::upgrade_legacy_v1_raw(sel).canonical() == target_canonical)
+    {
         return HIGHLIGHT_SELECTED;
     }
 
@@ -299,7 +301,7 @@ pub fn compute_entity_highlight(
                 continue;
             }
             for rec in &entry.affected_entities {
-                if EntityId(rec.entity_id).canonical() == target_canonical {
+                if EntityId::upgrade_legacy_v1_raw(rec.entity_id).canonical() == target_canonical {
                     match rec.kind {
                         EntityChangeKind::Added => saw_unreviewed_added = true,
                         EntityChangeKind::Modified => saw_unreviewed_modified = true,

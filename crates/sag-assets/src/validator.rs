@@ -177,7 +177,7 @@ fn extract_gltf_mesh(
         let mut tri_indices = Vec::new();
         match primitive.mode() {
             gltf::mesh::Mode::Triangles => {
-                for chunk in raw_indices.chunks_exact(3) {
+                for chunk in raw_indices.as_chunks::<3>().0 {
                     tri_indices.extend_from_slice(chunk);
                 }
             }
@@ -231,7 +231,7 @@ fn extract_gltf_mesh(
         // Compute flat face normals if the glTF primitive omitted vertex normals.
         if !has_normals {
             let mut accum = vec![Vec3::ZERO; raw_positions.len()];
-            for tri in tri_indices.chunks_exact(3) {
+            for tri in tri_indices.as_chunks::<3>().0 {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                 if i0 < raw_positions.len()
                     && i1 < raw_positions.len()

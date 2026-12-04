@@ -25,7 +25,7 @@ director = ["dep:sag-director", "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "
 bus = ["dep:sag-bus"]
 wasm-plugins = ["dep:sag-plugins"]
 render = ["dep:sag-render", "dep:wgpu", "dep:winit"]
-shipping-static = ["render", "dep:player-dash"]
+shipping-static = ["render"]
 
 [dependencies]
 sag-kernel = { workspace = true }
@@ -57,4 +57,3 @@ egui = { workspace = true, optional = true }
 egui-wgpu = { workspace = true, optional = true }
 egui-winit = { workspace = true, optional = true }
 rfd = { version = "0.15", optional = true }
-player-dash = { package = "player_dash", path = "../../samples/arena_proving_ground/plugins/player_dash", optional = true }

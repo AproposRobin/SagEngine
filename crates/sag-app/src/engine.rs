@@ -9,7 +9,6 @@
 //!   standalone runtime with statically linked native plugins (`player_dash`) and zero
 //!   `sag-director`, `sag-bus`, or `wasmtime` dependencies.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -22,13 +21,19 @@ use sag_config::{ConfigStore, ConfigWatcher};
 #[cfg(not(feature = "bus"))]
 use sag_kernel::FixedClock;
 use sag_kernel::{
-    ExecutionStage, FrameArena, FramePerfDigest, SystemAccess, SystemDescriptor, SystemTiming,
-    TickDag, TickGroup,
+    ExecutionStage, FramePerfDigest, JobPool, PagedFrameArena, RollingProfiler, SystemAccess,
+    SystemDescriptor, TickDag, TickGroup,
 };
 use sag_sdk::{ACTION_DASH, ACTION_FIRE, ACTION_JUMP};
 #[cfg(not(feature = "bus"))]
 use sag_world::PhysicsWorld;
-use sag_world::{BodyKind, EntityId, LocalTransform, Velocity, World};
+use sag_world::{
+    ArchetypeChunk, BodyKind, DashState, EntityId, GlobalTransform, LocalTransform, PhysicsBody,
+    PlayerControlled, Velocity, World, WorldPos, COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM,
+    COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED, COMP_BIT_VELOCITY,
+    COMP_BIT_WORLD_POS, COMP_ID_DASH_STATE, COMP_ID_LOCAL_TRANSFORM, COMP_ID_PLAYER_CONTROLLED,
+    COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY,
+};
 use thiserror::Error;
 
 #[cfg(feature = "bus")]
@@ -46,7 +51,12 @@ use parking_lot::Mutex;
 use sag_plugins::{IncrementalWasmBuilder, PluginManager, PluginRuntimeMode};
 
 #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
-use sag_sdk::{EntityBatchRow, SagBatchPlugin};
+use sag_sdk::{
+    ConfigSlabEntry, EntityBatchRow, PluginConfigDecl, PluginManifestDto, RawColBorrow,
+    RawPluginCommand, SagBatchPlugin, SagPlugin, SagSystemCtx,
+};
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+use sag_world::{ColumnPatchPlan, ComponentId, ComponentSchema, FieldDescriptor, FieldKind};
 
 #[cfg(feature = "render")]
 use sag_assets::AssetKind;
@@ -56,7 +66,6 @@ use sag_render::{
     VolumeOverlayBox,
 };
 
-const FRAME_ARENA_CAPACITY: usize = 64 * 1024;
 const DEFAULT_GRAVITY: f32 = 22.0;
 const DEFAULT_MOVE_SPEED: f32 = 7.5;
 const DEFAULT_JUMP_HEIGHT: f32 = 1.6;
@@ -231,15 +240,7 @@ impl StandaloneRuntime {
         let mut physics = PhysicsWorld::new();
         physics.rebuild_from_world(&world);
 
-        for eid in world.entities() {
-            if let Some(meta) = world.get_semantic_meta(eid) {
-                if let Some(ref bp_id) = meta.blueprint_id {
-                    if blueprints.blueprint(bp_id).is_some() {
-                        let _ = blueprints.attach(eid, bp_id);
-                    }
-                }
-            }
-        }
+        sync_blueprint_attachments(&world, &mut blueprints);
 
         world.commit_snapshot();
 
@@ -274,8 +275,17 @@ impl StandaloneRuntime {
     }
 }
 
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+type StaticV2ExecFn = fn(usize, &mut SagSystemCtx<'_>, &mut [RawColBorrow]);
+
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+struct StaticV2PluginEntry {
+    manifest: PluginManifestDto,
+    exec_fn: StaticV2ExecFn,
+}
+
 /// Core Sagittarius simulation host coordinating ECS, physics, blueprints, plugins,
-/// hot-reload watchers, perf digests, and optional `sag-bus` IPC daemon.
+/// hot-reload watchers, 256-tick rolling perf digests, work-stealing `JobPool`, and optional `sag-bus` IPC daemon.
 pub struct EngineRunner {
     #[cfg(feature = "bus")]
     runtime: Arc<RwLock<ProjectRuntime>>,
@@ -285,6 +295,8 @@ pub struct EngineRunner {
     #[cfg(feature = "wasm-plugins")]
     plugin_manager: Arc<Mutex<PluginManager>>,
     #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+    static_v2_plugins: Vec<StaticV2PluginEntry>,
+    #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
     static_plugins: Vec<Box<dyn SagBatchPlugin>>,
 
     config_watcher: Option<ConfigWatcher>,
@@ -293,8 +305,9 @@ pub struct EngineRunner {
     #[cfg(feature = "bus")]
     daemon: Option<BusDaemon>,
 
-    frame_arena: FrameArena,
-    system_p99: BTreeMap<String, u64>,
+    job_pool: &'static JobPool,
+    frame_arena: PagedFrameArena,
+    profiler: RollingProfiler,
     tick_dag: Vec<ExecutionStage>,
 }
 
@@ -345,10 +358,6 @@ impl EngineRunner {
         #[cfg(feature = "wasm-plugins")]
         let plugin_manager = {
             let mut mgr = PluginManager::new(PluginRuntimeMode::WasmSandbox);
-            #[cfg(feature = "shipping-static")]
-            {
-                mgr.register_native(player_dash::create_plugin());
-            }
 
             // Auto-load any prebuilt `.wasm` modules for enabled_plugins in dev mode.
             #[cfg(feature = "bus")]
@@ -405,29 +414,62 @@ impl EngineRunner {
         };
 
         #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
-        let static_plugins: Vec<Box<dyn SagBatchPlugin>> = {
-            let plugin = player_dash::create_plugin();
-            tracing::info!(
-                plugin = %plugin.name(),
-                "Registered statically linked native plugin (shipping-static)"
-            );
-            vec![plugin]
-        };
+        let static_v2_plugins: Vec<StaticV2PluginEntry> = Vec::new();
+        #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+        let static_plugins: Vec<Box<dyn SagBatchPlugin>> = Vec::new();
 
         Ok(Self {
             runtime,
             #[cfg(feature = "wasm-plugins")]
             plugin_manager,
             #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+            static_v2_plugins,
+            #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
             static_plugins,
             config_watcher,
             asset_watcher,
             #[cfg(feature = "bus")]
             daemon: None,
-            frame_arena: FrameArena::with_capacity(FRAME_ARENA_CAPACITY),
-            system_p99: BTreeMap::new(),
+            job_pool: JobPool::global(),
+            frame_arena: PagedFrameArena::default(),
+            profiler: RollingProfiler::new(),
             tick_dag,
         })
+    }
+
+    /// Registers a stateless v2.0 [`SagPlugin`] (`SagColumnView` zero-copy `StaticNative` execution)
+    /// for stripped `shipping-static` builds.
+    #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+    pub fn register_static_sag_plugin<P: SagPlugin>(&mut self) {
+        let manifest = P::manifest();
+        #[cfg(feature = "bus")]
+        sync_static_manifest_into_world(&mut self.runtime.write().world, &manifest);
+        #[cfg(not(feature = "bus"))]
+        sync_static_manifest_into_world(&mut self.runtime.world, &manifest);
+
+        self.static_v2_plugins.retain(|e| e.manifest.plugin_name != manifest.plugin_name);
+        self.static_v2_plugins.push(StaticV2PluginEntry {
+            manifest,
+            exec_fn: P::exec_system,
+        });
+    }
+
+    /// Registers a legacy v1 [`SagBatchPlugin`] for stripped `shipping-static` builds.
+    #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+    pub fn register_static_batch_plugin(&mut self, plugin: Box<dyn SagBatchPlugin>) {
+        self.static_plugins.push(plugin);
+    }
+
+    /// Returns the shared work-stealing [`JobPool`].
+    #[inline]
+    pub fn job_pool(&self) -> &JobPool {
+        self.job_pool
+    }
+
+    /// Returns the 256-tick [`RollingProfiler`].
+    #[inline]
+    pub fn profiler(&self) -> &RollingProfiler {
+        &self.profiler
     }
 
     /// Returns the compiled canonical 8-stage execution schedule.
@@ -477,9 +519,10 @@ impl EngineRunner {
     pub fn step_fixed(&mut self, input: &InputFrame, dt: f32, commit_snapshot: bool) -> TickReport {
         let tick_start = Instant::now();
         self.frame_arena.reset();
+        self.job_pool.reset_worker_arenas();
 
-        // Reserve a small scratch marker in the frame arena to exercise per-tick arena usage.
-        let _ = self.frame_arena.try_alloc_bytes(256, 64);
+        // Reserve a small scratch marker in the paged frame arena to exercise per-tick arena usage.
+        let _ = self.frame_arena.alloc_bytes(256, 64);
 
         let mut systems = Vec::with_capacity(7);
 
@@ -515,8 +558,7 @@ impl EngineRunner {
             rt.physics.gravity = Vec3::new(0.0, -gravity, 0.0);
 
             let ingest_us = t0.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "bus_ingest",
                 TickGroup::BusIngest,
                 ingest_us,
@@ -529,8 +571,7 @@ impl EngineRunner {
             rt.clock.tick = current_tick;
             apply_player_input(&mut rt.world, &rt.configs, input, dt);
             let pre_us = t1.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "fixed_sim_pre",
                 TickGroup::FixedSimPre,
                 pre_us,
@@ -545,15 +586,14 @@ impl EngineRunner {
                 .tick_all(&mut rt.world, &rt.physics, &rt.configs, dt);
             bp_events_count = bp_events.len();
             let bp_us = t2.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "fixed_sim_blueprints",
                 TickGroup::FixedSimBlueprints,
                 bp_us,
                 2_000,
             ));
 
-            // Stage 4: FixedSimPlugins (WASM sandbox in dev, static native in shipping-static)
+            // Stage 4: FixedSimPlugins (WASM sandbox in dev, static native v2/v1 in shipping-static)
             let t3 = Instant::now();
             let mut action_bits = 0u32;
             if input.dash_pressed {
@@ -589,9 +629,17 @@ impl EngineRunner {
             }
             #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
             {
-                if self.static_plugins.is_empty() {
+                if self.static_v2_plugins.is_empty() && self.static_plugins.is_empty() {
                     apply_builtin_dash(&mut rt.world, &rt.configs, input, dt);
                 } else {
+                    run_static_v2_plugins(
+                        &self.static_v2_plugins,
+                        &mut rt.world,
+                        &rt.configs,
+                        action_bits,
+                        input.move_dir.to_array(),
+                        dt,
+                    );
                     run_static_plugins(
                         &mut self.static_plugins,
                         &mut rt.world,
@@ -608,8 +656,7 @@ impl EngineRunner {
                 apply_builtin_dash(&mut rt.world, &rt.configs, input, dt);
             }
             let plugin_us = t3.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "fixed_sim_plugins",
                 TickGroup::FixedSimPlugins,
                 plugin_us,
@@ -620,53 +667,59 @@ impl EngineRunner {
             let t4 = Instant::now();
             rt.physics.step(&mut rt.world, dt);
             keep_player_capsules_upright(&mut rt.world);
-            integrate_non_physics_velocities(&mut rt.world, dt);
+            integrate_non_physics_velocities(&mut rt.world, self.job_pool, dt);
             let phys_us = t4.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "fixed_sim_physics",
                 TickGroup::FixedSimPhysics,
                 phys_us,
                 2_500,
             ));
 
-            // Stage 6: HierarchySync (depth-bucketed LocalTransform -> GlobalTransform)
+            // Stage 6: HierarchySync (parallel depth-bucketed LocalTransform -> GlobalTransform)
             let t5 = Instant::now();
-            rt.world.sync_hierarchy();
+            rt.world.sync_hierarchy_with_pool(self.job_pool);
             let hier_us = t5.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "hierarchy_sync",
                 TickGroup::HierarchySync,
                 hier_us,
                 1_500,
             ));
 
-            // Stage 7: ReplicationAndObs (CoW snapshot commit + perf digest)
+            // Stage 7: ReplicationAndObs (CoW snapshot commit + parallel LtHash state_hash + rolling perf digest)
             let t6 = Instant::now();
-            if commit_snapshot {
-                rt.world.commit_snapshot();
-            }
+            state_hash = if commit_snapshot {
+                rt.world.commit_snapshot().state_hash
+            } else {
+                rt.world.state_hash_with_pool(self.job_pool)
+            };
             entity_count = rt.world.entity_count();
-            state_hash = rt.world.state_hash();
             let obs_us = t6.elapsed().as_micros() as u64;
-            systems.push(record_timing(
-                &mut self.system_p99,
+            systems.push(self.profiler.record_system(
                 "replication_and_obs",
                 TickGroup::ReplicationAndObs,
                 obs_us,
                 500,
             ));
 
+            let arena_hwm = self
+                .frame_arena
+                .high_water_mark()
+                .saturating_add(self.job_pool.worker_arena_high_water_bytes());
             let total_us = tick_start.elapsed().as_micros() as u64;
             rt.last_perf = FramePerfDigest {
                 tick: current_tick,
                 total_us,
-                arena_high_water_bytes: self.frame_arena.high_water_mark(),
+                arena_high_water_bytes: arena_hwm,
                 systems: systems.clone(),
             };
         }
 
+        let arena_hwm = self
+            .frame_arena
+            .high_water_mark()
+            .saturating_add(self.job_pool.worker_arena_high_water_bytes());
         let total_us = tick_start.elapsed().as_micros() as u64;
         TickReport {
             tick: current_tick,
@@ -674,7 +727,7 @@ impl EngineRunner {
             perf: FramePerfDigest {
                 tick: current_tick,
                 total_us,
-                arena_high_water_bytes: self.frame_arena.high_water_mark(),
+                arena_high_water_bytes: arena_hwm,
                 systems,
             },
             entity_count,
@@ -789,10 +842,15 @@ impl EngineRunner {
         }
         #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
         {
-            self.static_plugins
+            let mut names: Vec<String> = self
+                .static_v2_plugins
                 .iter()
-                .map(|p| p.name().to_string())
-                .collect()
+                .map(|p| p.manifest.plugin_name.clone())
+                .chain(self.static_plugins.iter().map(|p| p.name().to_string()))
+                .collect();
+            names.sort();
+            names.dedup();
+            names
         }
         #[cfg(all(not(feature = "wasm-plugins"), not(feature = "shipping-static")))]
         {
@@ -811,15 +869,32 @@ impl EngineRunner {
         #[cfg(not(feature = "bus"))]
         let (world, configs) = (&self.runtime.world, &self.runtime.configs);
 
-        for eid in world.entities() {
-            if world.get_player_controlled(eid).is_some() {
-                if let Some(dash) = world.get_dash_state(eid) {
-                    let params = resolve_entity_dash_config(world, eid, configs);
-                    return Some((dash.remaining_cd.max(0.0), params.cooldown));
+        let mut best: Option<(EntityId, f32)> = None;
+        for arch in world.archetypes() {
+            if !arch.has_component(COMP_ID_PLAYER_CONTROLLED)
+                || !arch.has_component(COMP_ID_DASH_STATE)
+            {
+                continue;
+            }
+            let Some(col_dash) = arch.column_layout(COMP_BIT_DASH_STATE) else {
+                continue;
+            };
+            for chunk in arch.chunks() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let dashes = chunk.column_slice::<DashState>(col_dash);
+                for (i, &eid) in chunk.entities.iter().enumerate() {
+                    if best.is_none_or(|(b_id, _)| eid < b_id) {
+                        best = Some((eid, dashes[i].remaining_cd));
+                    }
                 }
             }
         }
-        None
+        best.map(|(eid, rem)| {
+            let params = resolve_entity_dash_config(world, eid, configs);
+            (rem.max(0.0), params.cooldown)
+        })
     }
 
     /// Returns the primary `PlayerControlled` entity's world position and facing yaw (radians).
@@ -832,15 +907,32 @@ impl EngineRunner {
         #[cfg(not(feature = "bus"))]
         let world = &self.runtime.world;
 
-        for eid in world.entities() {
-            if world.get_player_controlled(eid).is_some() {
-                if let Some(tf) = world.get_local_transform(eid) {
-                    let (yaw, _, _) = tf.rotation.to_euler(glam::EulerRot::YXZ);
-                    return Some((tf.position, yaw));
+        let mut best: Option<(EntityId, LocalTransform)> = None;
+        for arch in world.archetypes() {
+            if !arch.has_component(COMP_ID_PLAYER_CONTROLLED)
+                || !arch.has_component(COMP_ID_LOCAL_TRANSFORM)
+            {
+                continue;
+            }
+            let Some(col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+                continue;
+            };
+            for chunk in arch.chunks() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let lts = chunk.column_slice::<LocalTransform>(col_lt);
+                for (i, &eid) in chunk.entities.iter().enumerate() {
+                    if best.is_none_or(|(b_id, _)| eid < b_id) {
+                        best = Some((eid, lts[i]));
+                    }
                 }
             }
         }
-        None
+        best.map(|(_, tf)| {
+            let [yaw_deg, _, _] = sag_kernel::math::quat_to_euler_yxz_deg(tf.rotation.to_array());
+            (tf.position, yaw_deg.to_radians())
+        })
     }
 
     /// Extracts a `RenderFrameInput` from either the live world or a CoW scrubbed tick snapshot,
@@ -1037,21 +1129,13 @@ fn compile_canonical_tick_dag() -> Vec<ExecutionStage> {
     TickDag::compile(&descriptors)
 }
 
-fn record_timing(
-    p99_map: &mut BTreeMap<String, u64>,
-    system_id: &str,
-    group: TickGroup,
-    last_us: u64,
-    budget_us: u64,
-) -> SystemTiming {
-    let entry = p99_map.entry(system_id.to_string()).or_insert(0);
-    if last_us > *entry {
-        *entry = last_us;
-    }
-    SystemTiming::new(system_id, group, last_us, *entry, budget_us)
+#[inline]
+fn normalize_vec3_det(v: Vec3) -> Option<Vec3> {
+    sag_kernel::math::vec3_normalize_det(v.to_array()).map(Vec3::from_array)
 }
 
-/// Applies WASD horizontal steering and Space jump to `PlayerControlled` entities.
+/// Applies WASD horizontal steering and Space jump to `PlayerControlled` entities
+/// directly over SoA columns using pure-Rust `sag_kernel::math` (`libm`) transcendentals.
 fn apply_player_input(world: &mut World, configs: &ConfigStore, input: &InputFrame, dt: f32) {
     let move_speed = configs
         .get_f32("movement", "move_speed")
@@ -1074,118 +1158,296 @@ fn apply_player_input(world: &mut World, configs: &ConfigStore, input: &InputFra
         .unwrap_or(DEFAULT_AIR_CONTROL);
 
     let horizontal_input = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
-    let has_move = horizontal_input.length_squared() > 1e-4;
-    let wish_dir = if has_move {
-        horizontal_input.normalize()
+    let wish_opt = (horizontal_input.length_squared() > 1e-4)
+        .then(|| normalize_vec3_det(horizontal_input))
+        .flatten();
+    let has_move = wish_opt.is_some();
+    let wish_dir = wish_opt.unwrap_or(Vec3::ZERO);
+    let wish_rot = if has_move {
+        let yaw = sag_kernel::math::atan2_f32(wish_dir.x, wish_dir.z);
+        Quat::from_array(sag_kernel::math::quat_from_axis_angle_det(
+            [0.0, 1.0, 0.0],
+            yaw,
+        ))
     } else {
-        Vec3::ZERO
+        Quat::IDENTITY
     };
+    let jump_vy = sag_kernel::math::sqrt_f32(2.0 * gravity * jump_height.max(0.1));
+    let tick = world.tick();
 
-    for eid in world.entities() {
-        let Some(&pc) = world.get_player_controlled(eid) else {
+    for arch in world.archetypes_mut() {
+        if !arch.has_component(COMP_ID_PLAYER_CONTROLLED) {
+            continue;
+        }
+        let Some(&col_pc) = arch.column_layout(COMP_BIT_PLAYER_CONTROLLED) else {
             continue;
         };
-        let dash_active = world
-            .get_dash_state(eid)
-            .map(|d| d.active_timer > 0.0)
-            .unwrap_or(false);
+        let col_dash = arch.column_layout(COMP_BIT_DASH_STATE).copied();
+        let col_vel = arch.column_layout(COMP_BIT_VELOCITY).copied();
+        let col_lt = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM).copied();
 
-        if let Some(vel) = world.get_velocity_mut(eid) {
-            if !dash_active {
-                let mut horiz = Vec3::new(vel.linear.x, 0.0, vel.linear.z);
-                if has_move {
-                    let target = wish_dir * move_speed;
-                    let accel = if pc.grounded {
-                        ground_accel
-                    } else {
-                        ground_accel * air_control
-                    };
-                    let delta = target - horiz;
-                    let max_step = accel * dt;
-                    if delta.length_squared() <= max_step * max_step {
-                        horiz = target;
-                    } else {
-                        horiz += delta.normalize() * max_step;
+        for chunk in arch.chunks_mut() {
+            let len = chunk.len as usize;
+            if len == 0 {
+                continue;
+            }
+            if let Some(c_vel) = col_vel {
+                chunk.mark_column_written(&c_vel, tick);
+            }
+            if has_move {
+                if let Some(c_lt) = col_lt {
+                    chunk.mark_column_written(&c_lt, tick);
+                }
+            }
+
+            if col_vel.is_some() || (has_move && col_lt.is_some()) {
+                let bytes = chunk.page.make_mut_bytes();
+                unsafe {
+                    let pcs = std::slice::from_raw_parts(
+                        bytes.as_ptr().add(col_pc.byte_offset) as *const PlayerControlled,
+                        len,
+                    );
+                    let dashes = col_dash.map(|c_d| {
+                        std::slice::from_raw_parts(
+                            bytes.as_ptr().add(c_d.byte_offset) as *const DashState,
+                            len,
+                        )
+                    });
+                    if let Some(c_vel) = col_vel {
+                        let vels = std::slice::from_raw_parts_mut(
+                            bytes.as_mut_ptr().add(c_vel.byte_offset) as *mut Velocity,
+                            len,
+                        );
+                        for i in 0..len {
+                            let pc = pcs[i];
+                            let dash_active =
+                                dashes.is_some_and(|ds| ds[i].active_timer > 0.0);
+                            if !dash_active {
+                                let mut horiz = Vec3::new(vels[i].linear.x, 0.0, vels[i].linear.z);
+                                if has_move {
+                                    let target = wish_dir * move_speed;
+                                    let accel = if pc.grounded {
+                                        ground_accel
+                                    } else {
+                                        ground_accel * air_control
+                                    };
+                                    let delta = target - horiz;
+                                    let max_step = accel * dt;
+                                    if delta.length_squared() <= max_step * max_step {
+                                        horiz = target;
+                                    } else if let Some(dir) = normalize_vec3_det(delta) {
+                                        horiz += dir * max_step;
+                                    }
+                                } else if pc.grounded {
+                                    let damping = (1.0 - ground_friction * dt).clamp(0.0, 1.0);
+                                    horiz *= damping;
+                                    if horiz.length_squared() < 1e-4 {
+                                        horiz = Vec3::ZERO;
+                                    }
+                                }
+                                vels[i].linear.x = horiz.x;
+                                vels[i].linear.z = horiz.z;
+                            }
+                            if input.jump_pressed && pc.grounded {
+                                vels[i].linear.y = jump_vy;
+                            }
+                            vels[i].angular = Vec3::ZERO;
+                        }
                     }
-                } else if pc.grounded {
-                    let damping = (1.0 - ground_friction * dt).clamp(0.0, 1.0);
-                    horiz *= damping;
-                    if horiz.length_squared() < 1e-4 {
-                        horiz = Vec3::ZERO;
+
+                    if has_move {
+                        if let Some(c_lt) = col_lt {
+                            let lts = std::slice::from_raw_parts_mut(
+                                bytes.as_mut_ptr().add(c_lt.byte_offset) as *mut LocalTransform,
+                                len,
+                            );
+                            for lt in lts {
+                                lt.rotation = wish_rot;
+                            }
+                        }
                     }
                 }
-                vel.linear.x = horiz.x;
-                vel.linear.z = horiz.z;
-            }
-
-            if input.jump_pressed && pc.grounded {
-                vel.linear.y = (2.0 * gravity * jump_height.max(0.1)).sqrt();
-            }
-            vel.angular = Vec3::ZERO;
-        }
-
-        if has_move {
-            if let Some(tf) = world.get_local_transform_mut(eid) {
-                let yaw = wish_dir.x.atan2(wish_dir.z);
-                tf.rotation = Quat::from_rotation_y(yaw);
             }
         }
     }
 }
 
-/// Prevents dynamic player capsules from tipping over after Rapier contact responses.
+/// Prevents dynamic player capsules from tipping over after Rapier contact responses
+/// using deterministic `sag_kernel::math` (`libm`) `EulerRot::YXZ` extraction.
 fn keep_player_capsules_upright(world: &mut World) {
-    for eid in world.entities() {
-        if world.get_player_controlled(eid).is_none() {
+    let tick = world.tick();
+    for arch in world.archetypes_mut() {
+        if !arch.has_component(COMP_ID_PLAYER_CONTROLLED) {
             continue;
         }
-        if let Some(tf) = world.get_local_transform_mut(eid) {
-            let (yaw, _, _) = tf.rotation.to_euler(glam::EulerRot::YXZ);
-            tf.rotation = Quat::from_rotation_y(yaw);
-        }
-        if let Some(vel) = world.get_velocity_mut(eid) {
-            vel.angular = Vec3::ZERO;
-        }
-    }
-}
-
-/// Integrates velocities for kinematic/projectile entities that do not carry a dynamic `PhysicsBody`.
-fn integrate_non_physics_velocities(world: &mut World, dt: f32) {
-    let mut updates = Vec::new();
-    for eid in world.entities() {
-        let is_dynamic = world
-            .get_physics_body(eid)
-            .map(|b| b.kind == BodyKind::Dynamic)
-            .unwrap_or(false);
-        if is_dynamic {
+        let col_lt = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM).copied();
+        let col_vel = arch.column_layout(COMP_BIT_VELOCITY).copied();
+        if col_lt.is_none() && col_vel.is_none() {
             continue;
         }
-        if let (Some(tf), Some(vel)) = (world.get_local_transform(eid), world.get_velocity(eid)) {
-            if vel.linear.length_squared() > 1e-10 {
-                updates.push((eid, tf.position + vel.linear * dt));
+        for chunk in arch.chunks_mut() {
+            if chunk.is_empty() {
+                continue;
             }
-        }
-    }
-    for (eid, new_pos) in updates {
-        if let Some(tf) = world.get_local_transform_mut(eid) {
-            tf.position = new_pos;
-        }
-    }
-}
-
-/// Ensures any entity whose `SemanticMeta` declares a known `blueprint_id` is attached to `BlueprintVm`.
-fn sync_blueprint_attachments(world: &World, blueprints: &mut BlueprintVm) {
-    for eid in world.entities() {
-        if blueprints.runtime(eid).is_some() {
-            continue;
-        }
-        if let Some(meta) = world.get_semantic_meta(eid) {
-            if let Some(ref bp_id) = meta.blueprint_id {
-                if blueprints.blueprint(bp_id).is_some() {
-                    let _ = blueprints.attach(eid, bp_id);
+            if let Some(c_lt) = col_lt {
+                let lts = chunk.column_slice_mut::<LocalTransform>(&c_lt, tick);
+                for tf in lts {
+                    let [yaw_deg, _, _] =
+                        sag_kernel::math::quat_to_euler_yxz_deg(tf.rotation.to_array());
+                    tf.rotation = Quat::from_array(sag_kernel::math::quat_from_euler_yxz_deg([
+                        yaw_deg, 0.0, 0.0,
+                    ]));
+                }
+            }
+            if let Some(c_vel) = col_vel {
+                let vels = chunk.column_slice_mut::<Velocity>(&c_vel, tick);
+                for vel in vels {
+                    vel.angular = Vec3::ZERO;
                 }
             }
         }
+    }
+}
+
+/// Integrates velocities for kinematic/projectile entities that do not carry a dynamic `PhysicsBody`
+/// across contiguous SoA chunks (parallelized via `pool` on multi-chunk archetypes).
+fn integrate_non_physics_velocities(world: &mut World, pool: &JobPool, dt: f32) {
+    let tick = world.tick();
+    for arch in world.archetypes_mut() {
+        if !arch.has_component(COMP_ID_LOCAL_TRANSFORM) || !arch.has_component(COMP_ID_VELOCITY) {
+            continue;
+        }
+        let Some(&col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+            continue;
+        };
+        let Some(&col_vel) = arch.column_layout(COMP_BIT_VELOCITY) else {
+            continue;
+        };
+        let col_pb = arch.column_layout(COMP_BIT_PHYSICS_BODY).copied();
+        let col_wp = arch.column_layout(COMP_BIT_WORLD_POS).copied();
+
+        pool.par_chunks_mut(
+            arch.chunks_mut(),
+            8,
+            |_worker, _start, sub_chunks: &mut [ArchetypeChunk]| {
+                for chunk in sub_chunks {
+                    let len = chunk.len as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let any_moving = {
+                        let vels = chunk.column_slice::<Velocity>(&col_vel);
+                        if let Some(c_pb) = col_pb {
+                            let pbs = chunk.column_slice::<PhysicsBody>(&c_pb);
+                            (0..len).any(|i| {
+                                pbs[i].kind != BodyKind::Dynamic
+                                    && vels[i].linear.length_squared() > 1e-10
+                            })
+                        } else {
+                            vels.iter().any(|v| v.linear.length_squared() > 1e-10)
+                        }
+                    };
+                    if !any_moving {
+                        continue;
+                    }
+
+                    chunk.mark_column_written(&col_lt, tick);
+                    if let Some(c_wp) = col_wp {
+                        chunk.mark_column_written(&c_wp, tick);
+                    }
+                    let bytes = chunk.page.make_mut_bytes();
+                    unsafe {
+                        let lts = std::slice::from_raw_parts_mut(
+                            bytes.as_mut_ptr().add(col_lt.byte_offset) as *mut LocalTransform,
+                            len,
+                        );
+                        let vels = std::slice::from_raw_parts(
+                            bytes.as_ptr().add(col_vel.byte_offset) as *const Velocity,
+                            len,
+                        );
+                        let pbs_opt = col_pb.map(|c_pb| {
+                            std::slice::from_raw_parts(
+                                bytes.as_ptr().add(c_pb.byte_offset) as *const PhysicsBody,
+                                len,
+                            )
+                        });
+                        if let Some(pbs) = pbs_opt {
+                            for i in 0..len {
+                                if pbs[i].kind != BodyKind::Dynamic
+                                    && vels[i].linear.length_squared() > 1e-10
+                                {
+                                    lts[i].position += vels[i].linear * dt;
+                                }
+                            }
+                        } else {
+                            for i in 0..len {
+                                if vels[i].linear.length_squared() > 1e-10 {
+                                    lts[i].position += vels[i].linear * dt;
+                                }
+                            }
+                        }
+
+                        if let Some(c_wp) = col_wp {
+                            let wps = std::slice::from_raw_parts_mut(
+                                bytes.as_mut_ptr().add(c_wp.byte_offset) as *mut WorldPos,
+                                len,
+                            );
+                            if let Some(pbs) = pbs_opt {
+                                for i in 0..len {
+                                    if pbs[i].kind != BodyKind::Dynamic
+                                        && vels[i].linear.length_squared() > 1e-10
+                                    {
+                                        wps[i] = wps[i].translate(vels[i].linear * dt);
+                                    }
+                                }
+                            } else {
+                                for i in 0..len {
+                                    if vels[i].linear.length_squared() > 1e-10 {
+                                        wps[i] = wps[i].translate(vels[i].linear * dt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// Ensures any entity whose `SemanticMeta` declares a known `blueprint_id` is attached to `BlueprintVm`
+/// by scanning only `COMP_ID_SEMANTIC_META` chunks (zero full-world `world.entities()` allocations!).
+fn sync_blueprint_attachments(world: &World, blueprints: &mut BlueprintVm) {
+    if blueprints.synced_timeline_epoch() != 0
+        && blueprints.synced_timeline_epoch() != world.timeline_epoch()
+    {
+        blueprints.sync_from_world(world);
+    }
+
+    let mut to_attach: Vec<(EntityId, String)> = Vec::new();
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_SEMANTIC_META) {
+            continue;
+        }
+        for chunk in arch.chunks() {
+            let Some(ref sems) = chunk.semantic else {
+                continue;
+            };
+            for (i, &eid) in chunk.entities.iter().enumerate() {
+                if blueprints.runtime(eid).is_some() || world.blueprint_runtimes().contains(eid) {
+                    continue;
+                }
+                if let Some(ref bp_id) = sems[i].blueprint_id {
+                    if blueprints.blueprint(bp_id).is_some() {
+                        to_attach.push((eid, bp_id.clone()));
+                    }
+                }
+            }
+        }
+    }
+    to_attach.sort_unstable_by_key(|&(eid, _)| eid);
+    for (eid, bp_id) in to_attach {
+        let _ = blueprints.attach(eid, &bp_id);
     }
 }
 
@@ -1285,17 +1547,24 @@ fn resolve_entity_dash_config(
 fn apply_builtin_dash(world: &mut World, configs: &ConfigStore, input: &InputFrame, dt: f32) {
     let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
     let move_horiz = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
-    let has_move_dir = move_horiz.is_finite() && move_horiz.length_squared() > 1e-4;
-    let wish_dir = if has_move_dir {
-        move_horiz.normalize()
-    } else {
-        Vec3::ZERO
-    };
+    let wish_opt = (move_horiz.is_finite() && move_horiz.length_squared() > 1e-4)
+        .then(|| normalize_vec3_det(move_horiz))
+        .flatten();
+    let has_move_dir = wish_opt.is_some();
+    let wish_dir = wish_opt.unwrap_or(Vec3::ZERO);
 
-    for eid in world.entities() {
-        if world.get_dash_state(eid).is_none() {
+    let mut dash_entities = Vec::new();
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_DASH_STATE) {
             continue;
         }
+        for chunk in arch.chunks() {
+            dash_entities.extend_from_slice(&chunk.entities);
+        }
+    }
+    dash_entities.sort_unstable();
+
+    for eid in dash_entities {
         let params = resolve_entity_dash_config(world, eid, configs);
 
         let (prev_active, new_remaining_cd, new_active) = {
@@ -1322,11 +1591,7 @@ fn apply_builtin_dash(world: &mut World, configs: &ConfigStore, input: &InputFra
             } else if let Some(tf) = world.get_local_transform(eid) {
                 let fwd = tf.rotation * Vec3::Z;
                 let fwd_horiz = Vec3::new(fwd.x, 0.0, fwd.z);
-                if fwd_horiz.length_squared() > 1e-4 {
-                    fwd_horiz.normalize()
-                } else {
-                    Vec3::Z
-                }
+                normalize_vec3_det(fwd_horiz).unwrap_or(Vec3::Z)
             } else {
                 Vec3::Z
             };
@@ -1347,7 +1612,364 @@ fn apply_builtin_dash(world: &mut World, configs: &ConfigStore, input: &InputFra
     }
 }
 
-/// Executes statically linked `SagBatchPlugin`s directly with zero `wasmtime` dependency.
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn map_static_field_ty(ty: &str) -> FieldKind {
+    match ty.trim() {
+        "bool" => FieldKind::Bool,
+        "i32" => FieldKind::I32,
+        "u32" => FieldKind::U32,
+        "u64" => FieldKind::U64,
+        "f32" | "f64" => FieldKind::F32,
+        "Vec2" | "Vec3" | "Vec4" | "[f32; 3]" => FieldKind::Vec3,
+        "Quat" | "[f32; 4]" => FieldKind::Quat,
+        other => FieldKind::Custom(other.into()),
+    }
+}
+
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn sync_static_manifest_into_world(world: &mut World, manifest: &PluginManifestDto) {
+    for decl in &manifest.components {
+        let fields = decl
+            .fields
+            .iter()
+            .map(|f| {
+                let mut fd = FieldDescriptor::new(
+                    f.name.clone(),
+                    map_static_field_ty(&f.ty),
+                    serde_json::Value::Null,
+                )
+                .with_binary_layout(f.byte_offset, f.byte_size, Vec::new());
+                if let Some(ref old_name) = f.renamed_from {
+                    fd = fd.with_renamed_from(old_name.clone());
+                }
+                fd
+            })
+            .collect();
+        let new_schema = ComponentSchema::new(decl.name.clone(), decl.version, fields);
+        let new_size = decl.byte_size as usize;
+        let new_align = (decl.byte_align as usize).max(1);
+        let f32_offs = sag_world::extract_f32_byte_offsets(
+            decl.fields
+                .iter()
+                .map(|f| (f.ty.as_str(), f.byte_offset, f.byte_size)),
+        );
+
+        let cid = if let Some(cid) = world.component_registry().id_by_name(&decl.name) {
+            if cid.0 >= sag_world::FIRST_DYNAMIC_COMPONENT_ID {
+                let old_size = world
+                    .component_registry()
+                    .get(cid)
+                    .map(|i| i.elem_size)
+                    .unwrap_or(new_size);
+                if let Some(old_schema) = world.schemas().get(&decl.name).cloned() {
+                    if old_schema.schema_hash() != new_schema.schema_hash() || old_size != new_size
+                    {
+                        let plan =
+                            ColumnPatchPlan::compile(&old_schema, &new_schema, old_size, new_size);
+                        let zeros = vec![0u8; new_size];
+                        world.migrate_component_column(cid, new_align, &zeros, &plan);
+                    }
+                }
+            }
+            cid
+        } else {
+            let zeros = vec![0u8; new_size];
+            world.register_raw_pod_component(&decl.name, new_size, new_align, Some(&zeros))
+        };
+
+        world.set_component_f32_byte_offsets(cid, &f32_offs);
+        world.schemas_mut().register(new_schema);
+    }
+}
+
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn build_static_config_slab(
+    configs: &ConfigStore,
+    decls: &[PluginConfigDecl],
+) -> (Vec<ConfigSlabEntry>, Vec<u8>) {
+    use sag_config::ConfigValue;
+
+    if decls.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut entries = Vec::with_capacity(decls.len());
+    let mut payload = Vec::new();
+
+    for decl in decls {
+        let file_part = decl
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&decl.path);
+        let stripped = file_part.strip_suffix(".ron").unwrap_or(file_part);
+        let stem = if stripped.is_empty() {
+            decl.name.as_str()
+        } else {
+            stripped
+        };
+
+        let baked_span = configs
+            .baked()
+            .handle_of(stem)
+            .or_else(|| configs.baked().handle_of(&decl.name))
+            .and_then(|h| configs.baked().slab_span(h))
+            .filter(|&(_, len)| len == decl.byte_size);
+        let doc_opt = configs.get_doc(stem).or_else(|| configs.get_doc(&decl.name));
+        if baked_span.is_none() && doc_opt.is_none() {
+            continue;
+        }
+
+        let aligned_off = (payload.len() + 15) & !15;
+        payload.resize(aligned_off + (decl.byte_size as usize), 0);
+        let struct_buf = &mut payload[aligned_off..aligned_off + (decl.byte_size as usize)];
+
+        if let Some((b_off, b_len)) = baked_span {
+            let raw_slab = configs.baked().as_wasm_slab();
+            if let Some(src) = raw_slab.get(b_off as usize..(b_off + b_len) as usize) {
+                struct_buf.copy_from_slice(src);
+            }
+        }
+
+        if let Some(doc) = doc_opt {
+            for f in &decl.fields {
+                let off = f.byte_offset as usize;
+                let sz = f.byte_size as usize;
+                if off + sz > struct_buf.len() {
+                    continue;
+                }
+                let direct_def = doc.fields.get(&f.name).or_else(|| {
+                    f.renamed_from
+                        .as_deref()
+                        .and_then(|old| doc.fields.get(old))
+                });
+                if let Some(def) = direct_def {
+                    match (&def.value, f.ty.trim(), sz) {
+                        (ConfigValue::Float(v), "f32", 4) => {
+                            struct_buf[off..off + 4].copy_from_slice(&(*v as f32).to_le_bytes());
+                        }
+                        (ConfigValue::Int(v), "f32", 4) => {
+                            struct_buf[off..off + 4].copy_from_slice(&(*v as f32).to_le_bytes());
+                        }
+                        (ConfigValue::Float(v), "f64", 8) => {
+                            struct_buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                        }
+                        (ConfigValue::Int(v), "i32", 4) => {
+                            struct_buf[off..off + 4].copy_from_slice(&(*v as i32).to_le_bytes());
+                        }
+                        (ConfigValue::Int(v), "u32", 4) => {
+                            struct_buf[off..off + 4].copy_from_slice(&(*v as u32).to_le_bytes());
+                        }
+                        (ConfigValue::Bool(b), "bool", 1) => {
+                            struct_buf[off] = u8::from(*b);
+                        }
+                        _ => {}
+                    }
+                } else if f.ty.trim() == "f32" && sz == 4 {
+                    let derived_f32 = match f.name.as_str() {
+                        "impulse_speed" => configs.get_f32(&doc.name, "impulse_speed").or_else(|| {
+                            let dist = configs.get_f32(&doc.name, "dash_distance")?;
+                            let dur = configs.get_f32(&doc.name, "dash_duration")?;
+                            (dur > 1e-4).then_some(dist / dur)
+                        }),
+                        "cooldown_sec" => configs
+                            .get_f32(&doc.name, "dash_cooldown")
+                            .or_else(|| configs.get_f32(&doc.name, "cooldown_sec")),
+                        "active_duration_sec" => configs.get_f32(&doc.name, "dash_duration"),
+                        _ => None,
+                    };
+                    if let Some(val) = derived_f32 {
+                        struct_buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        entries.push(ConfigSlabEntry {
+            name_hash: sag_sdk::fnv1a_u32(stem),
+            offset: aligned_off as u32,
+            byte_len: decl.byte_size,
+        });
+    }
+
+    (entries, payload)
+}
+
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn resolve_static_component_id(world: &World, raw_name: &str) -> Option<ComponentId> {
+    let mapped = match raw_name {
+        "InputState" => "PawnInputState",
+        "Transform" => "LocalTransform",
+        other => other,
+    };
+    world
+        .component_registry()
+        .id_by_name(mapped)
+        .or_else(|| world.component_registry().id_by_name(raw_name))
+}
+
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn inject_static_pawn_input(
+    world: &mut World,
+    sys_reads: &[String],
+    action_bits: u32,
+    move_dir: [f32; 3],
+) {
+    if !sys_reads
+        .iter()
+        .any(|r| r == "PawnInputState" || r == "InputState")
+    {
+        return;
+    }
+    let Some(inp_cid) = world.component_registry().id_by_name("PawnInputState") else {
+        return;
+    };
+
+    let mut missing = Vec::new();
+    for arch in world.archetypes() {
+        if arch.has_component(COMP_ID_PLAYER_CONTROLLED) && !arch.has_component(inp_cid) {
+            for chunk in arch.chunks() {
+                missing.extend_from_slice(&chunk.entities);
+            }
+        }
+    }
+    for eid in missing {
+        let _ = world.set_pawn_input(eid, sag_sdk::PawnInputState::default());
+    }
+
+    let tick = world.tick();
+    for arch in world.archetypes_mut() {
+        if !arch.has_component(inp_cid) {
+            continue;
+        }
+        let Some(&col) = arch.column_layout_by_id(inp_cid) else {
+            continue;
+        };
+        for chunk in arch.chunks_mut() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let slice = chunk.column_slice_mut::<sag_sdk::PawnInputState>(&col, tick);
+            for inp in slice {
+                inp.prev_action_bits = inp.action_bits;
+                inp.action_bits = action_bits;
+                inp.move_axis = move_dir;
+            }
+        }
+    }
+}
+
+/// Executes stateless v2.0 [`SagPlugin`]s directly over 64-byte-aligned `ChunkPage` slices (`StaticNative`).
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn run_static_v2_plugins(
+    plugins: &[StaticV2PluginEntry],
+    world: &mut World,
+    configs: &ConfigStore,
+    action_bits: u32,
+    move_dir: [f32; 3],
+    dt: f32,
+) {
+    if plugins.is_empty() {
+        return;
+    }
+    for entry in plugins {
+        sync_static_manifest_into_world(world, &entry.manifest);
+        let (cfg_entries, cfg_payload) =
+            build_static_config_slab(configs, &entry.manifest.configs);
+        let tick = world.tick();
+        let mut deferred_cmds = Vec::new();
+
+        for (sys_idx, sys) in entry.manifest.systems.iter().enumerate() {
+            inject_static_pawn_input(world, &sys.reads, action_bits, move_dir);
+
+            let mut sys_cols: Vec<(ComponentId, bool)> = Vec::new();
+            for r in &sys.reads {
+                if let Some(cid) = resolve_static_component_id(world, r) {
+                    sys_cols.push((cid, false));
+                }
+            }
+            for w in &sys.writes {
+                if let Some(cid) = resolve_static_component_id(world, w) {
+                    sys_cols.push((cid, true));
+                }
+            }
+            let excluded: Vec<ComponentId> = sys
+                .without
+                .iter()
+                .filter_map(|n| resolve_static_component_id(world, n))
+                .collect();
+            let required: Vec<ComponentId> = sys_cols.iter().map(|&(c, _)| c).collect();
+
+            for arch in world.archetypes_mut() {
+                if !arch.has_all_components(&required) || arch.has_any_component(&excluded) {
+                    continue;
+                }
+                let col_layouts: Vec<_> = sys_cols
+                    .iter()
+                    .map(|&(cid, writable)| (*arch.column_layout_by_id(cid).unwrap(), writable))
+                    .collect();
+                let any_writable = col_layouts.iter().any(|&(_, w)| w);
+
+                for chunk in arch.chunks_mut() {
+                    let row_count = chunk.len as usize;
+                    if row_count == 0 {
+                        continue;
+                    }
+                    let page_base_ptr: *mut u8 = if any_writable {
+                        chunk.page.make_mut_bytes().as_mut_ptr()
+                    } else {
+                        chunk.page.as_bytes().as_ptr() as *mut u8
+                    };
+
+                    let mut borrows: Vec<RawColBorrow> = col_layouts
+                        .iter()
+                        .map(|&(layout, writable)| RawColBorrow {
+                            ptr: unsafe { page_base_ptr.add(layout.byte_offset) },
+                            elem_size: layout.elem_size,
+                            byte_cap: row_count * layout.elem_size,
+                            writable,
+                            written: false,
+                        })
+                        .collect();
+
+                    let mut ctx = SagSystemCtx::new(
+                        row_count,
+                        dt,
+                        tick,
+                        0x5A61_77A2_u64,
+                        &cfg_entries,
+                        &cfg_payload,
+                    );
+                    (entry.exec_fn)(sys_idx, &mut ctx, &mut borrows);
+
+                    for ((layout, _), borrow) in col_layouts.iter().zip(borrows.iter()) {
+                        if borrow.written {
+                            chunk.mark_column_written(layout, tick);
+                        }
+                    }
+                    deferred_cmds.extend(ctx.take_commands());
+                }
+            }
+        }
+
+        for cmd in deferred_cmds {
+            match cmd.kind {
+                RawPluginCommand::KIND_DESPAWN => {
+                    world.despawn(EntityId(cmd.entity_raw));
+                }
+                RawPluginCommand::KIND_SPAWN_AT => {
+                    let e = world.spawn();
+                    let _ = world.set_local_transform(
+                        e,
+                        LocalTransform::from_position(Vec3::from_array(cmd.vec_xyz)),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Executes statically linked legacy `SagBatchPlugin`s directly with zero `wasmtime` dependency.
 #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
 fn run_static_plugins(
     plugins: &mut [Box<dyn SagBatchPlugin>],
@@ -1362,8 +1984,19 @@ fn run_static_plugins(
     }
 
     for plugin in plugins.iter_mut() {
-        let mut rows = Vec::new();
-        for eid in world.entities() {
+        let mut dash_entities = Vec::new();
+        for arch in world.archetypes() {
+            if !arch.has_component(COMP_ID_DASH_STATE) {
+                continue;
+            }
+            for chunk in arch.chunks() {
+                dash_entities.extend_from_slice(&chunk.entities);
+            }
+        }
+        dash_entities.sort_unstable();
+
+        let mut rows = Vec::with_capacity(dash_entities.len());
+        for eid in dash_entities {
             let Some(dash) = world.get_dash_state(eid) else {
                 continue;
             };
@@ -1461,7 +2094,7 @@ fn locate_prebuilt_wasm(project_root: &Path, plugin_name: &str) -> Option<PathBu
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Extracts a complete `RenderFrameInput` from `world` + `assets`.
+/// Extracts a complete `RenderFrameInput` from `world` + `assets` directly over `SemanticMeta` SoA chunks.
 #[cfg(feature = "render")]
 pub fn build_render_frame_from_world(
     world: &World,
@@ -1472,63 +2105,92 @@ pub fn build_render_frame_from_world(
     highlight_fn: impl Fn(EntityId) -> u32,
 ) -> RenderFrameInput {
     let mut instances = Vec::new();
-    let mut point_lights = Vec::new();
+    let mut raw_lights: Vec<(EntityId, PointLightInput)> = Vec::new();
 
-    for eid in world.entities() {
-        let Some(meta) = world.get_semantic_meta(eid) else {
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_SEMANTIC_META) {
             continue;
-        };
-        if meta.slot_id.is_empty() {
+        }
+        let col_gt = arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM);
+        let col_lt = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM);
+        if col_gt.is_none() && col_lt.is_none() {
             continue;
         }
 
-        // Skip non-3D slots (e.g. Audio SFX slots).
-        if let Some(slot) = assets.get_slot(&meta.slot_id) {
-            if slot.kind != AssetKind::Mesh3D {
+        for chunk in arch.chunks() {
+            if chunk.is_empty() {
                 continue;
             }
-            if assets.get_mesh(&meta.slot_id).is_none() {
-                let _ = assets.resolve_slot(&meta.slot_id);
-            }
-        } else {
-            continue;
-        }
+            let Some(ref sems) = chunk.semantic else {
+                continue;
+            };
+            let gts = col_gt.map(|c| chunk.column_slice::<GlobalTransform>(c));
+            let lts = col_lt.map(|c| chunk.column_slice::<LocalTransform>(c));
 
-        let model = if let Some(gt) = world.get_global_transform(eid) {
-            gt.matrix
-        } else if let Some(lt) = world.get_local_transform(eid) {
-            lt.to_matrix()
-        } else {
-            continue;
-        };
+            for (i, &eid) in chunk.entities.iter().enumerate() {
+                let meta = &sems[i];
+                if meta.slot_id.is_empty() {
+                    continue;
+                }
+                if let Some(slot) = assets.get_slot(&meta.slot_id) {
+                    if slot.kind != AssetKind::Mesh3D {
+                        continue;
+                    }
+                    if assets.get_mesh(&meta.slot_id).is_none() {
+                        let _ = assets.resolve_slot(&meta.slot_id);
+                    }
+                } else {
+                    continue;
+                }
 
-        let pos = model.w_axis.truncate();
-        // Add subtle atmospheric accent point lights for hazard & interactive landmarks.
-        if point_lights.len() < sag_render::MAX_POINT_LIGHTS {
-            if meta.role.eq_ignore_ascii_case("hazard") {
-                point_lights.push(PointLightInput {
-                    position: [pos.x, pos.y + 1.2, pos.z],
-                    radius: 9.0,
-                    color: [1.0, 0.48, 0.14],
-                    intensity: 4.5,
+                let model = if let Some(gt_slice) = gts {
+                    gt_slice[i].matrix
+                } else if let Some(lt_slice) = lts {
+                    lt_slice[i].to_matrix()
+                } else {
+                    continue;
+                };
+
+                let pos = model.w_axis.truncate();
+                if meta.role.eq_ignore_ascii_case("hazard") {
+                    raw_lights.push((
+                        eid,
+                        PointLightInput {
+                            position: [pos.x, pos.y + 1.2, pos.z],
+                            radius: 9.0,
+                            color: [1.0, 0.48, 0.14],
+                            intensity: 4.5,
+                        },
+                    ));
+                } else if meta.role.eq_ignore_ascii_case("interactive") {
+                    raw_lights.push((
+                        eid,
+                        PointLightInput {
+                            position: [pos.x, pos.y + 2.2, pos.z],
+                            radius: 10.0,
+                            color: [0.22, 0.85, 1.0],
+                            intensity: 3.5,
+                        },
+                    ));
+                }
+
+                instances.push(MeshInstanceInput {
+                    entity_id: eid.raw(),
+                    slot_id: meta.slot_id.clone(),
+                    model,
+                    highlight_mode: highlight_fn(eid),
                 });
-            } else if meta.role.eq_ignore_ascii_case("interactive") {
-                point_lights.push(PointLightInput {
-                    position: [pos.x, pos.y + 2.2, pos.z],
-                    radius: 10.0,
-                    color: [0.22, 0.85, 1.0],
-                    intensity: 3.5,
-                });
             }
         }
-
-        instances.push(MeshInstanceInput {
-            entity_id: eid.raw(),
-            slot_id: meta.slot_id.clone(),
-            model,
-            highlight_mode: highlight_fn(eid),
-        });
     }
+
+    instances.sort_unstable_by_key(|inst| inst.entity_id);
+    raw_lights.sort_unstable_by_key(|&(eid, _)| eid);
+    let point_lights = raw_lights
+        .into_iter()
+        .take(sag_render::MAX_POINT_LIGHTS)
+        .map(|(_, l)| l)
+        .collect();
 
     RenderFrameInput {
         camera,
@@ -1546,6 +2208,7 @@ pub fn build_render_frame_from_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use sag_config::{ConfigDocument, ConfigFieldDef, ConfigValue};
     use sag_world::{DashState, PlayerControlled, SemanticMeta};
 
@@ -1666,5 +2329,239 @@ mod tests {
         apply_builtin_dash(&mut world, &configs, &dash_input, 1.0 / 60.0);
         assert!((world.get_dash_state(eid).unwrap().remaining_cd - 2.0).abs() < 1e-4);
         assert!((world.get_velocity(eid).unwrap().linear.y - 3.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rolling_profiler_evicts_old_spike_after_256_ticks_and_libm_player_math_is_upright() {
+        let mut prof = RollingProfiler::new();
+        let first = prof.record_system("fixed_sim_pre", TickGroup::FixedSimPre, 50_000, 500);
+        assert_eq!(first.p99_us, 50_000);
+
+        for _ in 0..256 {
+            let _ = prof.record_system("fixed_sim_pre", TickGroup::FixedSimPre, 40, 500);
+        }
+        let after_window = prof.stats_for("fixed_sim_pre").unwrap();
+        assert_eq!(
+            after_window.p99_us, 40,
+            "256-tick RollingProfiler must age out stale spike instead of sticking at all-time max"
+        );
+
+        let mut world = World::new();
+        let player = world.spawn();
+        world
+            .set_local_transform(
+                player,
+                LocalTransform {
+                    position: Vec3::new(0.0, 1.0, 0.0),
+                    rotation: Quat::from_xyzw(0.35, 0.45, -0.25, 0.78).normalize(),
+                    scale: Vec3::ONE,
+                },
+            )
+            .unwrap();
+        world.set_velocity(player, Velocity::default()).unwrap();
+        world
+            .set_player_controlled(
+                player,
+                PlayerControlled {
+                    move_speed: 6.0,
+                    jump_force: 7.5,
+                    grounded: true,
+                },
+            )
+            .unwrap();
+
+        let configs = ConfigStore::new("configs");
+        apply_player_input(
+            &mut world,
+            &configs,
+            &InputFrame {
+                move_dir: Vec3::new(1.0, 0.0, 1.0),
+                jump_pressed: true,
+                ..InputFrame::default()
+            },
+            1.0 / 60.0,
+        );
+        let v = world.get_velocity(player).unwrap();
+        assert!(v.linear.y > 5.0);
+        assert!(v.linear.x > 0.0 && v.linear.z > 0.0);
+
+        // Tipped rotation should be restored strictly upright (pitch = 0, roll = 0) via libm YXZ
+        world.get_local_transform_mut(player).unwrap().rotation =
+            Quat::from_xyzw(0.4, 0.5, 0.2, 0.74).normalize();
+        keep_player_capsules_upright(&mut world);
+        let [_, pitch_deg, roll_deg] = sag_kernel::math::quat_to_euler_yxz_deg(
+            world.get_local_transform(player).unwrap().rotation.to_array(),
+        );
+        assert!(pitch_deg.abs() < 1e-3 && roll_deg.abs() < 1e-3);
+    }
+
+    #[test]
+    fn sync_blueprint_attachments_after_snapshot_restore_preserves_fsm_state() {
+        let bp_ron = r#"
+BlueprintDoc(
+    id: "bp/test_turret",
+    schema_version: 2,
+    target_archetype: "turret",
+    state_machine: StateMachineDef(
+        initial: "Idle",
+        states: {
+            "Idle": StateDef(
+                on_enter: [],
+                on_tick: [
+                    SenseRadius(tag: "Player", radius: 20.0, out: "target"),
+                    IfHas(var: "target", then: [Transition("Tracking")]),
+                ],
+                on_exit: [],
+            ),
+            "Tracking": StateDef(
+                on_enter: [SetBlackboardFloat(key: "locked_on", value: 1.0)],
+                on_tick: [],
+                on_exit: [],
+            ),
+        },
+    ),
+)
+"#;
+        let (doc, _) = sag_blueprints::validate_blueprint_ron(bp_ron).unwrap();
+        let mut blueprints = BlueprintVm::new();
+        blueprints.upsert_blueprint(doc);
+
+        let configs = ConfigStore::new("configs");
+        let physics = sag_world::PhysicsWorld::new();
+        let mut world = World::new();
+        world.set_tick(1);
+
+        let turret = world.spawn();
+        world
+            .set_local_transform(turret, LocalTransform::from_position(Vec3::ZERO))
+            .unwrap();
+        world
+            .set_semantic_meta(
+                turret,
+                SemanticMeta {
+                    name: "Turret".into(),
+                    role: "hazard".into(),
+                    slot_id: "slot://hazard/turret".into(),
+                    volume_id: None,
+                    blueprint_id: Some("bp/test_turret".into()),
+                    config_refs: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let player = world.spawn();
+        world.add_tag(player, "Player").unwrap();
+        world
+            .set_local_transform(player, LocalTransform::from_position(Vec3::new(0.0, 0.0, -5.0)))
+            .unwrap();
+
+        // Step 1: auto-attach & transition `turret` into `"Tracking"`, then save snapshot at tick 1.
+        sync_blueprint_attachments(&world, &mut blueprints);
+        let _ = blueprints.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert_eq!(blueprints.runtime(turret).unwrap().current_state, "Tracking");
+        world.commit_snapshot();
+
+        // Step 2: despawn `turret` at tick 2 and step so `blueprints.runtimes` evicts `turret`.
+        world.advance_tick();
+        assert!(world.despawn(turret));
+        sync_blueprint_attachments(&world, &mut blueprints);
+        let _ = blueprints.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert!(blueprints.runtime(turret).is_none());
+
+        // Step 3: rewind to tick 1 and run `sync_blueprint_attachments` + `tick_all`:
+        // `turret` MUST remain in `"Tracking"` (never overwritten back to `"Idle"`!).
+        world.restore_snapshot(1).unwrap();
+        sync_blueprint_attachments(&world, &mut blueprints);
+        let _ = blueprints.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert_eq!(
+            blueprints.runtime(turret).unwrap().current_state,
+            "Tracking"
+        );
+        assert_eq!(
+            blueprints.runtime(turret).unwrap().blackboard.get("locked_on").copied(),
+            Some(1.0)
+        );
+    }
+
+    #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+    #[test]
+    fn static_v2_sag_plugin_executes_directly_on_soa_columns() {
+        use sag_sdk::prelude::*;
+
+        #[sag_component(version = 1, replicate = "None")]
+        #[repr(C)]
+        #[derive(Copy, Default, PartialEq, Pod, Zeroable)]
+        struct BoostMeter {
+            pub charge: f32,
+        }
+
+        #[sag_system(group = "FixedSimPlugins", reads = [PawnInputState], writes = [BoostMeter])]
+        fn exec_boost(
+            ctx: &mut SagSystemCtx<'_>,
+            inputs: &[PawnInputState],
+            meters: &mut [BoostMeter],
+        ) {
+            for i in 0..ctx.len() {
+                if inputs[i].is_pressed(ACTION_DASH) {
+                    meters[i].charge += 2.5;
+                }
+            }
+        }
+
+        #[sag_plugin(name = "test_static_v2", version = "0.1.0")]
+        #[derive(Default)]
+        struct TestStaticPlugin;
+        impl SagPlugin for TestStaticPlugin {
+            fn manifest() -> PluginManifestDto {
+                PluginManifestDto {
+                    abi_version: sag_sdk::SAG_ABI_VERSION,
+                    plugin_name: "test_static_v2".to_string(),
+                    plugin_version: "0.1.0".to_string(),
+                    components: vec![PluginComponentDecl::of::<BoostMeter>()],
+                    configs: Vec::new(),
+                    systems: vec![PluginSystemDecl::from_dag(exec_boost_dag_descriptor())],
+                }
+            }
+
+            fn exec_system(
+                system_idx: usize,
+                ctx: &mut SagSystemCtx<'_>,
+                cols: &mut [RawColBorrow],
+            ) {
+                if system_idx == 0 {
+                    exec_boost_exec_columns(ctx, cols);
+                }
+            }
+        }
+
+        let mut world = World::new();
+        let entry = StaticV2PluginEntry {
+            manifest: TestStaticPlugin::manifest(),
+            exec_fn: TestStaticPlugin::exec_system,
+        };
+        sync_static_manifest_into_world(&mut world, &entry.manifest);
+        let boost_cid = world.component_registry().id_by_name("BoostMeter").unwrap();
+
+        let p = world.spawn();
+        world
+            .set_player_controlled(p, PlayerControlled::default())
+            .unwrap();
+        world
+            .set_pod_component(p, boost_cid, BoostMeter { charge: 1.0 })
+            .unwrap();
+
+        let configs = ConfigStore::new("configs");
+        run_static_v2_plugins(
+            &[entry],
+            &mut world,
+            &configs,
+            ACTION_DASH,
+            [0.0, 0.0, 1.0],
+            1.0 / 60.0,
+        );
+
+        let after: &BoostMeter =
+            sag_sdk::bytemuck::from_bytes(world.get_raw_pod_component(p, boost_cid).unwrap());
+        assert!((after.charge - 3.5).abs() < 1e-5);
     }
 }

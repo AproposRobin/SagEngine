@@ -1,56 +1,277 @@
-use crate::components::{
-    DashState, GlobalTransform, Health, LocalTransform, PhysicsBody, PlayerControlled,
-    SemanticMeta, Velocity, COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM, COMP_BIT_HEALTH,
-    COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED,
-    COMP_BIT_SEMANTIC_META, COMP_BIT_VELOCITY, COMP_SEMANTIC_META,
-};
-use crate::entity::EntityId;
+//! Dynamic `65,535`-Component SoA [`ArchetypeChunk`]s backed by 64B-aligned [`ChunkPage`]s
+//! from [`ChunkSlabAllocator`], `TableGraph` O(1) transitions, write-only deferred CoW
+//! ([`ChunkColRef`] / [`ChunkColMut`]), and lock-free cached `LtHash` Merkle digests (`TDD-004`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Fixed byte payload per SoA archetype chunk (16 KiB, 64-byte cache-line aligned).
-pub const CHUNK_BYTES: usize = 16_384;
+use sag_kernel::{
+    ChunkPage, ChunkSlabAllocator, LargeChunkPage, CHUNK_PAGE_BYTES, LARGE_CHUNK_PAGE_BYTES,
+};
+use smallvec::SmallVec;
+
+use crate::components::{
+    ComponentRegistry, SemanticMeta, COMP_ID_SEMANTIC_META,
+};
+use crate::entity::{ComponentId, EcsTableId, EntityId};
+
+/// Fixed byte payload per standard SoA archetype chunk (`16 KiB`, 64-byte cache-line aligned).
+pub const CHUNK_BYTES: usize = CHUNK_PAGE_BYTES;
 
 const CACHE_LINE_ALIGN: usize = 64;
 
-/// Metadata describing one fixed-size `Copy` component column inside a `RawSoaChunk`.
+/// Sorted, deduplicated set of `ComponentId(u16)`s defining an internal ECS table (`EcsTableId`).
+pub type TableSignature = SmallVec<[ComponentId; 16]>;
+
+/// Cached O(1) structural add/remove transition graph across ECS tables (`TDD-004` §3).
+#[derive(Clone, Debug, Default)]
+pub struct TableGraph {
+    pub add_edges: BTreeMap<(EcsTableId, ComponentId), EcsTableId>,
+    pub remove_edges: BTreeMap<(EcsTableId, ComponentId), EcsTableId>,
+}
+
+/// Metadata describing one fixed-size component column inside an [`ArchetypeChunk`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ColumnLayout {
+    pub component_id: ComponentId,
+    /// Legacy bit index (`component_id.0 as u8` when `< 64`, else `63`).
     pub bit_index: u8,
+    pub col_slot: u16,
     pub elem_size: usize,
     pub elem_align: usize,
     pub byte_offset: usize,
 }
 
-/// 64-byte aligned, reference-counted 16 KiB Structure-of-Arrays chunk.
+/// Backing 64-byte-aligned slab page (`16 KiB` standard, `64 KiB` wide-row when stride > 256 B).
 ///
-/// Wrapped in `Arc<RawSoaChunk>` inside [`ArchetypeStore`] so full-world snapshots perform
-/// O(chunks) ref-count bumps and only copy mutated chunks lazily via `Arc::make_mut`.
-#[repr(C, align(64))]
-#[derive(Clone, Debug)]
-pub struct RawSoaChunk {
-    /// 64-byte aligned byte storage holding SoA component columns.
-    /// Placed first in `#[repr(C, align(64))]` to guarantee 64-byte alignment of `data.as_ptr()`.
-    pub data: [u8; CHUNK_BYTES],
-    /// Number of active entities currently stored in this chunk (`<= capacity`).
-    pub len: u16,
-    /// Maximum number of entities that fit in this chunk for the archetype's column layout.
-    pub capacity: u16,
-    /// Bitmask of columns written since last clear (for replication & change-ledger).
-    pub dirty_mask: u64,
-    /// Canonical `EntityId` for each active row `[0..len]`.
-    pub entities: Vec<EntityId>,
+/// Uses `ManuallyDrop<Arc<...>>` so `Drop` returns uniquely-owned pages directly into
+/// [`ChunkSlabAllocator::global`] with zero `malloc`/`free` churn!
+#[derive(Debug)]
+pub enum SlabPageStorage {
+    Standard16K(std::mem::ManuallyDrop<Arc<ChunkPage>>),
+    Wide64K(std::mem::ManuallyDrop<Arc<LargeChunkPage>>),
 }
 
-impl RawSoaChunk {
-    /// Allocate an empty chunk with the given entity row capacity.
-    pub fn new(capacity: u16) -> Self {
+impl Clone for SlabPageStorage {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Standard16K(a) => Self::Standard16K(std::mem::ManuallyDrop::new(Arc::clone(a))),
+            Self::Wide64K(a) => Self::Wide64K(std::mem::ManuallyDrop::new(Arc::clone(a))),
+        }
+    }
+}
+
+impl SlabPageStorage {
+    pub fn alloc(use_wide: bool) -> Self {
+        let slab = ChunkSlabAllocator::global();
+        if use_wide {
+            Self::Wide64K(std::mem::ManuallyDrop::new(slab.alloc_64k()))
+        } else {
+            Self::Standard16K(std::mem::ManuallyDrop::new(slab.alloc_16k()))
+        }
+    }
+
+    #[inline]
+    pub fn byte_capacity(&self) -> usize {
+        match self {
+            Self::Standard16K(_) => CHUNK_PAGE_BYTES,
+            Self::Wide64K(_) => LARGE_CHUNK_PAGE_BYTES,
+        }
+    }
+
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Self::Standard16K(a) => Arc::strong_count(a) > 1,
+            Self::Wide64K(a) => Arc::strong_count(a) > 1,
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Standard16K(a) => &a.0,
+            Self::Wide64K(a) => &a.0,
+        }
+    }
+
+    /// Triggers Copy-on-Write (`Arc::get_mut` zero-atomic fast path + `ChunkSlabAllocator` CoW fork).
+    #[inline]
+    pub fn make_mut_bytes(&mut self) -> &mut [u8] {
+        match self {
+            Self::Standard16K(arc) => {
+                if Arc::get_mut(arc).is_none() {
+                    let mut fresh = ChunkSlabAllocator::global().alloc_16k();
+                    Arc::get_mut(&mut fresh)
+                        .expect("freshly allocated 16K slab page must be unique")
+                        .0
+                        .copy_from_slice(&arc.0);
+                    **arc = fresh;
+                }
+                &mut Arc::get_mut(arc).unwrap().0
+            }
+            Self::Wide64K(arc) => {
+                if Arc::get_mut(arc).is_none() {
+                    let mut fresh = ChunkSlabAllocator::global().alloc_64k();
+                    Arc::get_mut(&mut fresh)
+                        .expect("freshly allocated 64K slab page must be unique")
+                        .0
+                        .copy_from_slice(&arc.0);
+                    **arc = fresh;
+                }
+                &mut Arc::get_mut(arc).unwrap().0
+            }
+        }
+    }
+}
+
+impl Drop for SlabPageStorage {
+    fn drop(&mut self) {
+        let slab = ChunkSlabAllocator::global();
+        // SAFETY: `ManuallyDrop::take` is called exactly once here inside `Drop::drop`.
+        unsafe {
+            match self {
+                Self::Standard16K(arc) => slab.release_16k(std::mem::ManuallyDrop::take(arc)),
+                Self::Wide64K(arc) => slab.release_64k(std::mem::ManuallyDrop::take(arc)),
+            }
+        }
+    }
+}
+
+/// Lock-free 256-bit `LtHash` (`[u64; 4]`) cache attached to each [`ArchetypeChunk`].
+pub struct ChunkLtHashCache {
+    valid: AtomicBool,
+    lanes: [AtomicU64; 4],
+}
+
+impl Default for ChunkLtHashCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkLtHashCache {
+    pub const fn new() -> Self {
         Self {
-            data: [0u8; CHUNK_BYTES],
+            valid: AtomicBool::new(false),
+            lanes: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn invalidate(&self) {
+        if self.valid.load(Ordering::Relaxed) {
+            self.valid.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<[u64; 4]> {
+        if self.valid.load(Ordering::Acquire) {
+            Some([
+                self.lanes[0].load(Ordering::Relaxed),
+                self.lanes[1].load(Ordering::Relaxed),
+                self.lanes[2].load(Ordering::Relaxed),
+                self.lanes[3].load(Ordering::Relaxed),
+            ])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn store(&self, val: [u64; 4]) {
+        self.lanes[0].store(val[0], Ordering::Relaxed);
+        self.lanes[1].store(val[1], Ordering::Relaxed);
+        self.lanes[2].store(val[2], Ordering::Relaxed);
+        self.lanes[3].store(val[3], Ordering::Relaxed);
+        self.valid.store(true, Ordering::Release);
+    }
+
+    pub fn clone_snapshot(&self) -> Self {
+        if let Some(v) = self.get() {
+            let c = Self::new();
+            c.store(v);
+            c
+        } else {
+            Self::new()
+        }
+    }
+}
+
+impl fmt::Debug for ChunkLtHashCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkLtHashCache")
+            .field("valid", &self.valid.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+/// Separated chunk header + strictly 64-byte-aligned CoW [`SlabPageStorage`] (`TDD-004` §3.1).
+///
+/// Column 0 starts at byte offset `0` (`ptr % 64 == 0`), and read sweeps never copy pages.
+#[derive(Debug)]
+pub struct ArchetypeChunk {
+    pub entities: Arc<Vec<EntityId>>,
+    pub len: u16,
+    pub capacity: u16,
+    pub dirty_mask: u64,
+    pub col_added_ticks: SmallVec<[u64; 16]>,
+    pub col_changed_ticks: SmallVec<[u64; 16]>,
+    pub row_dirty_bits: SmallVec<[[u64; 16]; 8]>,
+    pub last_hierarchy_sync_tick: u64,
+    pub last_hierarchy_revision: u64,
+    pub page: SlabPageStorage,
+    pub semantic: Option<Arc<Vec<SemanticMeta>>>,
+    pub lt_hash: ChunkLtHashCache,
+}
+
+impl Clone for ArchetypeChunk {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            entities: Arc::clone(&self.entities),
+            len: self.len,
+            capacity: self.capacity,
+            dirty_mask: self.dirty_mask,
+            col_added_ticks: self.col_added_ticks.clone(),
+            col_changed_ticks: self.col_changed_ticks.clone(),
+            row_dirty_bits: self.row_dirty_bits.clone(),
+            last_hierarchy_sync_tick: self.last_hierarchy_sync_tick,
+            last_hierarchy_revision: self.last_hierarchy_revision,
+            page: self.page.clone(),
+            semantic: self.semantic.as_ref().map(Arc::clone),
+            lt_hash: self.lt_hash.clone_snapshot(),
+        }
+    }
+}
+
+impl ArchetypeChunk {
+    pub fn new(capacity: u16, col_count: usize, use_wide_page: bool, has_semantic: bool, tick: u64) -> Self {
+        Self {
+            entities: Arc::new(Vec::with_capacity(capacity as usize)),
             len: 0,
             capacity,
             dirty_mask: 0,
-            entities: Vec::with_capacity(capacity as usize),
+            col_added_ticks: SmallVec::from_elem(tick, col_count),
+            col_changed_ticks: SmallVec::from_elem(tick, col_count),
+            row_dirty_bits: SmallVec::from_elem([0u64; 16], col_count),
+            last_hierarchy_sync_tick: 0,
+            last_hierarchy_revision: u64::MAX,
+            page: SlabPageStorage::alloc(use_wide_page),
+            semantic: has_semantic.then(|| Arc::new(Vec::with_capacity(capacity as usize))),
+            lt_hash: ChunkLtHashCache::new(),
         }
     }
 
@@ -64,271 +285,239 @@ impl RawSoaChunk {
         self.len == 0
     }
 
-    /// Borrow an immutable typed slice `&[T]` for all active rows `[0..len]` in `col`.
-    ///
-    /// # Panics
-    /// Panics if `size_of::<T>() != col.elem_size`, alignment requirements are violated,
-    /// or the column range exceeds `CHUNK_BYTES`.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        self.page.is_shared()
+    }
+
+    /// Clears `dirty_mask` and per-row dirty bitmasks after replication baseline commit.
+    pub fn clear_dirty_masks(&mut self) {
+        self.dirty_mask = 0;
+        for bits in &mut self.row_dirty_bits {
+            bits.fill(0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_col_row_dirty(&mut self, col: &ColumnLayout, row: u16, tick: u64) {
+        self.dirty_mask |= 1u64 << col.bit_index;
+        if col.component_id.0 <= 1 {
+            self.last_hierarchy_sync_tick = 0;
+        }
+        let slot = col.col_slot as usize;
+        if let Some(ct) = self.col_changed_ticks.get_mut(slot) {
+            *ct = tick;
+        }
+        if let Some(mask) = self.row_dirty_bits.get_mut(slot) {
+            let w = (row as usize) >> 6;
+            if w < mask.len() {
+                mask[w] |= 1u64 << ((row as usize) & 63);
+            }
+        }
+        self.lt_hash.invalidate();
+    }
+
+    #[inline]
+    pub fn mark_column_written(&mut self, col: &ColumnLayout, tick: u64) {
+        self.mark_col_all_rows_dirty(col, tick);
+    }
+
+    #[inline]
+    pub(crate) fn mark_col_all_rows_dirty(&mut self, col: &ColumnLayout, tick: u64) {
+        self.dirty_mask |= 1u64 << col.bit_index;
+        if col.component_id.0 <= 1 {
+            self.last_hierarchy_sync_tick = 0;
+        }
+        let slot = col.col_slot as usize;
+        if let Some(ct) = self.col_changed_ticks.get_mut(slot) {
+            *ct = tick;
+        }
+        if let Some(mask) = self.row_dirty_bits.get_mut(slot) {
+            let words_used = (self.len as usize).div_ceil(64).min(mask.len());
+            mask[..words_used].fill(u64::MAX);
+        }
+        self.lt_hash.invalidate();
+    }
+
+    /// Read-only zero-CoW slice borrow `&[T]` (`Arc::strong_count` untouched!).
     #[inline]
     pub fn column_slice<T: Copy + 'static>(&self, col: &ColumnLayout) -> &[T] {
         debug_assert_eq!(size_of::<T>(), col.elem_size);
         debug_assert!(align_of::<T>() <= CACHE_LINE_ALIGN);
-        debug_assert_eq!(col.byte_offset % align_of::<T>(), 0);
         let len = self.len as usize;
         if len == 0 {
             return &[];
         }
+        let bytes = self.page.as_bytes();
         let end = col.byte_offset + col.elem_size * len;
-        assert!(end <= CHUNK_BYTES, "column slice exceeds CHUNK_BYTES");
-        // SAFETY: `self.data` is 64-byte aligned, `col.byte_offset` is aligned to `align_of::<T>()`,
-        // every active row `[0..len]` is initialized with a valid `T` on push, and `end <= CHUNK_BYTES`.
+        assert!(end <= bytes.len(), "column slice exceeds page capacity");
         unsafe {
-            let ptr = self.data.as_ptr().add(col.byte_offset) as *const T;
+            let ptr = bytes.as_ptr().add(col.byte_offset) as *const T;
             debug_assert_eq!((ptr as usize) % align_of::<T>(), 0);
             std::slice::from_raw_parts(ptr, len)
         }
     }
 
-    /// Borrow a mutable typed slice `&mut [T]` for all active rows `[0..len]` in `col`,
-    /// automatically stamping `self.dirty_mask`.
+    ///Read-only raw byte slice `[0 .. len * elem_size]` for `SagColumnView` WASM window copies.
     #[inline]
-    pub fn column_slice_mut<T: Copy + 'static>(&mut self, col: &ColumnLayout) -> &mut [T] {
+    pub fn column_raw_bytes(&self, col: &ColumnLayout) -> &[u8] {
+        let len = self.len as usize;
+        let start = col.byte_offset;
+        let end = start + col.elem_size * len;
+        &self.page.as_bytes()[start..end]
+    }
+
+    /// Mutable raw byte slice `[0 .. len * elem_size]` triggering deferred CoW + dirty stamp!
+    #[inline]
+    pub fn column_raw_bytes_mut(&mut self, col: &ColumnLayout, tick: u64) -> &mut [u8] {
+        self.mark_col_all_rows_dirty(col, tick);
+        let len = self.len as usize;
+        let start = col.byte_offset;
+        let end = start + col.elem_size * len;
+        &mut self.page.make_mut_bytes()[start..end]
+    }
+
+    /// Zero-CoW read guard [`ChunkColRef<'a, T>`].
+    #[inline]
+    pub fn col_ref<T: Copy + 'static>(&self, col: &ColumnLayout) -> ChunkColRef<'_, T> {
+        ChunkColRef {
+            slice: self.column_slice::<T>(col),
+        }
+    }
+
+    /// **Write-Only Deferred CoW** guard [`ChunkColMut<'a, T>`] (`TDD-004` Risk #2)!
+    ///
+    /// Constructing `col_mut` and reading `&*guard` (`Deref`) performs **ZERO** `Arc::make_mut`
+    /// page copies and stamps **ZERO** dirty ticks! `SlabPageStorage::make_mut_bytes` and
+    /// `col_changed_ticks` fire **strictly** when `&mut *guard` (`DerefMut`) is invoked!
+    #[inline]
+    pub fn col_mut<'a, T: Copy + 'static>(
+        &'a mut self,
+        col: ColumnLayout,
+        tick: u64,
+    ) -> ChunkColMut<'a, T> {
         debug_assert_eq!(size_of::<T>(), col.elem_size);
-        debug_assert!(align_of::<T>() <= CACHE_LINE_ALIGN);
-        debug_assert_eq!(col.byte_offset % align_of::<T>(), 0);
-        self.dirty_mask |= 1u64 << col.bit_index;
+        ChunkColMut {
+            chunk: self,
+            col,
+            tick,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn column_slice_mut<T: Copy + 'static>(&mut self, col: &ColumnLayout, tick: u64) -> &mut [T] {
+        debug_assert_eq!(size_of::<T>(), col.elem_size);
+        self.mark_col_all_rows_dirty(col, tick);
         let len = self.len as usize;
         if len == 0 {
             return &mut [];
         }
+        let bytes = self.page.make_mut_bytes();
         let end = col.byte_offset + col.elem_size * len;
-        assert!(end <= CHUNK_BYTES, "column slice exceeds CHUNK_BYTES");
-        // SAFETY: Same alignment and initialization invariants as `column_slice`; exclusive `&mut self`.
+        assert!(end <= bytes.len());
         unsafe {
-            let ptr = self.data.as_mut_ptr().add(col.byte_offset) as *mut T;
+            let ptr = bytes.as_mut_ptr().add(col.byte_offset) as *mut T;
             debug_assert_eq!((ptr as usize) % align_of::<T>(), 0);
             std::slice::from_raw_parts_mut(ptr, len)
         }
     }
 
-    /// Borrow two disjoint columns simultaneously as `(&mut [A], &mut [B])` for SIMD-friendly SoA loops.
-    ///
-    /// # Panics
-    /// Panics if `col_a.bit_index == col_b.bit_index` or column byte ranges overlap.
-    pub fn column_pair_mut<A: Copy + 'static, B: Copy + 'static>(
-        &mut self,
-        col_a: &ColumnLayout,
-        col_b: &ColumnLayout,
-    ) -> (&mut [A], &mut [B]) {
-        assert_ne!(
-            col_a.bit_index, col_b.bit_index,
-            "cannot mutably alias the same column"
-        );
-        debug_assert_eq!(size_of::<A>(), col_a.elem_size);
-        debug_assert_eq!(size_of::<B>(), col_b.elem_size);
-        self.dirty_mask |= (1u64 << col_a.bit_index) | (1u64 << col_b.bit_index);
-
-        let len = self.len as usize;
-        if len == 0 {
-            return (&mut [], &mut []);
-        }
-
-        let a_end = col_a.byte_offset + col_a.elem_size * len;
-        let b_end = col_b.byte_offset + col_b.elem_size * len;
-        assert!(a_end <= CHUNK_BYTES && b_end <= CHUNK_BYTES);
-
-        if col_a.byte_offset < col_b.byte_offset {
-            assert!(a_end <= col_b.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_b.byte_offset);
-            // SAFETY: `left[col_a.byte_offset..a_end]` and `right[..col_b.elem_size * len]`
-            // are strictly non-overlapping, properly aligned, and initialized.
-            unsafe {
-                let a_ptr = left.as_mut_ptr().add(col_a.byte_offset) as *mut A;
-                let b_ptr = right.as_mut_ptr() as *mut B;
-                (
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts_mut(b_ptr, len),
-                )
-            }
-        } else {
-            assert!(b_end <= col_a.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_a.byte_offset);
-            // SAFETY: Strictly non-overlapping, properly aligned, and initialized.
-            unsafe {
-                let b_ptr = left.as_mut_ptr().add(col_b.byte_offset) as *mut B;
-                let a_ptr = right.as_mut_ptr() as *mut A;
-                (
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts_mut(b_ptr, len),
-                )
-            }
-        }
-    }
-
-    /// Borrow one mutable column `&mut [A]` and one immutable column `&[B]` simultaneously.
-    pub fn column_mut_and_ref<A: Copy + 'static, B: Copy + 'static>(
-        &mut self,
-        col_a: &ColumnLayout,
-        col_b: &ColumnLayout,
-    ) -> (&mut [A], &[B]) {
-        assert_ne!(
-            col_a.bit_index, col_b.bit_index,
-            "cannot alias the same column"
-        );
-        self.dirty_mask |= 1u64 << col_a.bit_index;
-        let len = self.len as usize;
-        if len == 0 {
-            return (&mut [], &[]);
-        }
-        let a_end = col_a.byte_offset + col_a.elem_size * len;
-        let b_end = col_b.byte_offset + col_b.elem_size * len;
-        assert!(a_end <= CHUNK_BYTES && b_end <= CHUNK_BYTES);
-
-        if col_a.byte_offset < col_b.byte_offset {
-            assert!(a_end <= col_b.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_b.byte_offset);
-            // SAFETY: Strictly disjoint slices, properly aligned and initialized.
-            unsafe {
-                let a_ptr = left.as_mut_ptr().add(col_a.byte_offset) as *mut A;
-                let b_ptr = right.as_ptr() as *const B;
-                (
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts(b_ptr, len),
-                )
-            }
-        } else {
-            assert!(b_end <= col_a.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_a.byte_offset);
-            // SAFETY: Strictly disjoint slices, properly aligned and initialized.
-            unsafe {
-                let b_ptr = left.as_ptr().add(col_b.byte_offset) as *const B;
-                let a_ptr = right.as_mut_ptr() as *mut A;
-                (
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts(b_ptr, len),
-                )
-            }
-        }
-    }
-
-    /// Borrow `&[EntityId]` and mutable column `&mut [T]` simultaneously using disjoint field borrows.
     pub fn entities_and_column_mut<T: Copy + 'static>(
         &mut self,
         col: &ColumnLayout,
+        tick: u64,
     ) -> (&[EntityId], &mut [T]) {
-        debug_assert_eq!(size_of::<T>(), col.elem_size);
-        debug_assert!(align_of::<T>() <= CACHE_LINE_ALIGN);
-        debug_assert_eq!(col.byte_offset % align_of::<T>(), 0);
-        self.dirty_mask |= 1u64 << col.bit_index;
+        self.mark_col_all_rows_dirty(col, tick);
         let len = self.len as usize;
         if len == 0 {
             return (&[], &mut []);
         }
-        let end = col.byte_offset + col.elem_size * len;
-        assert!(end <= CHUNK_BYTES, "column slice exceeds CHUNK_BYTES");
         let entities = &self.entities[..len];
-        // SAFETY: `self.entities` and `self.data` are disjoint struct fields; alignment and bounds verified.
+        let bytes = self.page.make_mut_bytes();
+        let end = col.byte_offset + col.elem_size * len;
+        assert!(end <= bytes.len());
         let slice = unsafe {
-            let ptr = self.data.as_mut_ptr().add(col.byte_offset) as *mut T;
-            debug_assert_eq!((ptr as usize) % align_of::<T>(), 0);
+            let ptr = bytes.as_mut_ptr().add(col.byte_offset) as *mut T;
             std::slice::from_raw_parts_mut(ptr, len)
         };
         (entities, slice)
     }
 
-    /// Borrow `&[EntityId]`, `&mut [A]`, and `&[B]` simultaneously using disjoint field borrows.
     pub fn entities_and_column_mut_and_ref<A: Copy + 'static, B: Copy + 'static>(
         &mut self,
         col_a: &ColumnLayout,
         col_b: &ColumnLayout,
+        tick: u64,
     ) -> (&[EntityId], &mut [A], &[B]) {
-        assert_ne!(
-            col_a.bit_index, col_b.bit_index,
-            "cannot alias the same column"
-        );
-        self.dirty_mask |= 1u64 << col_a.bit_index;
+        assert_ne!(col_a.component_id, col_b.component_id);
+        self.mark_col_all_rows_dirty(col_a, tick);
         let len = self.len as usize;
         if len == 0 {
             return (&[], &mut [], &[]);
         }
+        let entities = &self.entities[..len];
+        let bytes = self.page.make_mut_bytes();
         let a_end = col_a.byte_offset + col_a.elem_size * len;
         let b_end = col_b.byte_offset + col_b.elem_size * len;
-        assert!(a_end <= CHUNK_BYTES && b_end <= CHUNK_BYTES);
-        let entities = &self.entities[..len];
+        assert!(a_end <= bytes.len() && b_end <= bytes.len());
 
         if col_a.byte_offset < col_b.byte_offset {
-            assert!(a_end <= col_b.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_b.byte_offset);
-            // SAFETY: Disjoint slices inside `self.data`, disjoint from `self.entities`.
+            let (left, right) = bytes.split_at_mut(col_b.byte_offset);
             unsafe {
-                let a_ptr = left.as_mut_ptr().add(col_a.byte_offset) as *mut A;
-                let b_ptr = right.as_ptr() as *const B;
                 (
                     entities,
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts(b_ptr, len),
+                    std::slice::from_raw_parts_mut(left.as_mut_ptr().add(col_a.byte_offset) as *mut A, len),
+                    std::slice::from_raw_parts(right.as_ptr() as *const B, len),
                 )
             }
         } else {
-            assert!(b_end <= col_a.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_a.byte_offset);
-            // SAFETY: Disjoint slices inside `self.data`, disjoint from `self.entities`.
+            let (left, right) = bytes.split_at_mut(col_a.byte_offset);
             unsafe {
-                let b_ptr = left.as_ptr().add(col_b.byte_offset) as *const B;
-                let a_ptr = right.as_mut_ptr() as *mut A;
                 (
                     entities,
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts(b_ptr, len),
+                    std::slice::from_raw_parts_mut(right.as_mut_ptr() as *mut A, len),
+                    std::slice::from_raw_parts(left.as_ptr().add(col_b.byte_offset) as *const B, len),
                 )
             }
         }
     }
 
-    /// Borrow `&[EntityId]`, `&mut [A]`, and `&mut [B]` simultaneously using disjoint field borrows.
     pub fn entities_and_column_pair_mut<A: Copy + 'static, B: Copy + 'static>(
         &mut self,
         col_a: &ColumnLayout,
         col_b: &ColumnLayout,
+        tick: u64,
     ) -> (&[EntityId], &mut [A], &mut [B]) {
-        assert_ne!(
-            col_a.bit_index, col_b.bit_index,
-            "cannot mutably alias the same column"
-        );
-        self.dirty_mask |= (1u64 << col_a.bit_index) | (1u64 << col_b.bit_index);
+        assert_ne!(col_a.component_id, col_b.component_id);
+        self.mark_col_all_rows_dirty(col_a, tick);
+        self.mark_col_all_rows_dirty(col_b, tick);
         let len = self.len as usize;
         if len == 0 {
             return (&[], &mut [], &mut []);
         }
+        let entities = &self.entities[..len];
+        let bytes = self.page.make_mut_bytes();
         let a_end = col_a.byte_offset + col_a.elem_size * len;
         let b_end = col_b.byte_offset + col_b.elem_size * len;
-        assert!(a_end <= CHUNK_BYTES && b_end <= CHUNK_BYTES);
-        let entities = &self.entities[..len];
+        assert!(a_end <= bytes.len() && b_end <= bytes.len());
 
         if col_a.byte_offset < col_b.byte_offset {
-            assert!(a_end <= col_b.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_b.byte_offset);
-            // SAFETY: Disjoint slices inside `self.data`, disjoint from `self.entities`.
+            let (left, right) = bytes.split_at_mut(col_b.byte_offset);
             unsafe {
-                let a_ptr = left.as_mut_ptr().add(col_a.byte_offset) as *mut A;
-                let b_ptr = right.as_mut_ptr() as *mut B;
                 (
                     entities,
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts_mut(b_ptr, len),
+                    std::slice::from_raw_parts_mut(left.as_mut_ptr().add(col_a.byte_offset) as *mut A, len),
+                    std::slice::from_raw_parts_mut(right.as_mut_ptr() as *mut B, len),
                 )
             }
         } else {
-            assert!(b_end <= col_a.byte_offset, "columns overlap");
-            let (left, right) = self.data.split_at_mut(col_a.byte_offset);
-            // SAFETY: Disjoint slices inside `self.data`, disjoint from `self.entities`.
+            let (left, right) = bytes.split_at_mut(col_a.byte_offset);
             unsafe {
-                let b_ptr = left.as_mut_ptr().add(col_b.byte_offset) as *mut B;
-                let a_ptr = right.as_mut_ptr() as *mut A;
                 (
                     entities,
-                    std::slice::from_raw_parts_mut(a_ptr, len),
-                    std::slice::from_raw_parts_mut(b_ptr, len),
+                    std::slice::from_raw_parts_mut(right.as_mut_ptr() as *mut A, len),
+                    std::slice::from_raw_parts_mut(left.as_mut_ptr().add(col_b.byte_offset) as *mut B, len),
                 )
             }
         }
@@ -340,115 +529,253 @@ impl RawSoaChunk {
     }
 
     #[inline]
-    pub fn get_mut<T: Copy + 'static>(&mut self, col: &ColumnLayout, row: u16) -> Option<&mut T> {
-        self.column_slice_mut::<T>(col).get_mut(row as usize)
-    }
-
-    /// Initialize a newly pushed row slot with a typed `Copy` value (before or as `len` grows).
-    #[inline]
-    fn write_slot<T: Copy + 'static>(&mut self, col: &ColumnLayout, row: u16, value: T) {
-        debug_assert_eq!(size_of::<T>(), col.elem_size);
-        let offset = col.byte_offset + col.elem_size * (row as usize);
-        assert!(offset + col.elem_size <= CHUNK_BYTES);
-        // SAFETY: Aligned within `data` (`#[repr(C, align(64))]`) and bounds-checked.
-        unsafe {
-            let ptr = self.data.as_mut_ptr().add(offset) as *mut T;
-            ptr.write(value);
+    pub fn get_mut<T: Copy + 'static>(&mut self, col: &ColumnLayout, row: u16, tick: u64) -> Option<&mut T> {
+        if row >= self.len {
+            return None;
         }
-        self.dirty_mask |= 1u64 << col.bit_index;
+        self.mark_col_row_dirty(col, row, tick);
+        let offset = col.byte_offset + col.elem_size * (row as usize);
+        let bytes = self.page.make_mut_bytes();
+        unsafe { Some(&mut *(bytes.as_mut_ptr().add(offset) as *mut T)) }
     }
 
-    /// Read raw initialized bytes for a single row in `col`.
     #[inline]
     pub fn read_raw(&self, col: &ColumnLayout, row: u16) -> &[u8] {
         assert!(row < self.len);
         let start = col.byte_offset + col.elem_size * (row as usize);
-        &self.data[start..start + col.elem_size]
+        &self.page.as_bytes()[start..start + col.elem_size]
     }
 
-    /// Write raw bytes (of length `col.elem_size`) into `row` of `col`.
     #[inline]
-    pub fn write_raw(&mut self, col: &ColumnLayout, row: u16, bytes: &[u8]) {
+    pub fn write_raw(&mut self, col: &ColumnLayout, row: u16, bytes: &[u8], tick: u64) {
         assert!(row < self.len);
         assert_eq!(bytes.len(), col.elem_size);
+        self.mark_col_row_dirty(col, row, tick);
         let start = col.byte_offset + col.elem_size * (row as usize);
-        self.data[start..start + col.elem_size].copy_from_slice(bytes);
-        self.dirty_mask |= 1u64 << col.bit_index;
+        self.page.make_mut_bytes()[start..start + col.elem_size].copy_from_slice(bytes);
     }
 
-    /// Swap-remove `row` across all columns and `entities`.
-    /// Returns `Some(moved_entity)` if the last row was moved into `row`.
-    pub fn swap_remove_row(&mut self, row: u16, columns: &[ColumnLayout]) -> Option<EntityId> {
+    pub fn init_row_defaults(
+        &mut self,
+        columns: &[ColumnLayout],
+        registry: &ComponentRegistry,
+        row: u16,
+        tick: u64,
+    ) {
+        let dst_bytes = self.page.make_mut_bytes();
+        for col in columns {
+            if col.elem_size == 0 {
+                continue;
+            }
+            let offset = col.byte_offset + col.elem_size * (row as usize);
+            if let Some(info) = registry.get(col.component_id) {
+                if let Some(init_fn) = info.init_fn {
+                    unsafe {
+                        init_fn(dst_bytes.as_mut_ptr().add(offset), col.elem_size);
+                    }
+                } else if info.default_bytes.len() == col.elem_size {
+                    dst_bytes[offset..offset + col.elem_size].copy_from_slice(&info.default_bytes);
+                } else {
+                    dst_bytes[offset..offset + col.elem_size].fill(0);
+                }
+            } else {
+                dst_bytes[offset..offset + col.elem_size].fill(0);
+            }
+        }
+        for col in columns {
+            self.mark_col_row_dirty(col, row, tick);
+        }
+    }
+
+    pub fn swap_remove_row(&mut self, row: u16, columns: &[ColumnLayout], tick: u64) -> Option<EntityId> {
         assert!(row < self.len, "swap_remove_row out of bounds");
         let last = self.len - 1;
+        self.lt_hash.invalidate();
         if row != last {
+            let bytes = self.page.make_mut_bytes();
             for col in columns {
+                if col.elem_size == 0 {
+                    continue;
+                }
                 let dst_start = col.byte_offset + col.elem_size * (row as usize);
                 let src_start = col.byte_offset + col.elem_size * (last as usize);
-                self.data
-                    .copy_within(src_start..src_start + col.elem_size, dst_start);
-                self.dirty_mask |= 1u64 << col.bit_index;
+                bytes.copy_within(src_start..src_start + col.elem_size, dst_start);
             }
-            self.entities.swap_remove(row as usize);
+            for col in columns {
+                self.mark_col_row_dirty(col, row, tick);
+            }
+            let ents = Arc::make_mut(&mut self.entities);
+            ents.swap_remove(row as usize);
+            if let Some(ref mut sem_arc) = self.semantic {
+                Arc::make_mut(sem_arc).swap_remove(row as usize);
+            }
             self.len -= 1;
-            Some(self.entities[row as usize])
+            Some(ents[row as usize])
         } else {
-            self.entities.pop();
+            Arc::make_mut(&mut self.entities).pop();
+            if let Some(ref mut sem_arc) = self.semantic {
+                Arc::make_mut(sem_arc).pop();
+            }
             self.len -= 1;
             None
         }
     }
+
+    /// Computes (or returns cached O(1)) 256-bit associative+commutative `LtHash` `[u64; 4]` for this chunk!
+    ///
+    /// Safe to invoke concurrently across 16+ `JobPool` worker threads on `&self`!
+    pub fn compute_or_get_lt_hash(
+        &self,
+        signature: &[ComponentId],
+        columns: &[ColumnLayout],
+        registry: &ComponentRegistry,
+        flags_lookup: impl Fn(EntityId) -> u16,
+    ) -> [u64; 4] {
+        if self.len == 0 {
+            return [0; 4];
+        }
+        // Note: `flags_lookup` depends on `EntityMeta`; we fold `EntityMeta` flags separately in `World::state_hash`
+        // so chunk `LtHash` depends strictly on `(canonical_entity_id, signature, column_payloads, semantic)` —
+        // making `LtHash` 100% pure to this chunk!
+        let _ = flags_lookup;
+        if let Some(cached) = self.lt_hash.get() {
+            return cached;
+        }
+
+        let page_bytes = self.page.as_bytes();
+        let mut acc = [0u64; 4];
+        let mut h = blake3::Hasher::new();
+
+        for row_usize in 0..(self.len as usize) {
+            let eid = self.entities[row_usize].canonical();
+            h.reset();
+            h.update(b"sag-world::chunk-row::v2");
+            h.update(&eid.raw().to_le_bytes());
+            h.update(&(signature.len() as u16).to_le_bytes());
+            for &cid in signature {
+                h.update(&cid.0.to_le_bytes());
+            }
+            for col in columns {
+                if let Some(info) = registry.get(col.component_id) {
+                    let off = col.byte_offset + col.elem_size * row_usize;
+                    unsafe {
+                        info.hash_row(page_bytes.as_ptr().add(off), col.elem_size, &mut h);
+                    }
+                }
+            }
+            if let Some(ref sem_vec) = self.semantic {
+                if let Some(sem) = sem_vec.get(row_usize) {
+                    sem.hash_into(&mut h);
+                }
+            }
+            let digest = h.finalize();
+            let b = digest.as_bytes();
+            acc[0] = acc[0].wrapping_add(u64::from_le_bytes(b[0..8].try_into().unwrap()));
+            acc[1] = acc[1].wrapping_add(u64::from_le_bytes(b[8..16].try_into().unwrap()));
+            acc[2] = acc[2].wrapping_add(u64::from_le_bytes(b[16..24].try_into().unwrap()));
+            acc[3] = acc[3].wrapping_add(u64::from_le_bytes(b[24..32].try_into().unwrap()));
+        }
+
+        self.lt_hash.store(acc);
+        acc
+    }
 }
 
-/// Computes 64-byte aligned SoA column layouts and per-chunk row capacity for a component bitmask.
-fn build_column_layouts(component_mask: u64) -> (Vec<ColumnLayout>, u16) {
-    let mut specs: Vec<(u8, usize, usize)> = Vec::new();
-    let candidates: [(u8, usize, usize); 7] = [
-        (
-            COMP_BIT_LOCAL_TRANSFORM,
-            size_of::<LocalTransform>(),
-            align_of::<LocalTransform>(),
-        ),
-        (
-            COMP_BIT_GLOBAL_TRANSFORM,
-            size_of::<GlobalTransform>(),
-            align_of::<GlobalTransform>(),
-        ),
-        (
-            COMP_BIT_VELOCITY,
-            size_of::<Velocity>(),
-            align_of::<Velocity>(),
-        ),
-        (COMP_BIT_HEALTH, size_of::<Health>(), align_of::<Health>()),
-        (
-            COMP_BIT_DASH_STATE,
-            size_of::<DashState>(),
-            align_of::<DashState>(),
-        ),
-        (
-            COMP_BIT_PLAYER_CONTROLLED,
-            size_of::<PlayerControlled>(),
-            align_of::<PlayerControlled>(),
-        ),
-        (
-            COMP_BIT_PHYSICS_BODY,
-            size_of::<PhysicsBody>(),
-            align_of::<PhysicsBody>(),
-        ),
-    ];
+/// Zero-CoW immutable column slice wrapper (`TDD-004` Risk #2).
+pub struct ChunkColRef<'a, T> {
+    slice: &'a [T],
+}
 
-    for (bit, sz, al) in candidates {
-        if (component_mask & (1u64 << bit)) != 0 {
-            specs.push((bit, sz, al));
+impl<T> Deref for ChunkColRef<'_, T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.slice
+    }
+}
+
+/// Write-only deferred Copy-on-Write column guard (`TDD-004` §1 & Risk #2).
+///
+/// Reading via `Deref` (`&*col`) never clones a shared `ChunkPage`; `Arc::make_mut` and
+/// `col_changed_ticks` fire **strictly** when `DerefMut` (`&mut *col`) is invoked!
+pub struct ChunkColMut<'a, T: Copy + 'static> {
+    chunk: &'a mut ArchetypeChunk,
+    col: ColumnLayout,
+    tick: u64,
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+impl<T: Copy + 'static> Deref for ChunkColMut<'_, T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.chunk.column_slice::<T>(&self.col)
+    }
+}
+
+impl<T: Copy + 'static> DerefMut for ChunkColMut<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.chunk.column_slice_mut::<T>(&self.col, self.tick)
+    }
+}
+
+/// Legacy v1 standalone 16 KiB SoA chunk struct (retained for direct API compatibility).
+#[repr(C, align(64))]
+#[derive(Clone, Debug)]
+pub struct RawSoaChunk {
+    pub data: [u8; CHUNK_BYTES],
+    pub len: u16,
+    pub capacity: u16,
+    pub dirty_mask: u64,
+    pub entities: Vec<EntityId>,
+}
+
+impl RawSoaChunk {
+    pub fn new(capacity: u16) -> Self {
+        Self {
+            data: [0u8; CHUNK_BYTES],
+            len: 0,
+            capacity,
+            dirty_mask: 0,
+            entities: Vec::with_capacity(capacity as usize),
+        }
+    }
+}
+
+/// Computes 64-byte aligned SoA column layouts, row capacity, and whether a `64 KiB` wide page is needed.
+pub fn build_dynamic_column_layouts(
+    signature: &[ComponentId],
+    registry: &ComponentRegistry,
+) -> (Vec<ColumnLayout>, u16, bool) {
+    let mut specs: Vec<(ComponentId, usize, usize)> = Vec::new();
+    for &cid in signature {
+        if cid == COMP_ID_SEMANTIC_META {
+            continue;
+        }
+        let info = registry
+            .get(cid)
+            .unwrap_or_else(|| panic!("unregistered ComponentId({}) in TableSignature", cid.0));
+        if info.elem_size > 0 {
+            specs.push((cid, info.elem_size, info.elem_align));
         }
     }
 
     if specs.is_empty() {
-        return (Vec::new(), 1024);
+        return (Vec::new(), 1024, false);
     }
 
     let sum_sizes: usize = specs.iter().map(|&(_, sz, _)| sz).sum();
-    let mut cap = (CHUNK_BYTES / sum_sizes).min(u16::MAX as usize);
+    let use_wide = sum_sizes > 256;
+    let page_bytes = if use_wide {
+        LARGE_CHUNK_PAGE_BYTES
+    } else {
+        CHUNK_PAGE_BYTES
+    };
+
+    let mut cap = (page_bytes / sum_sizes).min(1024);
     let mut offsets = vec![0usize; specs.len()];
 
     while cap > 0 {
@@ -459,57 +786,72 @@ fn build_column_layouts(component_mask: u64) -> (Vec<ColumnLayout>, u16) {
             offsets[i] = cursor;
             cursor += sz * cap;
         }
-        if cursor <= CHUNK_BYTES {
+        if cursor <= page_bytes {
             break;
         }
         cap -= 1;
     }
 
-    assert!(cap > 0, "component combination exceeds 16 KiB chunk");
+    assert!(
+        cap > 0,
+        "component table row stride ({sum_sizes} B) exceeds {page_bytes} B chunk page"
+    );
 
     let layouts = specs
         .into_iter()
+        .enumerate()
         .zip(offsets)
-        .map(|((bit_index, elem_size, elem_align), byte_offset)| ColumnLayout {
-            bit_index,
+        .map(|((slot_idx, (cid, elem_size, elem_align)), byte_offset)| ColumnLayout {
+            component_id: cid,
+            bit_index: cid.0.min(63) as u8,
+            col_slot: slot_idx as u16,
             elem_size,
             elem_align,
             byte_offset,
         })
         .collect();
 
-    (layouts, cap as u16)
+    (layouts, cap as u16, use_wide)
 }
 
-/// Initializes default valid values for all fixed-size columns on a newly pushed row.
-fn init_default_row(chunk: &mut RawSoaChunk, columns: &[ColumnLayout], row: u16) {
-    for col in columns {
-        match col.bit_index {
-            COMP_BIT_LOCAL_TRANSFORM => chunk.write_slot(col, row, LocalTransform::default()),
-            COMP_BIT_GLOBAL_TRANSFORM => chunk.write_slot(col, row, GlobalTransform::default()),
-            COMP_BIT_VELOCITY => chunk.write_slot(col, row, Velocity::default()),
-            COMP_BIT_HEALTH => chunk.write_slot(col, row, Health::default()),
-            COMP_BIT_DASH_STATE => chunk.write_slot(col, row, DashState::default()),
-            COMP_BIT_PLAYER_CONTROLLED => chunk.write_slot(col, row, PlayerControlled::default()),
-            COMP_BIT_PHYSICS_BODY => chunk.write_slot(col, row, PhysicsBody::default()),
-            _ => {}
+#[inline]
+pub fn signature_from_mask(mask: u64) -> TableSignature {
+    let mut sig = TableSignature::new();
+    let mut rem = mask;
+    while rem != 0 {
+        let bit = rem.trailing_zeros() as u16;
+        sig.push(ComponentId(bit));
+        rem &= rem - 1;
+    }
+    sig
+}
+
+#[inline]
+pub fn low_mask_from_signature(sig: &[ComponentId]) -> u64 {
+    let mut m = 0u64;
+    for &cid in sig {
+        if cid.0 < 64 {
+            m |= 1u64 << cid.0;
         }
     }
+    m
 }
 
-/// Stores all entities sharing an identical `ComponentMask` in 16 KiB reference-counted SoA chunks.
-///
-/// Cloning via [`ArchetypeStore::clone_cow`] only increments `Arc` ref-counts in O(chunks),
-/// deferring any 16 KiB page memcpy until a specific chunk is actually mutated via `Arc::make_mut`.
+/// Dynamic SoA Table storing all entities sharing an identical [`TableSignature`] (`0..=65,534` components).
 #[derive(Debug)]
 pub struct ArchetypeStore {
     pub archetype_id: u32,
+    pub table_id: EcsTableId,
+    pub signature: TableSignature,
     pub component_mask: u64,
     pub columns: Vec<ColumnLayout>,
-    column_lookup: [Option<u8>; 64],
+    col_by_id: BTreeMap<ComponentId, u16>,
+    fast_low_lookup: [Option<u16>; 64],
     pub chunk_capacity: u16,
-    chunks: Vec<Arc<RawSoaChunk>>,
-    semantic_chunks: Vec<Arc<Vec<SemanticMeta>>>,
+    use_wide_page: bool,
+    has_semantic: bool,
+    chunks: Vec<ArchetypeChunk>,
+    non_full_chunks: Vec<u32>,
 }
 
 impl Clone for ArchetypeStore {
@@ -520,36 +862,87 @@ impl Clone for ArchetypeStore {
 }
 
 impl ArchetypeStore {
-    /// Create an empty archetype store for `component_mask`.
+    /// Legacy constructor from a low-64 `ComponentMask` using built-in component layouts.
     pub fn new(archetype_id: u32, component_mask: u64) -> Self {
-        let (columns, chunk_capacity) = build_column_layouts(component_mask);
-        let mut column_lookup = [None; 64];
+        let reg = ComponentRegistry::with_builtins();
+        let sig = signature_from_mask(component_mask);
+        Self::from_signature(EcsTableId(archetype_id), sig, &reg)
+    }
+
+    /// Dynamic v2.0 constructor supporting arbitrary [`ComponentId`]s up to `65,534`.
+    pub fn from_signature(
+        table_id: EcsTableId,
+        mut signature: TableSignature,
+        registry: &ComponentRegistry,
+    ) -> Self {
+        signature.sort_unstable();
+        signature.dedup();
+        let component_mask = low_mask_from_signature(&signature);
+        let has_semantic = signature.binary_search(&COMP_ID_SEMANTIC_META).is_ok();
+        let (columns, chunk_capacity, use_wide_page) =
+            build_dynamic_column_layouts(&signature, registry);
+
+        let mut col_by_id = BTreeMap::new();
+        let mut fast_low_lookup = [None; 64];
         for (idx, col) in columns.iter().enumerate() {
-            column_lookup[col.bit_index as usize] = Some(idx as u8);
+            col_by_id.insert(col.component_id, idx as u16);
+            if col.component_id.0 < 64 {
+                fast_low_lookup[col.component_id.0 as usize] = Some(idx as u16);
+            }
         }
+
         Self {
-            archetype_id,
+            archetype_id: table_id.0,
+            table_id,
+            signature,
             component_mask,
             columns,
-            column_lookup,
+            col_by_id,
+            fast_low_lookup,
             chunk_capacity,
+            use_wide_page,
+            has_semantic,
             chunks: Vec::new(),
-            semantic_chunks: Vec::new(),
+            non_full_chunks: Vec::new(),
         }
     }
 
-    /// O(chunks) Copy-on-Write clone: bumps `Arc` ref-counts without copying any 16 KiB chunk data.
+    /// O(chunks) Copy-on-Write clone: bumps `Arc` ref-counts on `ChunkPage`s and `entities` without copying data.
     #[inline]
     pub fn clone_cow(&self) -> Self {
         Self {
             archetype_id: self.archetype_id,
+            table_id: self.table_id,
+            signature: self.signature.clone(),
             component_mask: self.component_mask,
             columns: self.columns.clone(),
-            column_lookup: self.column_lookup,
+            col_by_id: self.col_by_id.clone(),
+            fast_low_lookup: self.fast_low_lookup,
             chunk_capacity: self.chunk_capacity,
-            chunks: self.chunks.iter().map(Arc::clone).collect(),
-            semantic_chunks: self.semantic_chunks.iter().map(Arc::clone).collect(),
+            use_wide_page: self.use_wide_page,
+            has_semantic: self.has_semantic,
+            chunks: self.chunks.clone(),
+            non_full_chunks: self.non_full_chunks.clone(),
         }
+    }
+
+    #[inline]
+    pub fn has_component(&self, cid: ComponentId) -> bool {
+        if cid.0 < 64 {
+            (self.component_mask & (1u64 << cid.0)) != 0
+        } else {
+            self.signature.binary_search(&cid).is_ok()
+        }
+    }
+
+    #[inline]
+    pub fn has_all_components(&self, required: &[ComponentId]) -> bool {
+        required.iter().all(|&cid| self.has_component(cid))
+    }
+
+    #[inline]
+    pub fn has_any_component(&self, excluded: &[ComponentId]) -> bool {
+        excluded.iter().any(|&cid| self.has_component(cid))
     }
 
     #[inline]
@@ -559,13 +952,22 @@ impl ArchetypeStore {
 
     #[inline]
     pub fn has_semantic_meta(&self) -> bool {
-        (self.component_mask & COMP_SEMANTIC_META) != 0
+        self.has_semantic
+    }
+
+    #[inline]
+    pub fn column_layout_by_id(&self, cid: ComponentId) -> Option<&ColumnLayout> {
+        let slot = if cid.0 < 64 {
+            self.fast_low_lookup[cid.0 as usize]?
+        } else {
+            *self.col_by_id.get(&cid)?
+        };
+        self.columns.get(slot as usize)
     }
 
     #[inline]
     pub fn column_layout(&self, bit_index: u8) -> Option<&ColumnLayout> {
-        let idx = self.column_lookup.get(bit_index as usize).copied().flatten()?;
-        self.columns.get(idx as usize)
+        self.column_layout_by_id(ComponentId(u16::from(bit_index)))
     }
 
     #[inline]
@@ -574,79 +976,100 @@ impl ArchetypeStore {
     }
 
     #[inline]
-    pub fn chunks(&self) -> &[Arc<RawSoaChunk>] {
+    pub fn chunks(&self) -> &[ArchetypeChunk] {
         &self.chunks
     }
 
-    /// Obtain mutable access to chunk `chunk_idx`, triggering Copy-on-Write via `Arc::make_mut`
-    /// only if the chunk is shared with a snapshot or forked world.
     #[inline]
-    pub fn chunk_mut(&mut self, chunk_idx: usize) -> Option<&mut RawSoaChunk> {
-        self.chunks.get_mut(chunk_idx).map(Arc::make_mut)
+    pub fn chunks_mut(&mut self) -> &mut [ArchetypeChunk] {
+        &mut self.chunks
     }
 
-    /// Returns true if chunk `chunk_idx` is currently shared (`Arc::strong_count > 1`) with a snapshot.
     #[inline]
     pub fn is_chunk_shared(&self, chunk_idx: usize) -> bool {
         self.chunks
             .get(chunk_idx)
-            .map(|c| Arc::strong_count(c) > 1)
-            .unwrap_or(false)
+            .is_some_and(ArchetypeChunk::is_shared)
     }
 
-    /// Total number of active entities across all chunks in this archetype.
     pub fn entity_count(&self) -> usize {
         self.chunks.iter().map(|c| c.len as usize).sum()
     }
 
-    /// Append a new entity row initialized with default component values.
-    /// Returns `(chunk_idx, row_idx)`.
-    pub fn push_empty_row(&mut self, entity: EntityId) -> (u32, u16) {
-        let target_chunk = self
-            .chunks
-            .iter()
-            .position(|c| !c.is_full())
-            .unwrap_or_else(|| {
-                let idx = self.chunks.len();
-                self.chunks
-                    .push(Arc::new(RawSoaChunk::new(self.chunk_capacity)));
-                if self.has_semantic_meta() {
-                    self.semantic_chunks
-                        .push(Arc::new(Vec::with_capacity(self.chunk_capacity as usize)));
+    /// O(1) amortized row push using the `non_full_chunks` free-list!
+    pub fn push_empty_row_with_registry(
+        &mut self,
+        entity: EntityId,
+        registry: &ComponentRegistry,
+        tick: u64,
+    ) -> (u32, u16) {
+        let target_chunk = loop {
+            if let Some(&c_idx) = self.non_full_chunks.last() {
+                if !self.chunks[c_idx as usize].is_full() {
+                    break c_idx as usize;
                 }
-                idx
-            });
+                self.non_full_chunks.pop();
+            } else {
+                let idx = self.chunks.len();
+                self.chunks.push(ArchetypeChunk::new(
+                    self.chunk_capacity,
+                    self.columns.len(),
+                    self.use_wide_page,
+                    self.has_semantic,
+                    tick,
+                ));
+                self.non_full_chunks.push(idx as u32);
+                break idx;
+            }
+        };
 
-        let chunk = Arc::make_mut(&mut self.chunks[target_chunk]);
+        let chunk = &mut self.chunks[target_chunk];
         let row = chunk.len;
-        init_default_row(chunk, &self.columns, row);
-        chunk.entities.push(entity);
         chunk.len += 1;
-
-        if self.has_semantic_meta() {
-            let sem = Arc::make_mut(&mut self.semantic_chunks[target_chunk]);
-            sem.push(SemanticMeta::default());
+        Arc::make_mut(&mut chunk.entities).push(entity);
+        chunk.init_row_defaults(&self.columns, registry, row, tick);
+        if let Some(ref mut sem_arc) = chunk.semantic {
+            Arc::make_mut(sem_arc).push(SemanticMeta::default());
         }
+        chunk.lt_hash.invalidate();
 
+        if chunk.is_full() {
+            self.non_full_chunks.pop();
+        }
         (target_chunk as u32, row)
     }
 
-    /// Swap-remove the entity at `(chunk_idx, row_idx)`.
-    /// Returns `Some(moved_entity)` if the last row in that chunk was moved into `row_idx`.
-    pub fn swap_remove(&mut self, chunk_idx: u32, row_idx: u16) -> Option<EntityId> {
+    pub fn push_empty_row(&mut self, entity: EntityId) -> (u32, u16) {
+        let reg = ComponentRegistry::with_builtins();
+        self.push_empty_row_with_registry(entity, &reg, 0)
+    }
+
+    pub fn swap_remove_at_tick(&mut self, chunk_idx: u32, row_idx: u16, tick: u64) -> Option<EntityId> {
         let cidx = chunk_idx as usize;
-        let chunk = Arc::make_mut(&mut self.chunks[cidx]);
-        let moved = chunk.swap_remove_row(row_idx, &self.columns);
-
-        if self.has_semantic_meta() {
-            let sem = Arc::make_mut(&mut self.semantic_chunks[cidx]);
-            sem.swap_remove(row_idx as usize);
+        let was_full = self.chunks[cidx].is_full();
+        let moved = self.chunks[cidx].swap_remove_row(row_idx, &self.columns, tick);
+        if was_full && !self.chunks[cidx].is_full() {
+            self.non_full_chunks.push(chunk_idx);
         }
-
         moved
     }
 
-    /// Read a fixed-size `Copy` component at `(chunk_idx, row_idx)`.
+    pub fn swap_remove(&mut self, chunk_idx: u32, row_idx: u16) -> Option<EntityId> {
+        self.swap_remove_at_tick(chunk_idx, row_idx, 0)
+    }
+
+    #[inline]
+    pub fn get_component_by_id<T: Copy + 'static>(
+        &self,
+        cid: ComponentId,
+        chunk_idx: u32,
+        row_idx: u16,
+    ) -> Option<&T> {
+        let col = self.column_layout_by_id(cid)?;
+        let chunk = self.chunks.get(chunk_idx as usize)?;
+        chunk.get::<T>(col, row_idx)
+    }
+
     #[inline]
     pub fn get_component<T: Copy + 'static>(
         &self,
@@ -654,13 +1077,22 @@ impl ArchetypeStore {
         chunk_idx: u32,
         row_idx: u16,
     ) -> Option<&T> {
-        let col = self.column_layout(bit_index)?;
-        let chunk = self.chunks.get(chunk_idx as usize)?;
-        chunk.get::<T>(col, row_idx)
+        self.get_component_by_id(ComponentId(u16::from(bit_index)), chunk_idx, row_idx)
     }
 
-    /// Mutably access a fixed-size `Copy` component at `(chunk_idx, row_idx)`.
-    /// Performs CoW copy of ONLY `chunk_idx` if it is shared with a snapshot.
+    #[inline]
+    pub fn get_component_mut_by_id<T: Copy + 'static>(
+        &mut self,
+        cid: ComponentId,
+        chunk_idx: u32,
+        row_idx: u16,
+        tick: u64,
+    ) -> Option<&mut T> {
+        let col = *self.column_layout_by_id(cid)?;
+        let chunk = self.chunks.get_mut(chunk_idx as usize)?;
+        chunk.get_mut::<T>(&col, row_idx, tick)
+    }
+
     #[inline]
     pub fn get_component_mut<T: Copy + 'static>(
         &mut self,
@@ -668,12 +1100,26 @@ impl ArchetypeStore {
         chunk_idx: u32,
         row_idx: u16,
     ) -> Option<&mut T> {
-        let col = *self.column_layout(bit_index)?;
-        let chunk = Arc::make_mut(self.chunks.get_mut(chunk_idx as usize)?);
-        chunk.get_mut::<T>(&col, row_idx)
+        self.get_component_mut_by_id(ComponentId(u16::from(bit_index)), chunk_idx, row_idx, 0)
     }
 
-    /// Overwrite a fixed-size `Copy` component at `(chunk_idx, row_idx)`.
+    #[inline]
+    pub fn set_component_by_id<T: Copy + 'static>(
+        &mut self,
+        cid: ComponentId,
+        chunk_idx: u32,
+        row_idx: u16,
+        value: T,
+        tick: u64,
+    ) -> bool {
+        if let Some(slot) = self.get_component_mut_by_id::<T>(cid, chunk_idx, row_idx, tick) {
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     pub fn set_component<T: Copy + 'static>(
         &mut self,
@@ -682,37 +1128,23 @@ impl ArchetypeStore {
         row_idx: u16,
         value: T,
     ) -> bool {
-        if let Some(slot) = self.get_component_mut::<T>(bit_index, chunk_idx, row_idx) {
-            *slot = value;
-            true
-        } else {
-            false
-        }
+        self.set_component_by_id(ComponentId(u16::from(bit_index)), chunk_idx, row_idx, value, 0)
     }
 
-    /// Read `SemanticMeta` for `(chunk_idx, row_idx)`.
     #[inline]
     pub fn get_semantic(&self, chunk_idx: u32, row_idx: u16) -> Option<&SemanticMeta> {
-        if !self.has_semantic_meta() {
-            return None;
-        }
-        self.semantic_chunks
-            .get(chunk_idx as usize)?
-            .get(row_idx as usize)
+        let sem_arc = self.chunks.get(chunk_idx as usize)?.semantic.as_ref()?;
+        sem_arc.get(row_idx as usize)
     }
 
-    /// Mutably access `SemanticMeta` for `(chunk_idx, row_idx)` (CoW via `Arc::make_mut`).
     #[inline]
     pub fn get_semantic_mut(&mut self, chunk_idx: u32, row_idx: u16) -> Option<&mut SemanticMeta> {
-        if !self.has_semantic_meta() {
-            return None;
-        }
-        let chunk = Arc::make_mut(self.semantic_chunks.get_mut(chunk_idx as usize)?);
-        chunk.get_mut(row_idx as usize)
+        let chunk = self.chunks.get_mut(chunk_idx as usize)?;
+        chunk.lt_hash.invalidate();
+        let sem_arc = chunk.semantic.as_mut()?;
+        Arc::make_mut(sem_arc).get_mut(row_idx as usize)
     }
 
-    /// Copy every component column present in both `src` and `self` from `(src_chunk, src_row)`
-    /// into `(dst_chunk, dst_row)` during archetype migration.
     pub fn copy_overlapping_row_from(
         &mut self,
         dst_chunk: u32,
@@ -720,21 +1152,20 @@ impl ArchetypeStore {
         src: &ArchetypeStore,
         src_chunk: u32,
         src_row: u16,
+        tick: u64,
     ) {
-        let shared_mask = self.component_mask & src.component_mask;
-        let dst_c = Arc::make_mut(&mut self.chunks[dst_chunk as usize]);
         let src_c = &src.chunks[src_chunk as usize];
-
-        for dst_col in &self.columns {
-            if (shared_mask & (1u64 << dst_col.bit_index)) != 0 {
-                if let Some(src_col) = src.column_layout(dst_col.bit_index) {
+        for i in 0..self.columns.len() {
+            let dst_col = self.columns[i];
+            if let Some(src_col) = src.column_layout_by_id(dst_col.component_id) {
+                if src_col.elem_size == dst_col.elem_size {
                     let raw = src_c.read_raw(src_col, src_row);
-                    dst_c.write_raw(dst_col, dst_row, raw);
+                    self.chunks[dst_chunk as usize].write_raw(&dst_col, dst_row, raw, tick);
                 }
             }
         }
 
-        if (shared_mask & (1u64 << COMP_BIT_SEMANTIC_META)) != 0 {
+        if self.has_semantic && src.has_semantic {
             if let Some(src_sem) = src.get_semantic(src_chunk, src_row) {
                 if let Some(dst_sem) = self.get_semantic_mut(dst_chunk, dst_row) {
                     *dst_sem = src_sem.clone();
@@ -743,7 +1174,6 @@ impl ArchetypeStore {
         }
     }
 
-    /// Iterate contiguous SoA column slices across all chunks in deterministic order.
     pub fn for_each_chunk_col<T: Copy + 'static>(
         &self,
         bit_index: u8,
@@ -760,7 +1190,26 @@ impl ArchetypeStore {
         }
     }
 
-    /// Iterate mutable contiguous SoA column slices across all chunks (CoW on each non-empty chunk).
+    /// Deferred CoW chunk visitor passing `(entities, ChunkColMut<'_, T>)` so chunks that skip
+    /// mutation NEVER copy their `16 KiB` / `64 KiB` `ChunkPage`!
+    pub fn for_each_chunk_col_deferred_mut<T: Copy + 'static>(
+        &mut self,
+        cid: ComponentId,
+        tick: u64,
+        mut f: impl FnMut(&[EntityId], ChunkColMut<'_, T>),
+    ) {
+        let Some(&col) = self.column_layout_by_id(cid) else {
+            return;
+        };
+        for chunk in &mut self.chunks {
+            if chunk.len > 0 {
+                let entities_clone = Arc::clone(&chunk.entities);
+                let guard = chunk.col_mut::<T>(col, tick);
+                f(&entities_clone, guard);
+            }
+        }
+    }
+
     pub fn for_each_chunk_col_mut<T: Copy + 'static>(
         &mut self,
         bit_index: u8,
@@ -769,16 +1218,14 @@ impl ArchetypeStore {
         let Some(&col) = self.column_layout(bit_index) else {
             return;
         };
-        for chunk_arc in &mut self.chunks {
-            if chunk_arc.len > 0 {
-                let chunk = Arc::make_mut(chunk_arc);
-                let (entities, slice) = chunk.entities_and_column_mut::<T>(&col);
+        for chunk in &mut self.chunks {
+            if chunk.len > 0 {
+                let (entities, slice) = chunk.entities_and_column_mut::<T>(&col, 0);
                 f(entities, slice);
             }
         }
     }
 
-    /// Iterate two disjoint columns `(&mut [A], &[B])` across all chunks in deterministic order.
     pub fn for_each_chunk_mut_and_ref<A: Copy + 'static, B: Copy + 'static>(
         &mut self,
         bit_a: u8,
@@ -789,17 +1236,15 @@ impl ArchetypeStore {
         else {
             return;
         };
-        for chunk_arc in &mut self.chunks {
-            if chunk_arc.len > 0 {
-                let chunk = Arc::make_mut(chunk_arc);
+        for chunk in &mut self.chunks {
+            if chunk.len > 0 {
                 let (entities, a_slice, b_slice) =
-                    chunk.entities_and_column_mut_and_ref::<A, B>(&col_a, &col_b);
+                    chunk.entities_and_column_mut_and_ref::<A, B>(&col_a, &col_b, 0);
                 f(entities, a_slice, b_slice);
             }
         }
     }
 
-    /// Iterate two disjoint mutable columns `(&mut [A], &mut [B])` across all chunks.
     pub fn for_each_chunk_pair_mut<A: Copy + 'static, B: Copy + 'static>(
         &mut self,
         bit_a: u8,
@@ -810,11 +1255,10 @@ impl ArchetypeStore {
         else {
             return;
         };
-        for chunk_arc in &mut self.chunks {
-            if chunk_arc.len > 0 {
-                let chunk = Arc::make_mut(chunk_arc);
+        for chunk in &mut self.chunks {
+            if chunk.len > 0 {
                 let (entities, a_slice, b_slice) =
-                    chunk.entities_and_column_pair_mut::<A, B>(&col_a, &col_b);
+                    chunk.entities_and_column_pair_mut::<A, B>(&col_a, &col_b, 0);
                 f(entities, a_slice, b_slice);
             }
         }
@@ -824,7 +1268,10 @@ impl ArchetypeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::{COMP_LOCAL_TRANSFORM, COMP_VELOCITY};
+    use crate::components::{
+        LocalTransform, COMP_BIT_LOCAL_TRANSFORM, COMP_ID_LOCAL_TRANSFORM, COMP_LOCAL_TRANSFORM,
+        COMP_VELOCITY,
+    };
     use glam::Vec3;
 
     #[test]
@@ -835,10 +1282,9 @@ mod tests {
     }
 
     #[test]
-    fn archetype_cow_clone_shares_until_mutated() {
+    fn archetype_cow_clone_shares_until_mutated_and_deferred_cow_skips_clean_reads() {
         let mut store = ArchetypeStore::new(1, COMP_LOCAL_TRANSFORM | COMP_VELOCITY);
         let cap = store.chunk_capacity as u32;
-        // Fill chunk 0 and allocate chunk 1
         for i in 0..(cap + 5) {
             let e = EntityId::new(i, 1, 0, 0);
             let (c, r) = store.push_empty_row(e);
@@ -855,17 +1301,20 @@ mod tests {
         assert!(store.is_chunk_shared(0));
         assert!(store.is_chunk_shared(1));
 
-        // Mutate only chunk 1 -> chunk 0 MUST stay shared!
-        store.set_component(
-            COMP_BIT_LOCAL_TRANSFORM,
-            1,
-            0,
-            LocalTransform::from_position(Vec3::new(999.0, 0.0, 0.0)),
+        // Deferred CoW: inspecting via `ChunkColMut` Deref WITHOUT DerefMut on chunk 0 keeps chunk 0 shared!
+        store.for_each_chunk_col_deferred_mut::<LocalTransform>(
+            COMP_ID_LOCAL_TRANSFORM,
+            5,
+            |_ids, mut col| {
+                // Only mutate if x >= cap (which is true ONLY in chunk 1, false in chunk 0!)
+                if col.iter().any(|t| t.position.x >= cap as f32) {
+                    col[0].position.x = 999.0;
+                }
+            },
         );
-        assert!(store.is_chunk_shared(0));
-        assert!(!store.is_chunk_shared(1));
+        assert!(store.is_chunk_shared(0), "chunk 0 was read-only and must stay zero-copy shared!");
+        assert!(!store.is_chunk_shared(1), "chunk 1 was written and must fork via CoW!");
 
-        // Snapshot copy retains original value
         let orig = cow
             .get_component::<LocalTransform>(COMP_BIT_LOCAL_TRANSFORM, 1, 0)
             .unwrap();

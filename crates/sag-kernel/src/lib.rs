@@ -11,16 +11,35 @@
 pub mod arena;
 pub mod clock;
 pub mod hash;
+pub mod job_pool;
+pub mod math;
+pub mod prof;
 pub mod rng;
 pub mod scheduler;
+pub mod slab;
 
-pub use arena::FrameArena;
-pub use clock::{FixedClock, DEFAULT_FIXED_DT, DEFAULT_FIXED_HZ};
+pub use arena::{
+    FrameArena, PagedFrameArena, ARENA_OVERFLOW_PAGE_BYTES, DEFAULT_WORKER_ARENA_BYTES,
+};
+pub use clock::{
+    FixedClock, DEFAULT_FIXED_DT, DEFAULT_FIXED_HZ, DEFAULT_FIXED_STEP_NS, MAX_PPM_ADJUST,
+    NANOS_PER_SEC,
+};
 pub use hash::{hash_bytes, hash_bytes_u64, hash_str_u32, hash_str_u64};
+pub use job_pool::JobPool;
+pub use prof::{
+    ChromeTraceEvent, CrashFlightReport, RollingProfiler, RollingStats, SystemRingBuffer,
+    PROF_RING_LEN,
+};
 pub use rng::DeterministicRng;
 pub use scheduler::{
+    CommandSortKey, ComponentBitset, DagCycleError, DagSystemSpec, DeterministicCommandQueue,
     ExecutionStage, FramePerfDigest, SystemAccess, SystemDescriptor, SystemTiming, TickDag,
     TickGroup,
+};
+pub use slab::{
+    ChunkPage, ChunkSlabAllocator, LargeChunkPage, SlabStats, CHUNK_PAGE_BYTES,
+    LARGE_CHUNK_PAGE_BYTES,
 };
 
 use thiserror::Error;
@@ -105,14 +124,19 @@ mod tests {
     #[test]
     fn clock_clamped_and_reset() {
         let mut clock = FixedClock::with_hz(60.0);
+        assert_eq!(clock.step_ns, DEFAULT_FIXED_STEP_NS);
         let steps = clock.advance_clamped(1.0, 4);
         assert_eq!(steps, 4);
         assert_eq!(clock.tick, 4);
-        assert_eq!(clock.accumulator, 0.0);
+        assert_eq!(clock.step_ns, DEFAULT_FIXED_STEP_NS);
+        assert!(clock.accum_ns < clock.effective_step_ns());
+        assert!((0.0..=1.0).contains(&clock.alpha()));
 
         clock.reset();
         assert_eq!(clock.tick, 0);
+        assert_eq!(clock.accum_ns, 0);
         assert_eq!(clock.accumulator, 0.0);
+        assert_eq!(clock.step_ns, DEFAULT_FIXED_STEP_NS);
         assert!((clock.fixed_dt - (1.0 / 60.0)).abs() < 1e-7);
     }
 
@@ -440,5 +464,281 @@ mod tests {
         let parsed: FramePerfDigest =
             serde_json::from_str(&json).expect("deserialize FramePerfDigest");
         assert_eq!(digest, parsed);
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2B v2.0 Kernel Tests (JobPool, Slab, PagedFrameArena, ns Clock, libm, Bitset DAG, Prof)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn job_pool_deterministic_across_1_4_8_16_threads_and_propagates_panics() {
+        let mut baseline = Vec::new();
+        for threads in [1usize, 4, 8, 16] {
+            let pool = JobPool::with_threads(threads);
+            assert_eq!(pool.thread_count(), threads);
+
+            let mut values: Vec<u64> = (0..10_000).collect();
+            pool.par_chunks_mut(&mut values, 256, |worker_slot, start_idx, sub| {
+                pool.with_worker_arena(worker_slot, |arena| {
+                    let scratch = arena.alloc_bytes(64, 64);
+                    scratch[0] = (start_idx & 0xFF) as u8;
+                });
+                for (local_i, v) in sub.iter_mut().enumerate() {
+                    let idx = (start_idx + local_i) as u64;
+                    *v = v.wrapping_mul(6364136223846793005).wrapping_add(idx ^ 0xA5A5);
+                }
+            });
+
+            let chunk_hashes = pool.par_map_chunks_deterministic(values.len(), 512, |_slot, range| {
+                let mut h = blake3::Hasher::new();
+                for &v in &values[range] {
+                    h.update(&v.to_le_bytes());
+                }
+                *h.finalize().as_bytes()
+            });
+
+            let mut root = blake3::Hasher::new();
+            for ch in &chunk_hashes {
+                root.update(ch);
+            }
+            let digest = *root.finalize().as_bytes();
+            if baseline.is_empty() {
+                baseline = digest.to_vec();
+            } else {
+                assert_eq!(
+                    baseline.as_slice(),
+                    digest.as_slice(),
+                    "mismatch on {threads} threads"
+                );
+            }
+            assert!(pool.worker_arena_high_water_bytes() >= 64);
+            pool.reset_worker_arenas();
+        }
+
+        // Verify worker panic propagates cleanly without deadlocking the pool
+        let pool = JobPool::with_threads(4);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.execute_tasks(8, |_slot, idx| {
+                if idx == 5 {
+                    panic!("deliberate worker test panic");
+                }
+            });
+        }));
+        assert!(caught.is_err());
+
+        // Pool remains healthy after catching a task panic!
+        let mut after = vec![1u32; 128];
+        pool.par_chunks_mut(&mut after, 16, |_, _, s| {
+            for x in s {
+                *x += 2;
+            }
+        });
+        assert!(after.iter().all(|&x| x == 3));
+    }
+
+    #[test]
+    fn paged_frame_arena_chains_overflow_pages_without_panicking() {
+        let mut arena = PagedFrameArena::with_page_config(256, 512, 2);
+        assert_eq!(arena.page_count(), 1);
+
+        let a = arena.alloc_bytes(200, 64);
+        assert_eq!((a.as_ptr() as usize) % 64, 0);
+        a.fill(0x11);
+
+        // Exceeds primary 256B page -> chains 512B overflow page without panic
+        let b = arena.alloc_bytes(400, 64);
+        assert_eq!((b.as_ptr() as usize) % 64, 0);
+        b.fill(0x22);
+        assert_eq!(arena.page_count(), 2);
+
+        // Oversized spike > 512B -> allocates dedicated spike page, trimmed on reset
+        let spike = arena.alloc_bytes(2048, 64);
+        assert_eq!((spike.as_ptr() as usize) % 64, 0);
+        spike.fill(0x33);
+        assert_eq!(arena.page_count(), 3);
+        let peak = arena.high_water_mark();
+        assert!(peak >= 2648);
+
+        arena.reset();
+        assert_eq!(arena.bytes_used(), 0);
+        assert_eq!(arena.page_count(), 2); // capped at max_retained_pages = 2
+        assert_eq!(arena.high_water_mark(), peak);
+    }
+
+    #[test]
+    fn chunk_slab_allocator_guarantees_64b_alignment_and_reuses_pages() {
+        let slab = ChunkSlabAllocator::with_pool_caps(4, 2);
+        let mut p1 = slab.alloc_16k();
+        assert_eq!((p1.0.as_ptr() as usize) % 64, 0);
+        std::sync::Arc::make_mut(&mut p1).0[0] = 0xFE;
+        let p1_addr = p1.0.as_ptr() as usize;
+
+        slab.release_16k(p1);
+        assert_eq!(slab.stats().pooled_16k_pages, 1);
+
+        // Re-allocating reuses the exact pooled page and zeroes its bytes
+        let p2 = slab.alloc_16k();
+        assert_eq!(p2.0.as_ptr() as usize, p1_addr);
+        assert_eq!(p2.0[0], 0);
+
+        let big = slab.alloc_64k();
+        assert_eq!((big.0.as_ptr() as usize) % 64, 0);
+        slab.release_64k(big);
+        assert_eq!(slab.stats().pooled_64k_pages, 1);
+    }
+
+    #[test]
+    fn nanosecond_clock_ppm_nudge_and_phase_preserving_clamp() {
+        let mut clock = FixedClock::new();
+        assert_eq!(clock.step_ns, DEFAULT_FIXED_STEP_NS);
+
+        // Spiral-of-death clamp on advance_ns_clamped preserves fractional sub-tick phase!
+        let step = clock.effective_step_ns();
+        let half_step = step / 2;
+        let steps = clock.advance_ns_clamped(step * 10 + half_step, 4);
+        assert_eq!(steps, 4);
+        assert_eq!(clock.tick, 4);
+        assert_eq!(clock.accum_ns, half_step);
+        assert!((clock.alpha() - 0.5).abs() < 0.01);
+
+        // Test +/-2% ppm clamping and faster/slower effective step
+        clock.set_ppm_adjust(50_000); // clamps to +20_000 (+2%)
+        assert_eq!(clock.ppm_adjust, MAX_PPM_ADJUST);
+        assert!(clock.effective_step_ns() < step);
+
+        clock.set_ppm_adjust(-50_000); // clamps to -20_000 (-2%)
+        assert_eq!(clock.ppm_adjust, -MAX_PPM_ADJUST);
+        assert!(clock.effective_step_ns() > step);
+    }
+
+    #[test]
+    fn libm_deterministic_math_and_yxz_euler_roundtrip() {
+        assert_eq!(math::canonicalize_f32_bits(-0.0), 0);
+        assert_eq!(math::canonicalize_f32_bits(0.0), 0);
+        assert_eq!(
+            math::canonicalize_f32_bits(f32::from_bits(0x7FC0_1234)),
+            math::CANONICAL_NAN_BITS_F32
+        );
+
+        let ypr = [45.0_f32, -20.0_f32, 15.0_f32];
+        let q = math::quat_from_euler_yxz_deg(ypr);
+        let back = math::quat_to_euler_yxz_deg(q);
+        for i in 0..3 {
+            assert!(
+                (ypr[i] - back[i]).abs() < 1e-3,
+                "Euler YXZ mismatch at {i}: {ypr:?} vs {back:?}"
+            );
+        }
+
+        let q_id = [0.0, 0.0, 0.0, 1.0];
+        let mid = math::quat_slerp_det(q_id, q, 0.5);
+        let full_ang = math::quat_angle_between_det(q_id, q);
+        let half_ang = math::quat_angle_between_det(q_id, mid);
+        assert!((half_ang - full_ang * 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bitset_dag_supports_high_component_ids_without_disjointness_and_cycle_detection() {
+        // Two writers to ComponentId(50_000) that have mutually exclusive `without` filters
+        // (`Player` = 1 vs `Enemy` = 2) can execute in the SAME parallel batch!
+        let specs = vec![
+            DagSystemSpec::new("move_players", TickGroup::FixedSimPlugins)
+                .read_id(1)
+                .write_id(50_000)
+                .without_id(2),
+            DagSystemSpec::new("move_enemies", TickGroup::FixedSimPlugins)
+                .read_id(2)
+                .write_id(50_000)
+                .without_id(1),
+            DagSystemSpec::new("post_check", TickGroup::FixedSimPlugins)
+                .read_id(50_000)
+                .after("move_players"),
+        ];
+
+        let stages = TickDag::compile_specs(&specs).expect("valid DAG should compile");
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].system_ids, vec!["move_players", "move_enemies"]);
+        assert_eq!(stages[1].system_ids, vec!["post_check"]);
+
+        // Explicit cycle A -> B -> A must return DagCycleError
+        let cyclic = vec![
+            DagSystemSpec::new("sys_a", TickGroup::FixedSimPlugins).before("sys_b"),
+            DagSystemSpec::new("sys_b", TickGroup::FixedSimPlugins).before("sys_a"),
+        ];
+        assert!(TickDag::compile_specs(&cyclic).is_err());
+
+        // DeterministicCommandQueue merges multi-threaded pushes in exact CommandSortKey order
+        let pool = JobPool::with_threads(8);
+        let cmd_q: DeterministicCommandQueue<u32> = DeterministicCommandQueue::with_workers(8);
+        pool.execute_tasks(64, |slot, task_idx| {
+            let chunk_key = (63 - task_idx) as u32;
+            cmd_q.push(slot, CommandSortKey::new(1, chunk_key, 0, 0), chunk_key * 10);
+        });
+        let drained = cmd_q.drain_deterministic();
+        assert_eq!(drained.len(), 64);
+        for (expected_chunk, (key, val)) in drained.into_iter().enumerate() {
+            assert_eq!(key.chunk_key, expected_chunk as u32);
+            assert_eq!(val, (expected_chunk as u32) * 10);
+        }
+    }
+
+    #[test]
+    fn rolling_profiler_computes_true_256_tick_percentiles_and_chrome_trace() {
+        let mut prof = RollingProfiler::new();
+        // Record 1 spike of 5000 us followed by 256 samples of 100..=355 us:
+        // Once 256 newer samples arrive, the old 5000 us spike rolls out of the 256-tick ring!
+        prof.record_system("physics", TickGroup::FixedSimPhysics, 5_000, 2_500);
+        assert_eq!(prof.stats_for("physics").unwrap().max_us, 5_000);
+
+        for i in 0..256u64 {
+            prof.record_system("physics", TickGroup::FixedSimPhysics, 100 + i, 2_500);
+        }
+        let st = prof.stats_for("physics").unwrap();
+        assert_eq!(st.sample_count, 256);
+        assert_eq!(st.max_us, 355); // 5000 us rolled off!
+        assert!(st.p50_us >= 225 && st.p50_us <= 230);
+        assert!(st.p99_us >= 350 && st.p99_us <= 355);
+
+        let trace_json = prof.export_chrome_trace_json().unwrap();
+        assert!(trace_json.contains("\"traceEvents\""));
+    }
+
+    #[test]
+    fn clock_advance_preserves_exact_16_666_667_step_ns_and_reentrant_arena_is_deadlock_free() {
+        let mut c = FixedClock::new();
+        assert_eq!(c.step_ns, DEFAULT_FIXED_STEP_NS);
+        let _ = c.advance(0.016);
+        assert_eq!(
+            c.step_ns, DEFAULT_FIXED_STEP_NS,
+            "FixedClock::advance must not drift 16_666_667 ns to 16_666_668 ns"
+        );
+
+        // Spiral-of-death clamp via f32 `advance_clamped` preserves sub-tick phase too!
+        let mut c2 = FixedClock::new();
+        let steps = c2.advance_clamped(0.175, 4); // 175_000_000 ns -> 10.499999 ticks -> clamps to 4, keeps ~0.5 phase
+        assert_eq!(steps, 4);
+        assert_eq!(c2.step_ns, DEFAULT_FIXED_STEP_NS);
+        assert!(c2.accum_ns > 7_000_000 && c2.accum_ns < 9_500_000);
+        assert!((c2.alpha() - 0.5).abs() < 0.05);
+
+        // Direct mutation of `pub fixed_dt` still updates `step_ns`
+        c2.fixed_dt = 0.0625;
+        let _ = c2.advance(0.0625);
+        assert_eq!(c2.step_ns, 62_500_000);
+
+        // Nested / re-entrant `with_worker_arena` on the same worker slot must not deadlock
+        let pool = JobPool::with_threads(2);
+        let sum = pool.with_worker_arena(0, |outer| {
+            let a = outer.alloc_bytes(64, 64);
+            a[0] = 19;
+            let inner_v = pool.with_worker_arena(0, |inner| {
+                let b = inner.alloc_bytes(64, 64);
+                b[0] = 23;
+                b[0]
+            });
+            a[0] + inner_v
+        });
+        assert_eq!(sum, 42);
+        assert!(pool.worker_arena_high_water_bytes() >= 128);
     }
 }

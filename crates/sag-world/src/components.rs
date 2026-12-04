@@ -1,7 +1,20 @@
-use glam::{Mat4, Quat, Vec3};
-use serde::{Deserialize, Serialize};
+//! Core ECS components, dynamic `ComponentTypeInfo` descriptors (`0..=65,534`),
+//! `SocketDef`, and `ObjectArchetypeManifest` (`TDD-004`).
 
-/// Bitmask type identifying the set of core components present on an archetype.
+use std::any::TypeId;
+use std::collections::BTreeMap;
+use std::mem::{align_of, size_of};
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use sag_sdk::PawnInputState;
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::cell::WorldPos;
+use crate::entity::{ArchetypeNetIndex, ComponentId, ObjectArchetypeId, SocketHash};
+
+/// Bitmask type identifying the set of low-64 components present on an archetype.
 pub type ComponentMask = u64;
 
 pub const COMP_BIT_LOCAL_TRANSFORM: u8 = 0;
@@ -12,6 +25,26 @@ pub const COMP_BIT_DASH_STATE: u8 = 4;
 pub const COMP_BIT_PLAYER_CONTROLLED: u8 = 5;
 pub const COMP_BIT_PHYSICS_BODY: u8 = 6;
 pub const COMP_BIT_SEMANTIC_META: u8 = 7;
+pub const COMP_BIT_WORLD_POS: u8 = 8;
+pub const COMP_BIT_PREV_GLOBAL_TRANSFORM: u8 = 9;
+pub const COMP_BIT_PAWN_INPUT: u8 = 10;
+pub const COMP_BIT_ARCHETYPE_INSTANCE: u8 = 11;
+
+pub const COMP_ID_LOCAL_TRANSFORM: ComponentId = ComponentId(0);
+pub const COMP_ID_GLOBAL_TRANSFORM: ComponentId = ComponentId(1);
+pub const COMP_ID_VELOCITY: ComponentId = ComponentId(2);
+pub const COMP_ID_HEALTH: ComponentId = ComponentId(3);
+pub const COMP_ID_DASH_STATE: ComponentId = ComponentId(4);
+pub const COMP_ID_PLAYER_CONTROLLED: ComponentId = ComponentId(5);
+pub const COMP_ID_PHYSICS_BODY: ComponentId = ComponentId(6);
+pub const COMP_ID_SEMANTIC_META: ComponentId = ComponentId(7);
+pub const COMP_ID_WORLD_POS: ComponentId = ComponentId(8);
+pub const COMP_ID_PREV_GLOBAL_TRANSFORM: ComponentId = ComponentId(9);
+pub const COMP_ID_PAWN_INPUT: ComponentId = ComponentId(10);
+pub const COMP_ID_ARCHETYPE_INSTANCE: ComponentId = ComponentId(11);
+
+/// First `ComponentId` available for dynamic user/plugin `Pod` components (`12..=65,534`).
+pub const FIRST_DYNAMIC_COMPONENT_ID: u16 = 12;
 
 pub const COMP_LOCAL_TRANSFORM: ComponentMask = 1 << COMP_BIT_LOCAL_TRANSFORM;
 pub const COMP_GLOBAL_TRANSFORM: ComponentMask = 1 << COMP_BIT_GLOBAL_TRANSFORM;
@@ -21,8 +54,12 @@ pub const COMP_DASH_STATE: ComponentMask = 1 << COMP_BIT_DASH_STATE;
 pub const COMP_PLAYER_CONTROLLED: ComponentMask = 1 << COMP_BIT_PLAYER_CONTROLLED;
 pub const COMP_PHYSICS_BODY: ComponentMask = 1 << COMP_BIT_PHYSICS_BODY;
 pub const COMP_SEMANTIC_META: ComponentMask = 1 << COMP_BIT_SEMANTIC_META;
+pub const COMP_WORLD_POS: ComponentMask = 1 << COMP_BIT_WORLD_POS;
+pub const COMP_PREV_GLOBAL_TRANSFORM: ComponentMask = 1 << COMP_BIT_PREV_GLOBAL_TRANSFORM;
+pub const COMP_PAWN_INPUT: ComponentMask = 1 << COMP_BIT_PAWN_INPUT;
+pub const COMP_ARCHETYPE_INSTANCE: ComponentMask = 1 << COMP_BIT_ARCHETYPE_INSTANCE;
 
-/// Local-space TRS transform relative to the entity's parent (or world origin for roots).
+/// Local-space TRS transform relative to the entity's parent (or world/cell origin for roots).
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct LocalTransform {
     pub position: Vec3,
@@ -42,7 +79,6 @@ impl Default for LocalTransform {
 }
 
 impl LocalTransform {
-    /// Construct a transform at `position` with identity rotation and unit scale.
     #[inline]
     pub fn from_position(position: Vec3) -> Self {
         Self {
@@ -51,7 +87,6 @@ impl LocalTransform {
         }
     }
 
-    /// Convert this TRS transform into a 4x4 homogeneous transform matrix.
     #[inline]
     pub fn to_matrix(self) -> Mat4 {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.position)
@@ -65,7 +100,8 @@ impl LocalTransform {
 }
 
 /// World-space 4x4 transform matrix computed by `HierarchyGraph::sync_transforms`.
-#[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug, Pod, Zeroable, Serialize, Deserialize)]
 pub struct GlobalTransform {
     pub matrix: Mat4,
 }
@@ -85,7 +121,6 @@ impl GlobalTransform {
         Self { matrix }
     }
 
-    /// Extract world-space translation from the matrix's 4th column.
     #[inline]
     pub fn translation(&self) -> Vec3 {
         self.matrix.w_axis.truncate()
@@ -98,8 +133,25 @@ impl GlobalTransform {
     }
 }
 
+/// Previous-tick world-space 4x4 transform matrix for butter-smooth `120–240 Hz` `alpha()` render interpolation.
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug, Pod, Zeroable, Serialize, Deserialize)]
+pub struct PrevGlobalTransform {
+    pub matrix: Mat4,
+}
+
+impl Default for PrevGlobalTransform {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            matrix: Mat4::IDENTITY,
+        }
+    }
+}
+
 /// Linear and angular velocity in world space (m/s and rad/s).
-#[derive(Copy, Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Velocity {
     pub linear: Vec3,
     pub angular: Vec3,
@@ -121,7 +173,8 @@ impl Velocity {
 }
 
 /// Entity health pool.
-#[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug, Pod, Zeroable, Serialize, Deserialize)]
 pub struct Health {
     pub current: f32,
     pub max: f32,
@@ -149,7 +202,8 @@ impl Health {
 }
 
 /// Dash ability state used by player movement / Tier-2 WASM dash plugin.
-#[derive(Copy, Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
 pub struct DashState {
     pub remaining_cd: f32,
     pub active_timer: f32,
@@ -205,7 +259,6 @@ impl Default for ColliderSpec {
 }
 
 impl ColliderSpec {
-    /// Conservative local-space AABB half-extents for spatial probes.
     #[inline]
     pub fn half_extents_aabb(self) -> Vec3 {
         match self {
@@ -309,6 +362,107 @@ impl PhysicsBody {
     }
 }
 
+/// Links an instantiated entity back to its authored `objects/<slug>/archetype.ron` bundle (`XDRIFT-10`).
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
+pub struct ArchetypeInstance {
+    pub archetype_id: ObjectArchetypeId,
+    /// Per-component override bitmask protecting explicitly customized instance fields during `propagate`.
+    pub override_mask: u64,
+}
+
+/// Named socket transform on an [`ObjectArchetypeManifest`] (`"muzzle"`, `"head"`, `"seat_driver"`, `OQ-004-11`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SocketDef {
+    pub name: String,
+    pub name_hash: SocketHash,
+    pub local_transform: LocalTransform,
+}
+
+impl SocketDef {
+    pub fn new(name: impl Into<String>, local_transform: LocalTransform) -> Self {
+        let name = name.into();
+        let name_hash = SocketHash::from_name(&name);
+        Self {
+            name,
+            name_hash,
+            local_transform,
+        }
+    }
+}
+
+/// Authored Object Archetype manifest (`objects/<slug>/archetype.ron`, `XDRIFT-10`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ObjectArchetypeManifest {
+    pub slug: String,
+    pub id: ObjectArchetypeId,
+    pub net_index: ArchetypeNetIndex,
+    pub sockets: Vec<SocketDef>,
+    pub default_collider: Option<PhysicsBody>,
+    pub default_health: Option<Health>,
+    pub config_refs: Vec<String>,
+}
+
+impl ObjectArchetypeManifest {
+    pub fn new(slug: impl Into<String>, net_index: u32) -> Self {
+        let slug = slug.into();
+        let id = ObjectArchetypeId::from_slug(&slug);
+        Self {
+            slug,
+            id,
+            net_index: ArchetypeNetIndex(net_index),
+            sockets: Vec::new(),
+            default_collider: None,
+            default_health: None,
+            config_refs: Vec::new(),
+        }
+    }
+
+    pub fn socket_matrix(&self, hash: SocketHash) -> Option<Mat4> {
+        self.sockets
+            .iter()
+            .find(|s| s.name_hash == hash)
+            .map(|s| s.local_transform.to_matrix())
+    }
+}
+
+/// Registry mapping `ObjectArchetypeId(u64) <-> ArchetypeNetIndex(u32)` and resolving sockets in headless & client builds.
+#[derive(Clone, Debug, Default)]
+pub struct ArchetypeRegistry {
+    by_id: BTreeMap<ObjectArchetypeId, ObjectArchetypeManifest>,
+    by_slug: BTreeMap<String, ObjectArchetypeId>,
+}
+
+impl ArchetypeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, mut manifest: ObjectArchetypeManifest) -> ObjectArchetypeId {
+        if manifest.id == ObjectArchetypeId::NONE {
+            manifest.id = ObjectArchetypeId::from_slug(&manifest.slug);
+        }
+        if manifest.net_index.0 == 0 && !self.by_id.contains_key(&manifest.id) {
+            manifest.net_index = ArchetypeNetIndex((self.by_id.len() + 1) as u32);
+        }
+        let id = manifest.id;
+        self.by_slug.insert(manifest.slug.clone(), id);
+        self.by_id.insert(id, manifest);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, id: ObjectArchetypeId) -> Option<&ObjectArchetypeManifest> {
+        self.by_id.get(&id)
+    }
+
+    #[inline]
+    pub fn get_by_slug(&self, slug: &str) -> Option<&ObjectArchetypeManifest> {
+        let &id = self.by_slug.get(slug)?;
+        self.by_id.get(&id)
+    }
+}
+
 /// AI-readable semantic metadata binding an entity to asset slots, volumes, blueprints, and shared configs.
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct SemanticMeta {
@@ -335,16 +489,420 @@ impl SemanticMeta {
     }
 }
 
+// =============================================================================
+// Dynamic `65,535`-Component Runtime Descriptor Registry (`TDD-004` §3.1)
+// =============================================================================
+
+/// Function pointer that hashes one initialized element at `row_ptr` into `blake3::Hasher`
+/// (canonicalizing `-0.0` / NaN and skipping any struct padding bytes!).
+pub type RowHashFn = unsafe fn(*const u8, usize, &mut blake3::Hasher);
+
+/// Function pointer that writes the component's `Default` value into `dst_ptr`.
+pub type RowInitFn = unsafe fn(*mut u8, usize);
+
+/// Runtime layout, initialization, and canonical hashing metadata for any `ComponentId(0..=65,534)`.
+#[derive(Clone)]
+pub struct ComponentTypeInfo {
+    pub id: ComponentId,
+    pub name: String,
+    pub name_hash_u32: u32,
+    pub type_id: Option<TypeId>,
+    pub elem_size: usize,
+    pub elem_align: usize,
+    pub is_pod: bool,
+    pub default_bytes: SmallVec<[u8; 64]>,
+    /// Sorted byte offsets of `f32` scalar/vector/matrix words inside dynamic `Pod` structs
+    /// so `hash_row` canonicalizes `-0.0 -> +0.0` and `NaN -> 0x7FC0_0000` without touching integer fields!
+    pub f32_byte_offsets: SmallVec<[u16; 8]>,
+    pub init_fn: Option<RowInitFn>,
+    pub hash_fn: RowHashFn,
+}
+
+impl ComponentTypeInfo {
+    /// Hashes one component value at `ptr` (`elem_size` bytes), canonicalizing IEEE-754 `-0.0` and
+    /// `NaN` bit patterns on any declared `f32` field offsets.
+    ///
+    /// # Safety
+    /// Caller guarantees `ptr` points to at least `elem_size` initialized bytes.
+    #[inline]
+    pub unsafe fn hash_row(&self, ptr: *const u8, elem_size: usize, hasher: &mut blake3::Hasher) {
+        if self.f32_byte_offsets.is_empty() {
+            unsafe {
+                (self.hash_fn)(ptr, elem_size, hasher);
+            }
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, elem_size) };
+        let mut cursor = 0usize;
+        for &off_u16 in &self.f32_byte_offsets {
+            let off = off_u16 as usize;
+            if off < cursor || off.saturating_add(4) > elem_size {
+                continue;
+            }
+            if off > cursor {
+                hasher.update(&slice[cursor..off]);
+            }
+            let f = f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]);
+            hash_f32(hasher, f);
+            cursor = off + 4;
+        }
+        if cursor < elem_size {
+            hasher.update(&slice[cursor..elem_size]);
+        }
+    }
+}
+
+/// Extracts sorted 4-byte `f32` word offsets from `(field_ty, byte_offset, byte_size)` schema triples.
+pub fn extract_f32_byte_offsets<'a>(
+    fields: impl IntoIterator<Item = (&'a str, u16, u16)>,
+) -> SmallVec<[u16; 8]> {
+    let mut offsets = SmallVec::<[u16; 8]>::new();
+    for (raw_ty, byte_offset, byte_size) in fields {
+        let ty = raw_ty.trim();
+        let is_f32_composite = ty == "f32"
+            || ty.starts_with("[f32;")
+            || ty == "Vec2"
+            || ty.ends_with("::Vec2")
+            || ty == "Vec3"
+            || ty.ends_with("::Vec3")
+            || ty == "Vec3A"
+            || ty.ends_with("::Vec3A")
+            || ty == "Vec4"
+            || ty.ends_with("::Vec4")
+            || ty == "Quat"
+            || ty.ends_with("::Quat")
+            || ty == "Mat2"
+            || ty.ends_with("::Mat2")
+            || ty == "Mat3"
+            || ty.ends_with("::Mat3")
+            || ty == "Mat4"
+            || ty.ends_with("::Mat4");
+        if is_f32_composite && byte_size >= 4 {
+            let words = (byte_size / 4) as usize;
+            for w in 0..words {
+                offsets.push(byte_offset.saturating_add((w * 4) as u16));
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+impl std::fmt::Debug for ComponentTypeInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComponentTypeInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("elem_size", &self.elem_size)
+            .field("elem_align", &self.elem_align)
+            .field("is_pod", &self.is_pod)
+            .finish()
+    }
+}
+
+unsafe fn hash_pod_f32_canonical(ptr: *const u8, elem_size: usize, hasher: &mut blake3::Hasher) {
+    let slice = unsafe { std::slice::from_raw_parts(ptr, elem_size) };
+    // Hash exact bytes (Pod types have zero uninitialized padding bytes!)
+    hasher.update(slice);
+}
+
+unsafe fn init_typed<T: Default>(ptr: *mut u8, _elem_size: usize) {
+    unsafe {
+        (ptr as *mut T).write(T::default());
+    }
+}
+
+unsafe fn hash_local_transform(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const LocalTransform) };
+    v.hash_into(h);
+}
+unsafe fn hash_global_transform(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const GlobalTransform) };
+    v.hash_into(h);
+}
+unsafe fn hash_prev_global_transform(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const PrevGlobalTransform) };
+    for f in v.matrix.to_cols_array() {
+        hash_f32(h, f);
+    }
+}
+unsafe fn hash_velocity(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const Velocity) };
+    v.hash_into(h);
+}
+unsafe fn hash_health(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const Health) };
+    v.hash_into(h);
+}
+unsafe fn hash_dash_state(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const DashState) };
+    v.hash_into(h);
+}
+unsafe fn hash_player_controlled(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const PlayerControlled) };
+    v.hash_into(h);
+}
+unsafe fn hash_physics_body(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const PhysicsBody) };
+    v.hash_into(h);
+}
+unsafe fn hash_world_pos(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const WorldPos) };
+    for c in v.cell {
+        h.update(&c.to_le_bytes());
+    }
+    for l in v.local {
+        hash_f32(h, l);
+    }
+}
+unsafe fn hash_pawn_input(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const PawnInputState) };
+    for a in v.move_axis {
+        hash_f32(h, a);
+    }
+    h.update(&v.action_bits.to_le_bytes());
+    h.update(&v.prev_action_bits.to_le_bytes());
+    hash_f32(h, v.aim_yaw_rad);
+    hash_f32(h, v.aim_pitch_rad);
+    h.update(&v.possession_seq.to_le_bytes());
+}
+unsafe fn hash_arch_instance(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const ArchetypeInstance) };
+    h.update(&v.archetype_id.0.to_le_bytes());
+    h.update(&v.override_mask.to_le_bytes());
+}
+
+/// Deterministic registry of all built-in and dynamically registered `ComponentId(u16)` columns.
+#[derive(Clone, Debug)]
+pub struct ComponentRegistry {
+    infos: Vec<ComponentTypeInfo>,
+    by_name: BTreeMap<String, ComponentId>,
+    by_type: BTreeMap<TypeId, ComponentId>,
+}
+
+impl Default for ComponentRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
+}
+
+impl ComponentRegistry {
+    pub fn with_builtins() -> Self {
+        let mut reg = Self {
+            infos: Vec::with_capacity(16),
+            by_name: BTreeMap::new(),
+            by_type: BTreeMap::new(),
+        };
+
+        reg.push_builtin::<LocalTransform>("LocalTransform", false, hash_local_transform); // 0
+        reg.push_builtin::<GlobalTransform>("GlobalTransform", true, hash_global_transform); // 1
+        reg.push_builtin::<Velocity>("Velocity", true, hash_velocity); // 2
+        reg.push_builtin::<Health>("Health", true, hash_health); // 3
+        reg.push_builtin::<DashState>("DashState", true, hash_dash_state); // 4
+        reg.push_builtin::<PlayerControlled>("PlayerControlled", false, hash_player_controlled); // 5
+        reg.push_builtin::<PhysicsBody>("PhysicsBody", false, hash_physics_body); // 6
+        // Slot 7 = SemanticMeta (stored in CoW Vec<SemanticMeta> side column on chunk, elem_size = 0 in Pod page)
+        let sem_id = ComponentId(7);
+        reg.by_name.insert("SemanticMeta".to_string(), sem_id);
+        reg.by_type.insert(TypeId::of::<SemanticMeta>(), sem_id);
+        reg.infos.push(ComponentTypeInfo {
+            id: sem_id,
+            name: "SemanticMeta".to_string(),
+            name_hash_u32: sag_sdk::fnv1a_u32("SemanticMeta"),
+            type_id: Some(TypeId::of::<SemanticMeta>()),
+            elem_size: 0,
+            elem_align: 1,
+            is_pod: false,
+            default_bytes: SmallVec::new(),
+            f32_byte_offsets: SmallVec::new(),
+            init_fn: None,
+            hash_fn: hash_pod_f32_canonical,
+        });
+
+        reg.push_builtin::<WorldPos>("WorldPos", true, hash_world_pos); // 8
+        reg.push_builtin::<PrevGlobalTransform>(
+            "PrevGlobalTransform",
+            true,
+            hash_prev_global_transform,
+        ); // 9
+        reg.push_builtin::<PawnInputState>("PawnInputState", true, hash_pawn_input); // 10
+        reg.push_builtin::<ArchetypeInstance>("ArchetypeInstance", true, hash_arch_instance); // 11
+
+        debug_assert_eq!(reg.infos.len(), FIRST_DYNAMIC_COMPONENT_ID as usize);
+        reg
+    }
+
+    fn push_builtin<T: Default + 'static>(
+        &mut self,
+        name: &str,
+        is_pod: bool,
+        hash_fn: RowHashFn,
+    ) {
+        let id = ComponentId(self.infos.len() as u16);
+        let tid = TypeId::of::<T>();
+        self.by_name.insert(name.to_string(), id);
+        self.by_type.insert(tid, id);
+        self.infos.push(ComponentTypeInfo {
+            id,
+            name: name.to_string(),
+            name_hash_u32: sag_sdk::fnv1a_u32(name),
+            type_id: Some(tid),
+            elem_size: size_of::<T>(),
+            elem_align: align_of::<T>(),
+            is_pod,
+            default_bytes: SmallVec::new(),
+            f32_byte_offsets: SmallVec::new(),
+            init_fn: Some(init_typed::<T>),
+            hash_fn,
+        });
+    }
+
+    /// Registers a static Rust `#[repr(C)] Pod` component type (idempotent if already registered!).
+    pub fn register_pod<T: Pod + Default + Send + Sync + 'static>(&mut self, name: &str) -> ComponentId {
+        if let Some(&existing) = self.by_type.get(&TypeId::of::<T>()) {
+            return existing;
+        }
+        if let Some(&existing_by_name) = self.by_name.get(name) {
+            self.by_type.insert(TypeId::of::<T>(), existing_by_name);
+            return existing_by_name;
+        }
+        assert!(
+            self.infos.len() < (u16::MAX as usize),
+            "exceeded 65,535 dynamic ECS ComponentIds"
+        );
+        let id = ComponentId(self.infos.len() as u16);
+        let def_val = T::default();
+        let def_bytes = SmallVec::from_slice(bytemuck::bytes_of(&def_val));
+        let tid = TypeId::of::<T>();
+
+        self.by_name.insert(name.to_string(), id);
+        self.by_type.insert(tid, id);
+        self.infos.push(ComponentTypeInfo {
+            id,
+            name: name.to_string(),
+            name_hash_u32: sag_sdk::fnv1a_u32(name),
+            type_id: Some(tid),
+            elem_size: size_of::<T>(),
+            elem_align: align_of::<T>(),
+            is_pod: true,
+            default_bytes: def_bytes,
+            f32_byte_offsets: SmallVec::new(),
+            init_fn: Some(init_typed::<T>),
+            hash_fn: hash_pod_f32_canonical,
+        });
+        id
+    }
+
+    /// Registers a `#[sag_component]` `Pod` type, automatically extracting `f32` field byte offsets
+    /// for IEEE-754 `-0.0` / `NaN` canonical `state_hash()` digests!
+    pub fn register_sag_component<
+        T: Pod + Default + sag_sdk::SagComponentMeta + Send + Sync + 'static,
+    >(
+        &mut self,
+    ) -> ComponentId {
+        let id = self.register_pod::<T>(T::COMPONENT_NAME);
+        let schemas = T::field_schemas();
+        let f32_offs = extract_f32_byte_offsets(
+            schemas
+                .iter()
+                .map(|s| (s.ty, s.byte_offset, s.byte_size)),
+        );
+        self.set_f32_byte_offsets(id, &f32_offs);
+        id
+    }
+
+    /// Updates the canonical `f32` word byte offsets for a dynamic `Pod` component (`id >= 12`).
+    pub fn set_f32_byte_offsets(&mut self, id: ComponentId, offsets: &[u16]) {
+        if let Some(info) = self.infos.get_mut(id.index()) {
+            if info.id.0 >= FIRST_DYNAMIC_COMPONENT_ID {
+                info.f32_byte_offsets = SmallVec::from_slice(offsets);
+                info.f32_byte_offsets.sort_unstable();
+                info.f32_byte_offsets.dedup();
+            }
+        }
+    }
+
+    /// Registers a dynamic `Pod` component declared by a WASM plugin's `PluginManifestDto`!
+    pub fn register_raw_pod(
+        &mut self,
+        name: &str,
+        elem_size: usize,
+        elem_align: usize,
+        default_bytes: Option<&[u8]>,
+    ) -> ComponentId {
+        if let Some(&existing) = self.by_name.get(name) {
+            let info = &mut self.infos[existing.index()];
+            // Allow live binary migration to update size/align when hot-swapping!
+            if info.id.0 >= FIRST_DYNAMIC_COMPONENT_ID {
+                info.elem_size = elem_size;
+                info.elem_align = elem_align.max(1);
+                if let Some(db) = default_bytes {
+                    info.default_bytes = SmallVec::from_slice(db);
+                } else {
+                    info.default_bytes.resize(elem_size, 0);
+                }
+            }
+            return existing;
+        }
+        assert!(
+            self.infos.len() < (u16::MAX as usize),
+            "exceeded 65,535 dynamic ECS ComponentIds"
+        );
+        let id = ComponentId(self.infos.len() as u16);
+        let mut def = SmallVec::new();
+        if let Some(db) = default_bytes {
+            def.extend_from_slice(db);
+        } else {
+            def.resize(elem_size, 0);
+        }
+        self.by_name.insert(name.to_string(), id);
+        self.infos.push(ComponentTypeInfo {
+            id,
+            name: name.to_string(),
+            name_hash_u32: sag_sdk::fnv1a_u32(name),
+            type_id: None,
+            elem_size,
+            elem_align: elem_align.max(1),
+            is_pod: true,
+            default_bytes: def,
+            f32_byte_offsets: SmallVec::new(),
+            init_fn: None,
+            hash_fn: hash_pod_f32_canonical,
+        });
+        id
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.infos.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.infos.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, id: ComponentId) -> Option<&ComponentTypeInfo> {
+        self.infos.get(id.index())
+    }
+
+    #[inline]
+    pub fn id_by_name(&self, name: &str) -> Option<ComponentId> {
+        self.by_name.get(name).copied()
+    }
+
+    #[inline]
+    pub fn id_by_type<T: 'static>(&self) -> Option<ComponentId> {
+        self.by_type.get(&TypeId::of::<T>()).copied()
+    }
+}
+
 /// Canonicalize `f32` before hashing (`-0.0 -> +0.0`, canonical NaN bit pattern).
 #[inline]
 pub(crate) fn hash_f32(hasher: &mut blake3::Hasher, value: f32) {
-    let bits = if value == 0.0 {
-        0.0f32.to_bits()
-    } else if value.is_nan() {
-        0x7FC0_0000u32
-    } else {
-        value.to_bits()
-    };
+    let bits = sag_kernel::math::canonicalize_f32_bits(value);
     hasher.update(&bits.to_le_bytes());
 }
 
@@ -388,7 +946,6 @@ mod tests {
 
     #[test]
     fn semantic_meta_config_refs_serde_default_and_hash() {
-        // Legacy RON without config_refs must deserialize cleanly with empty Vec.
         let legacy_ron = r#"SemanticMeta(
             name: "Pillar",
             role: "cover",
@@ -406,7 +963,6 @@ mod tests {
         let roundtrip: SemanticMeta = ron::from_str(&ron_out).expect("deserialize");
         assert_eq!(roundtrip.config_refs, vec!["movement", "dash"]);
 
-        // Hash must change when config_refs changes and remain deterministic.
         let hash_of = |m: &SemanticMeta| {
             let mut h = blake3::Hasher::new();
             m.hash_into(&mut h);

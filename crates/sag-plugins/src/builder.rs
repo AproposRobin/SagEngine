@@ -1,4 +1,5 @@
-//! Incremental `wasm32-unknown-unknown` plugin builder and Tier-2 crate scaffolder.
+//! Incremental `wasm32-unknown-unknown` plugin builder (with automatic Windows MSVC
+//! `link.exe` + Windows SDK discovery outside a VS Developer Prompt!) and Tier-2 crate scaffolder (`TDD-004` §3.3).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,19 +13,207 @@ use crate::error::{PluginBuildDiagnostic, PluginError};
 /// Result of a successful incremental WASM plugin build.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginBuildOutput {
-    /// Crate/plugin name built.
     pub plugin_name: String,
-    /// Path to the produced `.wasm` binary inside the target cache directory.
     pub wasm_path: PathBuf,
-    /// Compiled `.wasm` bytes ready for [`crate::WasmPluginInstance`] or hot-swap.
     #[serde(skip)]
     pub wasm_bytes: Vec<u8>,
-    /// Deterministic BLAKE3 digest of `wasm_bytes`.
     pub wasm_hash: [u8; 32],
-    /// Wall-clock compilation time in milliseconds.
     pub elapsed_ms: u64,
-    /// Non-fatal warnings or notes emitted by rustc during compilation.
     pub diagnostics: Vec<PluginBuildDiagnostic>,
+}
+
+/// Discovered Windows MSVC host toolchain + Windows 10/11 SDK environment paths.
+#[derive(Clone, Debug, Default)]
+pub struct MsvcToolchainEnv {
+    pub msvc_bin: PathBuf,
+    pub sdk_bin: Option<PathBuf>,
+    pub lib_dirs: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+}
+
+/// Discovers installed Visual Studio MSVC `link.exe` + Windows Kits `10` libraries on Windows
+/// even when invoked outside a Developer PowerShell (`vswhere.exe` + direct filesystem fallback).
+#[cfg(target_os = "windows")]
+pub fn discover_windows_msvc_env() -> Option<MsvcToolchainEnv> {
+    let mut vs_roots: Vec<PathBuf> = Vec::new();
+
+    // 1. Query `vswhere.exe` if present
+    let vswhere = PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if vswhere.is_file() {
+        if let Ok(out) = Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        vs_roots.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Direct filesystem scan fallback across VS 2019 / 2022 / 18+ roots
+    for prog_root in [r"C:\Program Files\Microsoft Visual Studio", r"C:\Program Files (x86)\Microsoft Visual Studio"] {
+        if let Ok(years) = std::fs::read_dir(prog_root) {
+            for yr in years.flatten() {
+                if let Ok(editions) = std::fs::read_dir(yr.path()) {
+                    for ed in editions.flatten() {
+                        let p = ed.path();
+                        if p.join("VC").join("Tools").join("MSVC").is_dir() {
+                            vs_roots.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pick newest MSVC toolset version containing Hostx64\x64\link.exe
+    let mut msvc_versions: Vec<PathBuf> = Vec::new();
+    for root in vs_roots {
+        let msvc_base = root.join("VC").join("Tools").join("MSVC");
+        if let Ok(entries) = std::fs::read_dir(msvc_base) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.join("bin")
+                    .join("Hostx64")
+                    .join("x64")
+                    .join("link.exe")
+                    .is_file()
+                {
+                    msvc_versions.push(p);
+                }
+            }
+        }
+    }
+    msvc_versions.sort();
+    let msvc_dir = msvc_versions.pop()?;
+
+    // Discover newest Windows Kits 10 SDK containing um\x64\kernel32.lib & ucrt\x64\ucrt.lib
+    let kits_root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10");
+    let mut sdk_versions: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(kits_root.join("Lib")) {
+        for e in entries.flatten() {
+            let ver_path = e.path();
+            if ver_path.join("um").join("x64").join("kernel32.lib").is_file()
+                && ver_path.join("ucrt").join("x64").join("ucrt.lib").is_file()
+            {
+                if let Some(name) = e.file_name().to_str() {
+                    sdk_versions.push(name.to_string());
+                }
+            }
+        }
+    }
+    sdk_versions.sort();
+    let sdk_ver = sdk_versions.pop()?;
+
+    let msvc_bin = msvc_dir.join("bin").join("Hostx64").join("x64");
+    let sdk_bin_candidate = kits_root.join("bin").join(&sdk_ver).join("x64");
+    let sdk_bin = sdk_bin_candidate.is_dir().then_some(sdk_bin_candidate);
+
+    let lib_dirs = vec![
+        msvc_dir.join("lib").join("x64"),
+        kits_root.join("Lib").join(&sdk_ver).join("um").join("x64"),
+        kits_root
+            .join("Lib")
+            .join(&sdk_ver)
+            .join("ucrt")
+            .join("x64"),
+    ];
+    let include_dirs = vec![
+        msvc_dir.join("include"),
+        kits_root.join("Include").join(&sdk_ver).join("ucrt"),
+        kits_root.join("Include").join(&sdk_ver).join("um"),
+        kits_root.join("Include").join(&sdk_ver).join("shared"),
+    ];
+
+    Some(MsvcToolchainEnv {
+        msvc_bin,
+        sdk_bin,
+        lib_dirs,
+        include_dirs,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_windows_msvc_env(cmd: &mut Command) {
+    let has_link_in_path = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("link.exe").is_file()))
+        .unwrap_or(false);
+    if has_link_in_path && std::env::var_os("LIB").is_some() {
+        return;
+    }
+
+    let Some(env) = discover_windows_msvc_env() else {
+        return;
+    };
+
+    let cl_exe = env.msvc_bin.join("cl.exe");
+    let lib_exe = env.msvc_bin.join("lib.exe");
+    // Scope MSVC compiler/archiver env vars strictly to the Windows x64 host target so cross-compiling
+    // `--target wasm32-unknown-unknown` never overrides target `CC` / `AR` with x86_64 `cl.exe`!
+    if cl_exe.is_file() {
+        if std::env::var_os("HOST_CC").is_none() {
+            cmd.env("HOST_CC", &cl_exe);
+        }
+        if std::env::var_os("CC_x86_64_pc_windows_msvc").is_none() {
+            cmd.env("CC_x86_64_pc_windows_msvc", &cl_exe);
+        }
+    }
+    if lib_exe.is_file() {
+        if std::env::var_os("HOST_AR").is_none() {
+            cmd.env("HOST_AR", &lib_exe);
+        }
+        if std::env::var_os("AR_x86_64_pc_windows_msvc").is_none() {
+            cmd.env("AR_x86_64_pc_windows_msvc", &lib_exe);
+        }
+    }
+    if std::env::var_os("VCINSTALLDIR").is_none() {
+        // `msvc_bin` is `<VSRoot>\VC\Tools\MSVC\<ver>\bin\Hostx64\x64` -> `<VSRoot>\VC\` is 5 parents up.
+        if let Some(vc_dir) = env
+            .msvc_bin
+            .ancestors()
+            .nth(5)
+            .filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("VC")))
+        {
+            let mut vc_str = vc_dir.as_os_str().to_os_string();
+            vc_str.push("\\");
+            cmd.env("VCINSTALLDIR", vc_str);
+        }
+    }
+
+    let mut path_entries = vec![env.msvc_bin];
+    if let Some(sb) = env.sdk_bin {
+        path_entries.push(sb);
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined_path) = std::env::join_paths(path_entries) {
+        cmd.env("PATH", joined_path);
+    }
+
+    if std::env::var_os("LIB").is_none() {
+        if let Ok(joined_lib) = std::env::join_paths(env.lib_dirs) {
+            cmd.env("LIB", joined_lib);
+        }
+    }
+    if std::env::var_os("INCLUDE").is_none() {
+        if let Ok(joined_inc) = std::env::join_paths(env.include_dirs) {
+            cmd.env("INCLUDE", joined_inc);
+        }
+    }
 }
 
 /// Incremental `cargo` driver that compiles Tier-2 plugin crates to `wasm32-unknown-unknown`
@@ -35,14 +224,12 @@ pub struct IncrementalWasmBuilder {
 }
 
 impl IncrementalWasmBuilder {
-    /// Creates a new builder storing build artifacts in `cache_dir` (e.g. `.sag_cache/target`).
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             cache_dir: cache_dir.into(),
         }
     }
 
-    /// Returns the shared Cargo target cache directory.
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
@@ -68,8 +255,8 @@ impl IncrementalWasmBuilder {
         std::fs::create_dir_all(&self.cache_dir)?;
 
         let started = Instant::now();
-        let output = Command::new("cargo")
-            .arg("build")
+        let mut cmd = Command::new("cargo");
+        cmd.arg("build")
             .arg("--manifest-path")
             .arg(&manifest_path)
             .arg("--target")
@@ -77,8 +264,33 @@ impl IncrementalWasmBuilder {
             .arg("--release")
             .arg("--target-dir")
             .arg(&self.cache_dir)
-            .arg("--message-format=json")
-            .output()?;
+            .arg("--offline")
+            .arg("--message-format=json");
+
+        #[cfg(target_os = "windows")]
+        apply_windows_msvc_env(&mut cmd);
+
+        let mut output = cmd.output()?;
+        // If `--offline` failed solely because an uncached external crate needed fetching, retry without `--offline`.
+        if !output.status.success() {
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            if stderr_text.contains("--offline") {
+                let mut retry = Command::new("cargo");
+                retry
+                    .arg("build")
+                    .arg("--manifest-path")
+                    .arg(&manifest_path)
+                    .arg("--target")
+                    .arg("wasm32-unknown-unknown")
+                    .arg("--release")
+                    .arg("--target-dir")
+                    .arg(&self.cache_dir)
+                    .arg("--message-format=json");
+                #[cfg(target_os = "windows")]
+                apply_windows_msvc_env(&mut retry);
+                output = retry.output()?;
+            }
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -137,8 +349,6 @@ impl IncrementalWasmBuilder {
 }
 
 /// Parses newline-delimited JSON output from `cargo build --message-format=json`.
-///
-/// Returns `(diagnostics, first_wasm_artifact_path)`.
 pub fn parse_cargo_json_messages(stdout: &str) -> (Vec<PluginBuildDiagnostic>, Option<PathBuf>) {
     let mut diagnostics = Vec::new();
     let mut wasm_artifact: Option<PathBuf> = None;
@@ -227,10 +437,6 @@ pub fn parse_cargo_json_messages(stdout: &str) -> (Vec<PluginBuildDiagnostic>, O
 }
 
 /// Generates a ready-to-compile Tier-2 gameplay plugin crate inside `plugins_dir/<name>/`.
-///
-/// The scaffolded crate is wired to `sag-sdk` with `crate-type = ["cdylib", "rlib"]` so it
-/// builds both as a hot-swappable `wasm32-unknown-unknown` sandbox module and as a static
-/// native shipping crate.
 pub fn scaffold_plugin(plugins_dir: &Path, name: &str) -> Result<PathBuf, PluginError> {
     validate_plugin_name(name)?;
 
@@ -267,11 +473,13 @@ sag-sdk = {{ workspace = true }}
     );
 
     let lib_rs = format!(
-        r#"//! Scaffolded Sagittarius Tier-2 gameplay plugin `{name}`.
+        r#"//! Scaffolded Sagittarius v2.0 stateless Tier-2 gameplay plugin `{name}`.
 
 use sag_sdk::prelude::*;
 
 #[sag_config(path = "configs/{snake_name}.ron")]
+#[repr(C)]
+#[derive(Copy, PartialEq, Pod, Zeroable)]
 pub struct {config_struct} {{
     #[range(1.0..50.0)]
     pub impulse_speed: f32,
@@ -289,7 +497,8 @@ impl Default for {config_struct} {{
 }}
 
 #[sag_component(version = 1, replicate = "OwnerPredicted")]
-#[derive(Default)]
+#[repr(C)]
+#[derive(Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct {state_struct} {{
     pub remaining_cd: f32,
     pub active_timer: f32,
@@ -297,34 +506,49 @@ pub struct {state_struct} {{
 
 #[sag_system(
     group = "FixedSimPlugins",
-    reads = [{config_struct}, InputState],
-    writes = [{state_struct}, Velocity]
+    reads = [PawnInputState],
+    writes = [{state_struct}]
 )]
-pub fn {system_fn}(rows: &mut [EntityBatchRow]) {{
-    for row in rows.iter_mut() {{
-        let prev_cd = row.dash_remaining_cd;
-        row.dash_remaining_cd = (row.dash_remaining_cd - row.dt).max(0.0);
-        if (row.dash_remaining_cd - prev_cd).abs() > 0.0 {{
-            row.mark_dirty();
+pub fn {system_fn}(
+    ctx: &mut SagSystemCtx<'_>,
+    inputs: &[PawnInputState],
+    states: &mut [{state_struct}],
+) {{
+    let dt = ctx.fixed_dt();
+    let cfg = ctx.config::<{config_struct}>();
+    for (inp, st) in inputs.iter().zip(states.iter_mut()) {{
+        st.remaining_cd = (st.remaining_cd - dt).max(0.0);
+        st.active_timer = (st.active_timer - dt).max(0.0);
+        if inp.is_pressed(ACTION_DASH) && st.remaining_cd <= 0.0 {{
+            st.remaining_cd = cfg.cooldown_sec;
+            st.active_timer = 0.18;
         }}
     }}
 }}
 
 #[sag_plugin(name = "{name}", version = "0.1.0")]
-#[derive(Default)]
 pub struct {plugin_struct};
 
-impl SagBatchPlugin for {plugin_struct} {{
-    fn name(&self) -> &'static str {{
-        Self::PLUGIN_NAME
+impl SagPlugin for {plugin_struct} {{
+    fn manifest() -> PluginManifestDto {{
+        PluginManifestDto {{
+            abi_version: sag_sdk::SAG_ABI_VERSION,
+            plugin_name: Self::PLUGIN_NAME.to_string(),
+            plugin_version: Self::PLUGIN_VERSION.to_string(),
+            components: vec![PluginComponentDecl::of::<{state_struct}>()],
+            configs: vec![PluginConfigDecl::of::<{config_struct}>()],
+            systems: vec![PluginSystemDecl::from_dag({system_fn}_dag_descriptor())],
+        }}
     }}
 
-    fn tick_batch(&mut self, rows: &mut [EntityBatchRow]) {{
-        {system_fn}(rows);
+    fn exec_system(system_idx: usize, ctx: &mut SagSystemCtx<'_>, cols: &mut [RawColBorrow]) {{
+        if system_idx == 0 {{
+            {system_fn}_exec_columns(ctx, cols);
+        }}
     }}
 }}
 
-export_wasm_plugin!({plugin_struct});
+export_sag_plugin!({plugin_struct});
 "#
     );
 
@@ -341,7 +565,7 @@ fn validate_plugin_name(name: &str) -> Result<(), PluginError> {
     };
     if !first.is_ascii_alphabetic() {
         return Err(PluginError::InvalidPluginName(name.to_string()));
-    }
+    };
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(PluginError::InvalidPluginName(name.to_string()));
     }

@@ -1229,7 +1229,7 @@ impl WindowedApp {
                 );
                 let mut flags_map = std::collections::BTreeMap::new();
                 for eid in rt.world.entities() {
-                    flags_map.insert(eid.canonical().raw(), eid.flags());
+                    flags_map.insert(eid.canonical().raw(), rt.world.flags(eid));
                 }
                 (overlays, rt.ledger.clone(), flags_map)
             };
@@ -1245,7 +1245,7 @@ impl WindowedApp {
                     let flags = entity_flags
                         .get(&eid.canonical().raw())
                         .copied()
-                        .unwrap_or(eid.flags());
+                        .unwrap_or(0);
                     compute_entity_highlight(
                         eid.raw(),
                         flags,

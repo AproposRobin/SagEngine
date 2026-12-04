@@ -1,9 +1,11 @@
 //! Tier-1 declarative logic blueprint schema validator and deterministic VM
 //! for Sagittarius Engine (`FixedSimBlueprints`).
 
+pub mod bytecode;
 pub mod schema;
 pub mod vm;
 
+pub use bytecode::{BpInstruction, CompiledBlueprint, CompiledState};
 pub use schema::{
     blueprint_schema_json, is_valid_cfg_ref, levenshtein, resolve_config_value,
     validate_blueprint_ron, BlueprintDiagnostic, BlueprintDoc, BpAction, BpValue, StateDef,
@@ -13,6 +15,9 @@ pub use vm::{
     BlueprintError, BlueprintVm, BpEntityRuntime, BpEvent, MAX_OPS_PER_TICK,
     MAX_TRANSITIONS_PER_TICK,
 };
+
+#[doc(hidden)]
+pub use sag_world;
 
 #[cfg(test)]
 mod tests {
@@ -251,25 +256,29 @@ BlueprintDoc(
         let physics = PhysicsWorld::new();
 
         let turret = world.spawn();
-        world.set_local_transform(
-            turret,
-            LocalTransform {
-                position: Vec3::ZERO,
-                rotation: Quat::IDENTITY,
-                scale: Vec3::ONE,
-            },
-        );
+        world
+            .set_local_transform(
+                turret,
+                LocalTransform {
+                    position: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                },
+            )
+            .unwrap();
 
         let player = world.spawn();
-        world.add_tag(player, "Player");
-        world.set_local_transform(
-            player,
-            LocalTransform {
-                position: Vec3::new(0.0, 0.0, -5.0),
-                rotation: Quat::IDENTITY,
-                scale: Vec3::ONE,
-            },
-        );
+        world.add_tag(player, "Player").unwrap();
+        world
+            .set_local_transform(
+                player,
+                LocalTransform {
+                    position: Vec3::new(0.0, 0.0, -5.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                },
+            )
+            .unwrap();
 
         vm.attach(turret, "bp/turret_guard")
             .expect("attach turret blueprint");
@@ -377,5 +386,281 @@ BlueprintDoc(
         // Faulted entities are skipped on subsequent ticks.
         let events_after = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
         assert!(events_after.is_empty());
+    }
+
+    #[test]
+    fn vm_fsm_rolls_back_with_world_snapshot_and_supports_v2_schema() {
+        let v2_ron = r#"
+Blueprint(
+  id: "bp/v2_drone",
+  schema_version: 2,
+  target_archetype: "drone_scout",
+  state_machine: StateMachine(
+    initial: "Patrol",
+    states: {
+      "Patrol": State(
+        on_tick: [
+          SenseRadius(tag: "Player", radius: "@cfg.detect_range", out: "enemy"),
+          IfHas(var: "enemy", then: [Transition("Engage")]),
+        ],
+      ),
+      "Engage": State(
+        on_enter: [
+          PlayOwnedAudio(slot: "slot://sfx/drone_alert"),
+          SpawnVfx(slot: "slot://vfx/ thruster_flare", socket: Some("muzzle")),
+        ],
+        on_tick: [
+          CooldownGate(key: "burst", seconds: 0.5, actions: [
+            SpawnArchetype(slug: "plasma_bolt", socket: Some("muzzle"), impulse_speed: Some("@cfg.bolt_speed")),
+          ]),
+        ],
+      ),
+    },
+  ),
+)
+"#;
+        let (doc, warnings) = validate_blueprint_ron(v2_ron).expect("v2 RON must validate");
+        assert!(warnings.is_empty());
+        assert_eq!(doc.schema_version, 2);
+        assert_eq!(doc.target_archetype, vec!["drone_scout".to_string()]);
+
+        let configs = turret_config_store();
+        let physics = PhysicsWorld::new();
+        let mut world = World::new();
+        world.set_tick(1);
+
+        let drone = world.spawn();
+        world
+            .set_local_transform(drone, LocalTransform::from_position(Vec3::ZERO))
+            .unwrap();
+
+        let player = world.spawn();
+        world.add_tag(player, "Player").unwrap();
+        // Start player outside detect_range (20m > 12m)
+        world
+            .set_local_transform(player, LocalTransform::from_position(Vec3::new(0.0, 0.0, -20.0)))
+            .unwrap();
+
+        let mut vm = BlueprintVm::new();
+        vm.upsert_blueprint(doc);
+        assert!(vm.compiled("bp/v2_drone").unwrap().instructions.len() >= 4);
+        vm.attach(drone, "bp/v2_drone").unwrap();
+
+        // Tick at t=1: stays in Patrol; commit CoW snapshot!
+        let ev1 = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert!(ev1.is_empty());
+        assert_eq!(vm.runtime(drone).unwrap().current_state, "Patrol");
+        let snap1 = world.commit_snapshot();
+
+        // Move player inside range -> transitions to Engage, spawns plasma_bolt & sets cooldown!
+        world.advance_tick();
+        world
+            .set_local_transform(player, LocalTransform::from_position(Vec3::new(0.0, 0.0, -5.0)))
+            .unwrap();
+        let ev2 = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert!(ev2.iter().any(|e| e.kind == "PlayOwnedAudio"));
+        assert!(ev2.iter().any(|e| e.kind == "SpawnVfx"));
+
+        world.advance_tick();
+        let ev3 = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert!(ev3.iter().any(|e| e.kind == "SpawnArchetype"));
+        assert_eq!(vm.runtime(drone).unwrap().current_state, "Engage");
+        assert_eq!(world.entity_count(), 3); // drone + player + spawned plasma_bolt
+
+        // Roll back world to tick 1 -> FSM state, cooldowns, entity count & state_hash all rewind!
+        world.restore_snapshot(1).unwrap();
+        vm.sync_from_world(&world);
+        assert_eq!(vm.runtime(drone).unwrap().current_state, "Patrol");
+        assert!(vm.runtime(drone).unwrap().cooldowns.is_empty());
+        assert_eq!(world.entity_count(), 2);
+        assert_eq!(world.state_hash(), snap1.state_hash);
+    }
+
+    #[test]
+    fn canonical_tdd_002_v2_blueprint_executes_initial_on_enter_and_socket_spawn() {
+        // Exact canonical `TDD-002` lines 138-163 v2 blueprint snippet!
+        let tdd_002_ron = r#"
+Blueprint(
+    id: "sentry_turret",
+    schema_version: 2,
+    target_archetype: "sentry_turret",
+    state_machine: StateMachine(
+        initial: "Idle",
+        states: {
+            "Idle": State(
+                on_enter: [SetBlackboardFloat(key: "scan_phase", value: 0.25)],
+                on_tick: [
+                    SenseRadius(tag: "Player", radius: "@cfg.turret.detect_range", out: "target"),
+                    IfHas("target", Transition("Tracking")),
+                ],
+            ),
+            "Tracking": State(
+                on_tick: [
+                    RotateToward(target: "target", speed_deg: "@cfg.turret.turn_speed"),
+                    IfLineOfSight("target", [
+                        CooldownGate(key: "fire", seconds: "@cfg.turret.fire_interval", actions: [
+                            SpawnArchetype(archetype: "plasma_bolt", socket: "muzzle", speed: "@cfg.turret.bolt_speed"),
+                            PlayOwnedAudio(slot: "fire_sfx"),
+                            SpawnOwnedVfx(slot: "muzzle_flash", socket: "muzzle"),
+                        ]),
+                    ]),
+                    IfLostTarget("target", timeout: 2.0, Transition("Idle")),
+                ],
+            ),
+        },
+    ),
+)
+"#;
+        let (doc, warnings) =
+            validate_blueprint_ron(tdd_002_ron).expect("canonical TDD-002 RON must validate cleanly");
+        assert!(warnings.is_empty());
+
+        let mut configs = turret_config_store();
+        let mut doc_turret = configs.get_doc("turret").unwrap().clone();
+        doc_turret.fields.insert(
+            "fire_interval".into(),
+            ConfigFieldDef {
+                value: ConfigValue::Float(0.5),
+                default_value: ConfigValue::Float(0.5),
+                min: Some(0.05),
+                max: Some(10.0),
+                unit: None,
+                description: String::new(),
+                human_tuned: false,
+            },
+        );
+        configs.register_default(doc_turret);
+
+        let mut world = World::new();
+        let mut sentry_arch = sag_world::ObjectArchetypeManifest::new("sentry_turret", 1);
+        sentry_arch.sockets.push(sag_world::SocketDef::new(
+            "muzzle",
+            LocalTransform::from_position(Vec3::new(0.0, 1.0, -1.5)),
+        ));
+        let sentry_arch_id = world.object_archetypes_mut().register(sentry_arch);
+
+        let mut bolt_arch = sag_world::ObjectArchetypeManifest::new("plasma_bolt", 2);
+        bolt_arch.default_health = Some(sag_world::Health::new(10.0));
+        bolt_arch.default_collider = Some(sag_world::PhysicsBody::dynamic_sphere(0.15, true));
+        world.object_archetypes_mut().register(bolt_arch);
+
+        let pedestal = world.spawn();
+        world
+            .set_local_transform(pedestal, LocalTransform::from_position(Vec3::new(5.0, 2.0, 0.0)))
+            .unwrap();
+        let turret = world.spawn();
+        world
+            .set_local_transform(turret, LocalTransform::from_position(Vec3::new(0.0, 0.5, 0.0)))
+            .unwrap();
+        world
+            .set_archetype_instance(
+                turret,
+                sag_world::ArchetypeInstance {
+                    archetype_id: sentry_arch_id,
+                    override_mask: 0,
+                },
+            )
+            .unwrap();
+        world.set_parent(turret, pedestal).unwrap();
+
+        let player = world.spawn();
+        world.add_tag(player, "Player").unwrap();
+        world
+            .set_local_transform(player, LocalTransform::from_position(Vec3::new(5.0, 2.5, -8.0)))
+            .unwrap();
+
+        let physics = PhysicsWorld::new();
+        let mut vm = BlueprintVm::new();
+        vm.upsert_blueprint(doc);
+        vm.attach(turret, "sentry_turret").unwrap();
+
+        // Tick 1: initial `on_enter` sets `scan_phase = 0.25`, `on_tick` senses Player & transitions to Tracking!
+        let _ = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        let rt1 = vm.runtime(turret).unwrap();
+        assert_eq!(rt1.blackboard.get("scan_phase").copied(), Some(0.25));
+        assert_eq!(rt1.current_state, "Tracking");
+
+        // Tick 2: in Tracking, `SpawnArchetype` spawns `plasma_bolt` at parented world muzzle `(5.0, 3.5, -1.5)`!
+        let ev2 = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert!(ev2.iter().any(|e| e.kind == "SpawnArchetype"));
+        assert!(ev2.iter().any(|e| e.kind == "SpawnVfx" && e.detail == "muzzle_flash@muzzle"));
+
+        let bolt_id = world
+            .entities()
+            .into_iter()
+            .find(|&id| {
+                world
+                    .get_semantic_meta(id)
+                    .is_some_and(|m| m.slot_id == "plasma_bolt")
+            })
+            .expect("plasma_bolt entity spawned with SemanticMeta");
+        let bolt_pos = world.get_local_transform(bolt_id).unwrap().position;
+        assert!((bolt_pos - Vec3::new(5.0, 3.5, -1.5)).length() < 1e-3);
+        let bolt_vel = world.get_velocity(bolt_id).unwrap().linear;
+        assert!((bolt_vel - Vec3::new(0.0, 0.0, -32.0)).length() < 1e-3);
+        assert_eq!(world.get_health(bolt_id).unwrap().max, 10.0);
+        assert!(world.get_physics_body(bolt_id).is_some());
+    }
+
+    #[test]
+    fn vm_interleaved_attach_detach_restore_snapshot_and_fork_world_isolation() {
+        let configs = turret_config_store();
+        let physics = PhysicsWorld::new();
+        let mut world = World::new();
+
+        let turret = world.spawn();
+        world
+            .set_local_transform(turret, LocalTransform::from_position(Vec3::ZERO))
+            .unwrap();
+        let player = world.spawn();
+        world.add_tag(player, "Player").unwrap();
+        world
+            .set_local_transform(player, LocalTransform::from_position(Vec3::new(0.0, 0.0, -5.0)))
+            .unwrap();
+
+        let (doc, _) = validate_blueprint_ron(sample_turret_ron()).unwrap();
+        let mut vm = BlueprintVm::new();
+        vm.upsert_blueprint(doc);
+        vm.attach(turret, "bp/turret_guard").unwrap();
+
+        // Advance so turret transitions from "Idle" -> "Tracking" and commit snapshot at tick 1.
+        world.set_tick(1);
+        let _ = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert_eq!(vm.runtime(turret).unwrap().current_state, "Tracking");
+        world.commit_snapshot();
+
+        // Mutate future timeline: detach `turret`, spawn + attach `extra`, then rewind `restore_snapshot(1)`!
+        world.advance_tick();
+        vm.detach(turret);
+        let extra = world.spawn();
+        world
+            .set_local_transform(extra, LocalTransform::from_position(Vec3::new(20.0, 0.0, 0.0)))
+            .unwrap();
+        vm.attach(extra, "bp/turret_guard").unwrap();
+
+        world.restore_snapshot(1).expect("rewind to tick 1");
+
+        // `tick_all` MUST discard stale pre-restore `pending_detach(turret)` & `pending_attach(extra)`!
+        let _ = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert_eq!(
+            vm.runtime(turret).unwrap().current_state,
+            "Tracking",
+            "stale pending_detach before restore_snapshot must not erase restored Tracking state!"
+        );
+        assert!(vm.runtime(extra).is_none());
+
+        // Fork an independent world, despawn `turret` in `world`, step `world`, then step `forked`
+        // sharing the same `vm` — `forked` must retain its own intact `turret` runtime!
+        let mut forked = world.fork_snapshot();
+        assert!(world.despawn(turret));
+        let _ = vm.tick_all(&mut world, &physics, &configs, 1.0 / 60.0);
+        assert!(vm.runtime(turret).is_none());
+
+        let _ = vm.tick_all(&mut forked, &physics, &configs, 1.0 / 60.0);
+        assert_eq!(
+            vm.runtime(turret).unwrap().current_state,
+            "Tracking",
+            "forked World must resync its own blueprint_runtimes cleanly via timeline_epoch!"
+        );
     }
 }

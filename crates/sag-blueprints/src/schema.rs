@@ -9,6 +9,7 @@ use sag_config::{ConfigStore, ConfigValue};
 /// Known Tier-1 action variant names used for typo diagnostics.
 pub const KNOWN_ACTION_NAMES: &[&str] = &[
     "SenseRadius",
+    "SetBlackboardFloat",
     "IfHas",
     "IfLineOfSight",
     "IfLostTarget",
@@ -16,18 +17,55 @@ pub const KNOWN_ACTION_NAMES: &[&str] = &[
     "RotateToward",
     "MoveToward",
     "SpawnProjectile",
+    "SpawnArchetype",
     "ApplyDamage",
     "PlayAudio",
+    "PlayOwnedAudio",
+    "SpawnVfx",
+    "SpawnOwnedVfx",
     "EmitEvent",
     "Transition",
 ];
 
-/// Top-level Tier-1 declarative logic blueprint document.
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StringOrVecVisitor;
+
+    impl<'de> Visitor<'de> for StringOrVecVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an archetype slug string or sequence of component/archetype strings")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(vec![v.to_string()])
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(vec![v])
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVecVisitor)
+}
+
+/// Top-level Tier-1 declarative logic blueprint document (`schema_version` 1 or 2).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct BlueprintDoc {
     pub id: String,
     pub schema_version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub target_archetype: Vec<String>,
     pub state_machine: StateMachineDef,
 }
@@ -263,6 +301,10 @@ pub enum BpAction {
         radius: BpValue,
         out: String,
     },
+    SetBlackboardFloat {
+        key: String,
+        value: BpValue,
+    },
     IfHas {
         var: String,
         then: Vec<BpAction>,
@@ -293,12 +335,29 @@ pub enum BpAction {
         slot: String,
         speed: BpValue,
     },
+    SpawnArchetype {
+        #[serde(alias = "archetype")]
+        slug: String,
+        #[serde(default)]
+        socket: Option<String>,
+        #[serde(default, alias = "speed")]
+        impulse_speed: Option<BpValue>,
+    },
     ApplyDamage {
         target: String,
         amount: BpValue,
     },
     PlayAudio {
         slot: String,
+    },
+    PlayOwnedAudio {
+        slot: String,
+    },
+    #[serde(alias = "SpawnOwnedVfx")]
+    SpawnVfx {
+        slot: String,
+        #[serde(default)]
+        socket: Option<String>,
     },
     EmitEvent {
         name: String,
@@ -376,15 +435,24 @@ where
 pub fn validate_blueprint_ron(
     raw: &str,
 ) -> Result<(BlueprintDoc, Vec<BlueprintDiagnostic>), Vec<BlueprintDiagnostic>> {
-    let doc = match ron::de::from_str::<BlueprintDoc>(raw) {
+    let ron_opts =
+        ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+    let doc = match ron_opts.from_str::<BlueprintDoc>(raw) {
         Ok(doc) => doc,
         Err(first_err) => {
             let normalized = normalize_ron_aliases(raw);
-            match ron::de::from_str::<BlueprintDoc>(&normalized) {
+            match ron_opts.from_str::<BlueprintDoc>(&normalized) {
                 Ok(doc) => doc,
-                Err(_) => {
-                    let err_msg = first_err.to_string();
-                    let suggested_fix = suggest_parse_fix(&err_msg);
+                Err(norm_err) => {
+                    let first_msg = first_err.to_string();
+                    let norm_msg = norm_err.to_string();
+                    let err_msg = if first_msg.contains("Expected struct `BlueprintDoc`") {
+                        norm_msg
+                    } else {
+                        first_msg
+                    };
+                    let suggested_fix = suggest_parse_fix(&err_msg)
+                        .or_else(|| suggest_parse_fix(&first_err.to_string()));
                     return Err(vec![BlueprintDiagnostic {
                         severity: "Error".to_string(),
                         code: "SAG_BP_E001_PARSE".to_string(),
@@ -514,6 +582,9 @@ fn validate_action_list(
             BpAction::SenseRadius { radius, .. } => {
                 validate_bp_value(state_name, phase, "radius", radius, diagnostics);
             }
+            BpAction::SetBlackboardFloat { value, .. } => {
+                validate_bp_value(state_name, phase, "value", value, diagnostics);
+            }
             BpAction::IfHas { then, .. } | BpAction::IfLineOfSight { then, .. } => {
                 validate_action_list(state_name, phase, then, states, state_names, diagnostics);
             }
@@ -536,10 +607,18 @@ fn validate_action_list(
             BpAction::SpawnProjectile { speed, .. } => {
                 validate_bp_value(state_name, phase, "speed", speed, diagnostics);
             }
+            BpAction::SpawnArchetype { impulse_speed, .. } => {
+                if let Some(spd) = impulse_speed {
+                    validate_bp_value(state_name, phase, "impulse_speed", spd, diagnostics);
+                }
+            }
             BpAction::ApplyDamage { amount, .. } => {
                 validate_bp_value(state_name, phase, "amount", amount, diagnostics);
             }
-            BpAction::PlayAudio { .. } | BpAction::EmitEvent { .. } => {}
+            BpAction::PlayAudio { .. }
+            | BpAction::PlayOwnedAudio { .. }
+            | BpAction::SpawnVfx { .. }
+            | BpAction::EmitEvent { .. } => {}
             BpAction::Transition(target) => {
                 if !states.contains_key(target) {
                     let fix = closest_match(target, state_names.iter().copied())
@@ -775,6 +854,15 @@ fn normalize_ron_aliases(raw: &str) -> String {
                             continue;
                         }
                     }
+                    "IfHas" | "IfLineOfSight" | "IfLostTarget" => {
+                        if let Some((inner, after_close)) = extract_paren_inner(raw, ws_end) {
+                            if let Some(rewritten) = rewrite_conditional_shorthand(ident, inner) {
+                                out.push_str(&rewritten);
+                                i = after_close;
+                                continue;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -829,6 +917,116 @@ fn extract_paren_inner(raw: &str, open_paren_idx: usize) -> Option<(&str, usize)
         }
     }
     None
+}
+
+fn split_top_level_comma_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                parts.push(&inner[seg_start..i]);
+                i += 1;
+                seg_start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let tail = inner[seg_start..].trim();
+    if !tail.is_empty() {
+        parts.push(&inner[seg_start..]);
+    }
+    parts
+}
+
+fn strip_named_prefix<'a>(arg: &'a str, key: &str) -> Option<&'a str> {
+    let trimmed = arg.trim();
+    let rest = trimmed.strip_prefix(key)?.trim_start();
+    rest.strip_prefix(':').map(str::trim)
+}
+
+fn format_then_field(raw_arg: &str) -> String {
+    let rhs = strip_named_prefix(raw_arg, "then").unwrap_or_else(|| raw_arg.trim());
+    let norm = normalize_ron_aliases(rhs);
+    let trimmed = norm.trim();
+    if trimmed.starts_with('[') {
+        format!("then: {trimmed}")
+    } else {
+        format!("then: [{trimmed}]")
+    }
+}
+
+fn rewrite_conditional_shorthand(ident: &str, inner: &str) -> Option<String> {
+    let args = split_top_level_comma_args(inner);
+    match (ident, args.as_slice()) {
+        ("IfHas", [a0, a1]) => {
+            let v_rhs = strip_named_prefix(a0, "var").unwrap_or_else(|| a0.trim());
+            let v_norm = normalize_ron_aliases(v_rhs);
+            let then_field = format_then_field(a1);
+            Some(format!("IfHas(var: {}, {then_field})", v_norm.trim()))
+        }
+        ("IfLineOfSight", [a0, a1]) => {
+            let t_rhs = strip_named_prefix(a0, "target").unwrap_or_else(|| a0.trim());
+            let t_norm = normalize_ron_aliases(t_rhs);
+            let then_field = format_then_field(a1);
+            Some(format!(
+                "IfLineOfSight(target: {}, {then_field})",
+                t_norm.trim()
+            ))
+        }
+        ("IfLostTarget", [a0, a1, a2]) => {
+            let t_rhs = strip_named_prefix(a0, "target").unwrap_or_else(|| a0.trim());
+            let tm_rhs = strip_named_prefix(a1, "timeout").unwrap_or_else(|| a1.trim());
+            let t_norm = normalize_ron_aliases(t_rhs);
+            let tm_norm = normalize_ron_aliases(tm_rhs);
+            let then_field = format_then_field(a2);
+            Some(format!(
+                "IfLostTarget(target: {}, timeout: {}, {then_field})",
+                t_norm.trim(),
+                tm_norm.trim()
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Returns a concise JSON Schema plus 1 minimal RON example for `sag schema blueprint`.

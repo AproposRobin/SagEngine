@@ -108,7 +108,7 @@ mod tests {
             assert_eq!(v.color, expected_color);
         }
 
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let v0 = &mesh.vertices[tri[0] as usize];
             let v1 = &mesh.vertices[tri[1] as usize];
             let v2 = &mesh.vertices[tri[2] as usize];
@@ -214,7 +214,7 @@ mod tests {
         });
 
         let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
-        while json_bytes.len() % 4 != 0 {
+        while !json_bytes.len().is_multiple_of(4) {
             json_bytes.push(b' ');
         }
 

@@ -1,15 +1,27 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+use sag_kernel::hash_bytes_u64;
 use serde_json::{Map, Value};
 
+use crate::baked::{BakedConfigTable, ConfigHandle, SagConfigBake};
 use crate::types::{ConfigDocument, ConfigError, ConfigFieldDef, ConfigValue};
 
-/// Deterministic, schema-validated store of RON configuration documents.
+/// Default debounce window for high-frequency editor UI slider tweaks (`250 ms` per `TDD-001` / `TDD-003`).
+pub const DEFAULT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Deterministic, schema-validated store of RON configuration documents paired with
+/// an O(1) `.rodata`-compatible [`BakedConfigTable`] (`ConfigHandle(u16)`).
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     docs: BTreeMap<String, ConfigDocument>,
     root_dir: PathBuf,
+    baked: BakedConfigTable,
+    dirty_since: BTreeMap<String, Instant>,
+    last_written_hashes: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
 }
 
 impl ConfigStore {
@@ -18,6 +30,9 @@ impl ConfigStore {
         Self {
             docs: BTreeMap::new(),
             root_dir: root_dir.into(),
+            baked: BakedConfigTable::new(),
+            dirty_since: BTreeMap::new(),
+            last_written_hashes: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -26,7 +41,47 @@ impl ConfigStore {
         &self.root_dir
     }
 
-    /// Loads all `*.ron` files from `root_dir` in deterministic sorted path order.
+    /// Immutable access to the embedded [`BakedConfigTable`] (`ConfigHandle(u16)`).
+    #[inline]
+    pub fn baked(&self) -> &BakedConfigTable {
+        &self.baked
+    }
+
+    /// Mutable access to the embedded [`BakedConfigTable`].
+    #[inline]
+    pub fn baked_mut(&mut self) -> &mut BakedConfigTable {
+        &mut self.baked
+    }
+
+    /// Registers a `Pod` [`SagConfigBake`] struct into the embedded [`BakedConfigTable`] and syncs it.
+    pub fn register_baked<T: SagConfigBake>(&mut self, default_val: T) -> ConfigHandle {
+        let handle = self.baked.register_bakeable(default_val);
+        self.sync_baked();
+        handle
+    }
+
+    /// Synchronizes all registered `ConfigHandle(u16)` binary slots from the current RON documents.
+    pub fn sync_baked(&mut self) {
+        let docs_snapshot = self.clone_without_baked();
+        self.baked.sync_from_store(&docs_snapshot);
+    }
+
+    fn clone_without_baked(&self) -> Self {
+        Self {
+            docs: self.docs.clone(),
+            root_dir: self.root_dir.clone(),
+            baked: BakedConfigTable::new(),
+            dirty_since: BTreeMap::new(),
+            last_written_hashes: Arc::clone(&self.last_written_hashes),
+        }
+    }
+
+    /// Shared map of last engine-saved file content hashes so [`crate::ConfigWatcher`] suppresses self-reloads.
+    pub(crate) fn last_written_hashes(&self) -> Arc<Mutex<BTreeMap<PathBuf, u64>>> {
+        Arc::clone(&self.last_written_hashes)
+    }
+
+    /// Loads all `*.ron` files from `root_dir` (recursively) in deterministic sorted path order.
     ///
     /// Returns `Ok(0)` if `root_dir` does not exist yet.
     pub fn load_dir(&mut self) -> Result<usize, ConfigError> {
@@ -35,13 +90,7 @@ impl ConfigStore {
         }
 
         let mut ron_paths = Vec::new();
-        for entry in std::fs::read_dir(&self.root_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("ron") {
-                ron_paths.push(path);
-            }
-        }
+        collect_ron_files_recursive(&self.root_dir, &mut ron_paths)?;
         ron_paths.sort();
 
         let mut count = 0usize;
@@ -49,6 +98,7 @@ impl ConfigStore {
             self.reload_file(&path)?;
             count += 1;
         }
+        self.sync_baked();
         Ok(count)
     }
 
@@ -75,7 +125,7 @@ impl ConfigStore {
         } else {
             self.docs.insert(name.clone(), loaded);
         }
-
+        self.sync_baked();
         Ok(name)
     }
 
@@ -91,10 +141,11 @@ impl ConfigStore {
         } else {
             self.docs.insert(doc.name.clone(), doc);
         }
+        self.sync_baked();
     }
 
-    /// Serializes the named config document as pretty, deterministic RON to
-    /// `<root_dir>/<name>.ron`.
+    /// Serializes the named config document atomically (`temp` + `rename`) as pretty,
+    /// deterministic RON to `<root_dir>/<name>.ron`, recording its BLAKE3 hash for self-reload suppression.
     pub fn save_config(&self, name: &str) -> Result<(), ConfigError> {
         let doc = self
             .docs
@@ -107,7 +158,28 @@ impl ConfigStore {
             ron::ser::to_string_pretty(doc, pretty).map_err(|e| ConfigError::Ron(e.to_string()))?;
 
         let path = self.root_dir.join(format!("{name}.ron"));
-        std::fs::write(path, encoded)?;
+        let tmp_path = self
+            .root_dir
+            .join(format!(".{name}.ron.tmp.{}", std::process::id()));
+
+        let content_hash = hash_bytes_u64(encoded.as_bytes());
+        if let Ok(canon_dir) = std::fs::canonicalize(&self.root_dir) {
+            self.last_written_hashes
+                .lock()
+                .insert(canon_dir.join(format!("{name}.ron")), content_hash);
+        }
+        self.last_written_hashes
+            .lock()
+            .insert(path.clone(), content_hash);
+
+        std::fs::write(&tmp_path, &encoded)?;
+        if std::fs::rename(&tmp_path, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if let Err(e) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ConfigError::Io(e));
+            }
+        }
         Ok(())
     }
 
@@ -151,10 +223,138 @@ impl ConfigStore {
         self.docs.iter()
     }
 
+    /// Applies a human-authored tweak to `config.field` in memory only (zero disk I/O),
+    /// queuing `config` for a debounced atomic flush via [`Self::flush_dirty_debounced`].
+    pub fn set_human_debounced(
+        &mut self,
+        config: &str,
+        field: &str,
+        value: ConfigValue,
+    ) -> Result<(), ConfigError> {
+        {
+            let field_def = self.get_field_mut(config, field)?;
+            field_def.validate(config, field, &value)?;
+            field_def.value = value;
+            field_def.human_tuned = true;
+        }
+        self.sync_baked();
+        self.dirty_since.insert(config.to_string(), Instant::now());
+        Ok(())
+    }
+
+    /// Atomically flushes any dirty configs whose last tweak occurred at least `debounce` ago.
+    pub fn flush_dirty_debounced(&mut self, debounce: Duration) -> Result<Vec<String>, ConfigError> {
+        if self.dirty_since.is_empty() || !self.root_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .dirty_since
+            .iter()
+            .filter(|&(_, &ts)| now.saturating_duration_since(ts) >= debounce)
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        for name in &due {
+            self.save_config(name)?;
+            self.dirty_since.remove(name);
+        }
+        Ok(due)
+    }
+
+    /// Atomically flushes all pending dirty configs immediately (e.g. on editor exit or PIE start).
+    pub fn flush_all_dirty(&mut self) -> Result<Vec<String>, ConfigError> {
+        let pending: Vec<String> = self.dirty_since.keys().cloned().collect();
+        if !self.root_dir.is_dir() {
+            self.dirty_since.clear();
+            return Ok(Vec::new());
+        }
+        for name in &pending {
+            self.save_config(name)?;
+        }
+        self.dirty_since.clear();
+        Ok(pending)
+    }
+
+    /// Applies opt-in PC mod config overlays from `mods_root/<mod_id>/configs/*.ron` in sorted mod order.
+    ///
+    /// - When `allow_pc_mods` is `false` (ranked multiplayer or console targets), returns `Ok(0)`.
+    /// - Every overridden field is strictly validated against the base schema's type and `[min, max]` bounds.
+    /// - Mod overlays mutate only in-memory runtime + `BakedConfigTable` (updating `bake_hash()`) and never overwrite authored files.
+    pub fn apply_mod_overlays(
+        &mut self,
+        mods_root: &Path,
+        allow_pc_mods: bool,
+    ) -> Result<usize, ConfigError> {
+        if !allow_pc_mods || !mods_root.is_dir() {
+            return Ok(0);
+        }
+
+        let mut mod_dirs = Vec::new();
+        for entry in std::fs::read_dir(mods_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                mod_dirs.push(path);
+            }
+        }
+        mod_dirs.sort();
+
+        let mut applied_files = 0usize;
+        for mod_dir in mod_dirs {
+            let cfg_dir = mod_dir.join("configs");
+            if !cfg_dir.is_dir() {
+                continue;
+            }
+            let mut ron_paths = Vec::new();
+            collect_ron_files_recursive(&cfg_dir, &mut ron_paths)?;
+            ron_paths.sort();
+
+            for ron_path in ron_paths {
+                let raw = std::fs::read_to_string(&ron_path)?;
+                let mut patch_doc: ConfigDocument =
+                    ron::de::from_str(&raw).map_err(|e| ConfigError::Ron(e.to_string()))?;
+                if patch_doc.name.is_empty() {
+                    if let Some(stem) = ron_path.file_stem().and_then(|s| s.to_str()) {
+                        patch_doc.name = stem.to_string();
+                    }
+                }
+
+                let base_doc = self
+                    .docs
+                    .get_mut(&patch_doc.name)
+                    .ok_or_else(|| ConfigError::NotFound(patch_doc.name.clone()))?;
+
+                // Validate ALL fields in the mod file before mutating so partial broken mods never half-apply!
+                for (field_name, patch_def) in &patch_doc.fields {
+                    let base_field = base_doc.fields.get(field_name).ok_or_else(|| {
+                        ConfigError::FieldNotFound {
+                            config: patch_doc.name.clone(),
+                            field: field_name.clone(),
+                        }
+                    })?;
+                    base_field.validate(&patch_doc.name, field_name, &patch_def.value)?;
+                }
+
+                for (field_name, patch_def) in patch_doc.fields {
+                    if let Some(base_field) = base_doc.fields.get_mut(&field_name) {
+                        base_field.value = patch_def.value;
+                    }
+                }
+                applied_files += 1;
+            }
+        }
+
+        if applied_files > 0 {
+            self.sync_baked();
+        }
+        Ok(applied_files)
+    }
+
     /// Applies a human-authored tweak to `config.field`.
     ///
     /// Validates type and `[min, max]` bounds, stamps `human_tuned = true`,
-    /// and persists to disk if `root_dir` exists on disk.
+    /// syncs [`BakedConfigTable`], and persists atomically to disk if `root_dir` exists.
     pub fn set_human(
         &mut self,
         config: &str,
@@ -167,6 +367,7 @@ impl ConfigStore {
             field_def.value = value;
             field_def.human_tuned = true;
         }
+        self.sync_baked();
 
         if self.root_dir.is_dir() {
             self.save_config(config)?;
@@ -178,7 +379,7 @@ impl ConfigStore {
     ///
     /// Rejects with [`ConfigError::HumanTunedLocked`] if `field.human_tuned` is
     /// `true` and `allow_lock_override` is `false`. Validates type and bounds,
-    /// and persists to disk if `root_dir` exists on disk.
+    /// syncs [`BakedConfigTable`], and persists atomically to disk if `root_dir` exists.
     pub fn set_ai(
         &mut self,
         config: &str,
@@ -197,6 +398,7 @@ impl ConfigStore {
             field_def.validate(config, field, &value)?;
             field_def.value = value;
         }
+        self.sync_baked();
 
         if self.root_dir.is_dir() {
             self.save_config(config)?;
@@ -245,6 +447,25 @@ impl ConfigStore {
                 field: field.to_string(),
             })
     }
+}
+
+fn collect_ron_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ron_files_recursive(&path, out)?;
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("ron")
+            && !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn field_schema_json(def: &ConfigFieldDef) -> Value {

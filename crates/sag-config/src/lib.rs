@@ -1,11 +1,13 @@
 //! Schema-validated, deterministic RON configuration store and hot-reload watcher
 //! with `human_tuned` lock protection.
 
+pub mod baked;
 pub mod store;
 pub mod types;
 pub mod watcher;
 
-pub use store::ConfigStore;
+pub use baked::{BakedConfigTable, ConfigHandle, SagConfigBake};
+pub use store::{ConfigStore, DEFAULT_SAVE_DEBOUNCE};
 pub use types::{ConfigDocument, ConfigError, ConfigFieldDef, ConfigValue};
 pub use watcher::ConfigWatcher;
 
@@ -410,5 +412,205 @@ mod tests {
             .expect("in-memory update should succeed");
         assert_eq!(store.get_f32("movement", "run_speed"), Some(13.0));
         assert!(!missing_sub.exists());
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct MovementBaked {
+        run_speed: f32,
+        max_jumps: i32,
+    }
+
+    impl SagConfigBake for MovementBaked {
+        const CONFIG_NAME: &'static str = "movement";
+
+        fn sync_from_document(&mut self, doc: &ConfigDocument) {
+            if let Some(f) = doc.fields.get("run_speed").and_then(|d| d.value.as_f32()) {
+                self.run_speed = f;
+            }
+            if let Some(j) = doc.fields.get("max_jumps").and_then(|d| d.value.as_i64()) {
+                self.max_jumps = j as i32;
+            }
+        }
+    }
+
+    #[test]
+    fn baked_config_table_handle_lookup_rodata_roundtrip_and_mod_overlay() {
+        let dir = TempDir::new("baked_and_mods");
+        let cfg_dir = dir.path.join("configs");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let mut store = ConfigStore::new(&cfg_dir);
+        store.register_default(sample_movement_doc());
+        let handle = store.register_baked(MovementBaked {
+            run_speed: 1.0,
+            max_jumps: 1,
+        });
+        assert_eq!(handle, ConfigHandle(0));
+
+        // Synced automatically from movement doc
+        let cur = store.baked().get::<MovementBaked>(handle).unwrap();
+        assert_eq!(cur.run_speed, 7.5);
+        assert_eq!(cur.max_jumps, 2);
+
+        // .rodata shipping round-trip preserves exact bytes and bake_hash
+        let rodata = store.baked().encode_rodata_bytes();
+        let decoded = BakedConfigTable::from_rodata_bytes(&rodata).expect("valid rodata");
+        assert_eq!(decoded.bake_hash(), store.baked().bake_hash());
+        assert_eq!(decoded.get::<MovementBaked>(handle).unwrap(), cur);
+
+        // Debounced human save + self-reload suppression
+        let watcher = ConfigWatcher::new(&cfg_dir).unwrap();
+        store
+            .set_human_debounced("movement", "run_speed", ConfigValue::Float(14.5))
+            .unwrap();
+        assert_eq!(store.baked().get::<MovementBaked>(handle).unwrap().run_speed, 14.5);
+        assert!(!cfg_dir.join("movement.ron").exists()); // not flushed yet!
+
+        let flushed = store.flush_all_dirty().unwrap();
+        assert_eq!(flushed, vec!["movement".to_string()]);
+        let saved_path = cfg_dir.join("movement.ron");
+        assert!(saved_path.exists());
+
+        // Self-save suppression: queuing our own saved path must NOT trigger a redundant reload
+        watcher.queue_path(saved_path);
+        assert!(watcher.drain_reloads(&mut store).is_empty());
+
+        // Opt-in PC mod overlay: valid mod updates baked table; out-of-range mod is rejected
+        let mods_root = dir.path.join("mods");
+        let good_mod_cfg = mods_root.join("01_speed_boost").join("configs");
+        std::fs::create_dir_all(&good_mod_cfg).unwrap();
+        let mut mod_doc = ConfigDocument {
+            name: "movement".to_string(),
+            schema_version: 1,
+            fields: BTreeMap::new(),
+        };
+        mod_doc.fields.insert(
+            "run_speed".to_string(),
+            ConfigFieldDef {
+                value: ConfigValue::Float(20.0),
+                default_value: ConfigValue::Float(7.5),
+                min: None,
+                max: None,
+                unit: None,
+                description: String::new(),
+                human_tuned: false,
+            },
+        );
+        std::fs::write(
+            good_mod_cfg.join("movement.ron"),
+            ron::ser::to_string_pretty(&mod_doc, ron::ser::PrettyConfig::default()).unwrap(),
+        )
+        .unwrap();
+
+        // Disabled when allow_pc_mods == false (e.g., ranked multiplayer)
+        let hash_pre_mod = store.baked().bake_hash();
+        assert_eq!(store.apply_mod_overlays(&mods_root, false).unwrap(), 0);
+        assert_eq!(store.baked().bake_hash(), hash_pre_mod);
+
+        // Enabled when allow_pc_mods == true
+        assert_eq!(store.apply_mod_overlays(&mods_root, true).unwrap(), 1);
+        assert_eq!(store.baked().get::<MovementBaked>(handle).unwrap().run_speed, 20.0);
+        assert_ne!(store.baked().bake_hash(), hash_pre_mod);
+
+        // Out-of-range mod (> max 25.0) is rejected atomically!
+        mod_doc.fields.get_mut("run_speed").unwrap().value = ConfigValue::Float(999.0);
+        std::fs::write(
+            good_mod_cfg.join("movement.ron"),
+            ron::ser::to_string_pretty(&mod_doc, ron::ser::PrettyConfig::default()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.apply_mod_overlays(&mods_root, true),
+            Err(ConfigError::OutOfRange { .. })
+        ));
+        assert_eq!(store.baked().get::<MovementBaked>(handle).unwrap().run_speed, 20.0);
+    }
+
+    #[test]
+    fn register_pod_sync_fn_path_stems_and_duplicate_self_save_suppression() {
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+        struct TurretPod {
+            turn_speed: f32,
+            bolt_speed: f32,
+        }
+
+        fn sync_turret(doc: &ConfigDocument, out: &mut TurretPod) {
+            if let Some(ConfigValue::Float(v)) = doc.fields.get("turn_speed").map(|f| &f.value) {
+                out.turn_speed = *v as f32;
+            }
+            if let Some(ConfigValue::Float(v)) = doc.fields.get("bolt_speed").map(|f| &f.value) {
+                out.bolt_speed = *v as f32;
+            }
+        }
+
+        let dir = TempDir::new("pod_sync");
+        let mut store = ConfigStore::new(&dir.path);
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "turn_speed".into(),
+            ConfigFieldDef {
+                value: ConfigValue::Float(180.0),
+                default_value: ConfigValue::Float(90.0),
+                min: Some(10.0),
+                max: Some(720.0),
+                unit: None,
+                description: String::new(),
+                human_tuned: false,
+            },
+        );
+        fields.insert(
+            "bolt_speed".into(),
+            ConfigFieldDef {
+                value: ConfigValue::Float(45.0),
+                default_value: ConfigValue::Float(30.0),
+                min: Some(1.0),
+                max: Some(200.0),
+                unit: None,
+                description: String::new(),
+                human_tuned: false,
+            },
+        );
+        store.register_default(ConfigDocument {
+            name: "turret".into(),
+            schema_version: 1,
+            fields,
+        });
+
+        let mut table = BakedConfigTable::new();
+        let h = table.register_pod("turret", TurretPod::default(), Some(sync_turret));
+        table.sync_from_store(&store);
+        assert_eq!(
+            table.get::<TurretPod>(h),
+            Some(&TurretPod {
+                turn_speed: 180.0,
+                bolt_speed: 45.0
+            })
+        );
+        assert_eq!(table.handle_of("configs/turret"), Some(h));
+        assert_eq!(table.handle_of("configs\\turret.ron"), Some(h));
+
+        // Duplicate OS Modify notifications for the same atomic save are all suppressed,
+        // while an external disk edit still reloads!
+        let watcher = ConfigWatcher::new(&dir.path).unwrap();
+        store
+            .set_human("turret", "bolt_speed", ConfigValue::Float(55.0))
+            .unwrap();
+        let saved_path = dir.path.join("turret.ron");
+        watcher.queue_path(saved_path.clone());
+        assert!(watcher.drain_reloads(&mut store).is_empty());
+        watcher.queue_path(saved_path.clone());
+        assert!(
+            watcher.drain_reloads(&mut store).is_empty(),
+            "second duplicate OS Modify event from atomic rename must also be suppressed"
+        );
+
+        // External disk edit changes bytes -> reloads cleanly!
+        let raw_on_disk = std::fs::read_to_string(&saved_path).unwrap();
+        std::fs::write(&saved_path, raw_on_disk.replace("55", "62")).unwrap();
+        watcher.queue_path(saved_path);
+        assert_eq!(watcher.drain_reloads(&mut store), vec!["turret".to_string()]);
+        assert_eq!(store.get_f32("turret", "bolt_speed"), Some(62.0));
     }
 }

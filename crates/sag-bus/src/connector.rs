@@ -282,7 +282,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn clean_endpoint<'a>(cfg: &'a AiConnectorConfig) -> Result<&'a str, String> {
+fn clean_endpoint(cfg: &AiConnectorConfig) -> Result<&str, String> {
     let base = cfg.endpoint.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(format!("{} endpoint cannot be empty", cfg.provider.label()));
@@ -290,7 +290,7 @@ fn clean_endpoint<'a>(cfg: &'a AiConnectorConfig) -> Result<&'a str, String> {
     Ok(base)
 }
 
-fn require_api_key<'a>(cfg: &'a AiConnectorConfig) -> Result<&'a str, String> {
+fn require_api_key(cfg: &AiConnectorConfig) -> Result<&str, String> {
     let key = cfg.api_key.trim();
     if key.is_empty() {
         return Err(format!(

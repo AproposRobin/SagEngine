@@ -79,10 +79,11 @@ impl<'a> DirectorViewSnapshot<'a> {
         dispatcher_enabled: bool,
     ) -> Self {
         let selected_entity = selected_entity_id.and_then(|raw_id| {
-            let eid = EntityId(raw_id);
+            let eid = EntityId::upgrade_legacy_v1_raw(raw_id);
             if !runtime.world.is_alive(eid) {
                 return None;
             }
+            let canonical_raw = eid.raw();
             let meta = runtime.world.get_semantic_meta(eid);
             let tf = runtime.world.get_local_transform(eid);
             let pos = tf
@@ -93,7 +94,7 @@ impl<'a> DirectorViewSnapshot<'a> {
                 .unwrap_or((0.0, 0.0, 0.0));
             let scale = tf.map(|t| t.scale.to_array()).unwrap_or([1.0, 1.0, 1.0]);
             Some(DirectorEntitySummary {
-                entity_id: raw_id,
+                entity_id: canonical_raw,
                 name: meta
                     .map(|m| m.name.clone())
                     .filter(|n| !n.is_empty())
@@ -795,7 +796,7 @@ fn draw_object_selection_card(
             }
 
             // Recent AI Change History for this entity
-            let canonical_sel = EntityId(entity.entity_id).canonical();
+            let canonical_sel = EntityId::upgrade_legacy_v1_raw(entity.entity_id).canonical();
             let recent_changes: Vec<(&ChangeLedgerEntry, &sag_bus::EntityChangeRecord)> = snap
                 .ledger
                 .iter()
@@ -804,7 +805,10 @@ fn draw_object_selection_card(
                     entry
                         .affected_entities
                         .iter()
-                        .find(|r| EntityId(r.entity_id).canonical() == canonical_sel)
+                        .find(|r| {
+                            EntityId::upgrade_legacy_v1_raw(r.entity_id).canonical()
+                                == canonical_sel
+                        })
                         .map(|r| (entry, r))
                 })
                 .take(3)
@@ -858,7 +862,8 @@ fn draw_object_selection_card(
                     .filter(|t| {
                         matches!(
                             t.target,
-                            ReviserTarget::Entity(id) if EntityId(id).canonical() == canonical_sel
+                            ReviserTarget::Entity(id)
+                                if EntityId::upgrade_legacy_v1_raw(id).canonical() == canonical_sel
                         )
                     })
                     .collect();

@@ -1,7 +1,15 @@
-use crate::components::{BodyKind, ColliderSpec, PhysicsBody};
+//! Pluggable [`PhysicsBackend`] boundary & deterministic `rapier3d` (`enhanced-determinism`)
+//! simulation with zero-copy [`SharedStaticPhysics`], rollback-complete [`DynamicPhysicsSnapshot`],
+//! incremental ECS sync, swept [`KinematicCharacterController`], and `O(N log N)` spatial probes (`TDD-004` §3.3).
+
+use crate::components::{
+    BodyKind, ColliderSpec, LocalTransform, PhysicsBody, COMP_BIT_LOCAL_TRANSFORM,
+    COMP_BIT_PHYSICS_BODY, COMP_ID_PHYSICS_BODY,
+};
 use crate::entity::EntityId;
 use crate::world::World;
 use glam::{Quat, Vec3};
+use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::na::{Quaternion, UnitQuaternion};
 use rapier3d::parry::query::contact;
 use rapier3d::prelude::*;
@@ -9,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt;
+use std::sync::Arc;
 
 /// Result of a single raycast query against the physics world.
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -69,6 +78,92 @@ pub struct ElevationSlice {
     pub legend: String,
 }
 
+/// Result of a swept [`KinematicCharacterController`] step (`TDD-004` §3.3).
+#[derive(Copy, Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct CharacterMoveResult {
+    pub corrected_movement: Vec3,
+    pub grounded: bool,
+    pub is_sliding_down_slope: bool,
+}
+
+/// Immutable static level physics geometry & BVH shared zero-copy (`Arc::clone`) across
+/// `WorldSnapshot`s, PIE forks, and speculative AI verification branches (`TDD-004` §3.3).
+#[derive(Clone)]
+pub struct SharedStaticPhysics {
+    pub rigid_body_set: RigidBodySet,
+    pub collider_set: ColliderSet,
+    pub query_pipeline: QueryPipeline,
+    pub entity_to_collider: BTreeMap<EntityId, ColliderHandle>,
+    pub static_aabbs: Vec<(EntityId, Vec3, Vec3)>,
+}
+
+impl Default for SharedStaticPhysics {
+    fn default() -> Self {
+        Self {
+            rigid_body_set: RigidBodySet::new(),
+            collider_set: ColliderSet::new(),
+            query_pipeline: QueryPipeline::new(),
+            entity_to_collider: BTreeMap::new(),
+            static_aabbs: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for SharedStaticPhysics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedStaticPhysics")
+            .field("static_colliders", &self.entity_to_collider.len())
+            .finish()
+    }
+}
+
+/// Full deterministic Rapier solver state snapshot (`IslandManager`, `BroadPhase`, `NarrowPhase`
+/// contact manifolds & warm-starting impulses, joints, CCD, and bodies) enabling 100% bit-identical
+/// mid-collision rollback & replay (`TDD-004` §3.3).
+#[derive(Clone)]
+pub struct DynamicPhysicsSnapshot {
+    pub(crate) integration_parameters: IntegrationParameters,
+    pub(crate) island_manager: IslandManager,
+    pub(crate) broad_phase: DefaultBroadPhase,
+    pub(crate) narrow_phase: NarrowPhase,
+    pub(crate) rigid_body_set: RigidBodySet,
+    pub(crate) collider_set: ColliderSet,
+    pub(crate) impulse_joint_set: ImpulseJointSet,
+    pub(crate) multibody_joint_set: MultibodyJointSet,
+    pub(crate) ccd_solver: CCDSolver,
+    pub(crate) query_pipeline: QueryPipeline,
+    pub(crate) entity_to_body: BTreeMap<EntityId, RigidBodyHandle>,
+    pub(crate) entity_to_collider: BTreeMap<EntityId, ColliderHandle>,
+    pub(crate) tracked_specs: BTreeMap<EntityId, (PhysicsBody, Vec3)>,
+}
+
+impl fmt::Debug for DynamicPhysicsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicPhysicsSnapshot")
+            .field("bodies", &self.entity_to_body.len())
+            .finish()
+    }
+}
+
+/// Pluggable physics engine boundary (`TDD-004` §3.3).
+pub trait PhysicsBackend: Send + Sync {
+    fn sync_incremental(&mut self, world: &World);
+    fn step_simulation(&mut self, world: &mut World, dt: f32);
+    fn move_character(
+        &self,
+        entity: EntityId,
+        desired_translation: Vec3,
+        dt: f32,
+    ) -> CharacterMoveResult;
+    fn cast_ray(&self, origin: Vec3, dir: Vec3, max_toi: f32) -> Option<RaycastHit>;
+    fn snapshot_dynamic_state(&self) -> Option<Arc<DynamicPhysicsSnapshot>>;
+    fn restore_dynamic_state(
+        &mut self,
+        shared_static: Arc<SharedStaticPhysics>,
+        dynamic: Option<Arc<DynamicPhysicsSnapshot>>,
+    );
+}
+
 /// Deterministic `rapier3d` (`enhanced-determinism`) physics simulation & symbolic spatial probe engine.
 pub struct PhysicsWorld {
     pub gravity: Vec3,
@@ -85,8 +180,13 @@ pub struct PhysicsWorld {
     query_pipeline: QueryPipeline,
     entity_to_body: BTreeMap<EntityId, RigidBodyHandle>,
     entity_to_collider: BTreeMap<EntityId, ColliderHandle>,
-    tracked_specs: BTreeMap<EntityId, PhysicsBody>,
+    tracked_specs: BTreeMap<EntityId, (PhysicsBody, Vec3)>,
+    shared_static: Arc<SharedStaticPhysics>,
+    static_dirty: bool,
 }
+
+/// Canonical type alias matching `TDD-004` §3.3.
+pub type RapierPhysicsBackend = PhysicsWorld;
 
 impl fmt::Debug for PhysicsWorld {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -102,6 +202,70 @@ impl Default for PhysicsWorld {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Copy, Clone)]
+struct CollectedPhysicsEntity {
+    canonical: EntityId,
+    body: PhysicsBody,
+    pos: Vec3,
+    rot: Quat,
+    scale: Vec3,
+}
+
+/// Collects ONLY entities belonging to archetypes with `PhysicsBody` (skipping 100k+ non-physics entities!)
+/// in strictly sorted `EntityId` order.
+fn collect_physics_entities(world: &World) -> Vec<CollectedPhysicsEntity> {
+    let mut list = Vec::new();
+    let has_hierarchy = !world.hierarchy().is_empty();
+
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_PHYSICS_BODY) {
+            continue;
+        }
+        let Some(pb_col) = arch.column_layout(COMP_BIT_PHYSICS_BODY) else {
+            continue;
+        };
+        let lt_col = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM);
+
+        for chunk in arch.chunks() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let bodies = chunk.column_slice::<PhysicsBody>(pb_col);
+            let lts = lt_col.map(|c| chunk.column_slice::<LocalTransform>(c));
+
+            for row in 0..(chunk.len as usize) {
+                let canonical = chunk.entities[row].canonical();
+                let body = bodies[row];
+                let lt = lts.map(|s| s[row]).unwrap_or_default();
+
+                // Support parented colliders via GlobalTransform when entity has a parent!
+                let (pos, rot, scale) =
+                    if has_hierarchy && world.hierarchy().has_parent(canonical) {
+                        if let Some(gt) = world.get_global_transform(canonical) {
+                            let (s, r, t) = gt.matrix.to_scale_rotation_translation();
+                            (t, r, s)
+                        } else {
+                            (lt.position, lt.rotation, lt.scale)
+                        }
+                    } else {
+                        (lt.position, lt.rotation, lt.scale)
+                    };
+
+                list.push(CollectedPhysicsEntity {
+                    canonical,
+                    body,
+                    pos,
+                    rot,
+                    scale,
+                });
+            }
+        }
+    }
+
+    list.sort_unstable_by_key(|e| e.canonical);
+    list
 }
 
 impl PhysicsWorld {
@@ -128,13 +292,117 @@ impl PhysicsWorld {
             entity_to_body: BTreeMap::new(),
             entity_to_collider: BTreeMap::new(),
             tracked_specs: BTreeMap::new(),
+            shared_static: Arc::new(SharedStaticPhysics::default()),
+            static_dirty: false,
         }
+    }
+
+    /// Zero-copy handle to the shared static physics BVH & static collider set.
+    #[inline]
+    pub fn shared_static(&self) -> &Arc<SharedStaticPhysics> {
+        &self.shared_static
     }
 
     /// Number of active rigid bodies currently synchronized in Rapier.
     #[inline]
     pub fn body_count(&self) -> usize {
         self.entity_to_body.len()
+    }
+
+    fn insert_single_body(&mut self, world: &World, item: CollectedPhysicsEntity) {
+        let vel = world.get_velocity(item.canonical).copied().unwrap_or_default();
+        let iso = glam_to_iso(item.pos, item.rot);
+        let mut rb_builder = match item.body.kind {
+            BodyKind::Static => RigidBodyBuilder::fixed(),
+            BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
+            BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
+        };
+        rb_builder = rb_builder
+            .position(iso)
+            .ccd_enabled(item.body.ccd)
+            .user_data(item.canonical.raw() as u128);
+        if item.body.kind == BodyKind::Dynamic {
+            rb_builder = rb_builder
+                .linvel(vector![vel.linear.x, vel.linear.y, vel.linear.z])
+                .angvel(vector![vel.angular.x, vel.angular.y, vel.angular.z]);
+        }
+
+        let rb_handle = self.rigid_body_set.insert(rb_builder.build());
+        let shape = build_shared_shape(item.body.collider, item.scale);
+        let collider = ColliderBuilder::new(shape)
+            .user_data(item.canonical.raw() as u128)
+            .build();
+        let col_handle =
+            self.collider_set
+                .insert_with_parent(collider, rb_handle, &mut self.rigid_body_set);
+
+        self.entity_to_body.insert(item.canonical, rb_handle);
+        self.entity_to_collider.insert(item.canonical, col_handle);
+        self.tracked_specs
+            .insert(item.canonical, (item.body, item.scale));
+        if item.body.kind == BodyKind::Static {
+            self.static_dirty = true;
+        }
+    }
+
+    fn remove_single_body(&mut self, canonical: EntityId) {
+        if let Some((old_body, _)) = self.tracked_specs.remove(&canonical) {
+            if old_body.kind == BodyKind::Static {
+                self.static_dirty = true;
+            }
+        }
+        self.entity_to_collider.remove(&canonical);
+        if let Some(rb_handle) = self.entity_to_body.remove(&canonical) {
+            self.rigid_body_set.remove(
+                rb_handle,
+                &mut self.island_manager,
+                &mut self.collider_set,
+                &mut self.impulse_joint_set,
+                &mut self.multibody_joint_set,
+                true,
+            );
+        }
+    }
+
+    fn rebuild_shared_static(&mut self, items: &[CollectedPhysicsEntity]) {
+        let mut s_rb = RigidBodySet::new();
+        let mut s_col = ColliderSet::new();
+        let mut s_qp = QueryPipeline::new();
+        let mut s_map = BTreeMap::new();
+        let mut s_aabbs = Vec::new();
+
+        for item in items {
+            if item.body.kind != BodyKind::Static {
+                continue;
+            }
+            let iso = glam_to_iso(item.pos, item.rot);
+            let rb = RigidBodyBuilder::fixed()
+                .position(iso)
+                .user_data(item.canonical.raw() as u128)
+                .build();
+            let rb_h = s_rb.insert(rb);
+            let shape = build_shared_shape(item.body.collider, item.scale);
+            let aabb = shape.compute_aabb(&iso);
+            s_aabbs.push((
+                item.canonical,
+                Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z),
+                Vec3::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z),
+            ));
+            let col = ColliderBuilder::new(shape)
+                .user_data(item.canonical.raw() as u128)
+                .build();
+            let col_h = s_col.insert_with_parent(col, rb_h, &mut s_rb);
+            s_map.insert(item.canonical, col_h);
+        }
+        s_qp.update(&s_col);
+        self.shared_static = Arc::new(SharedStaticPhysics {
+            rigid_body_set: s_rb,
+            collider_set: s_col,
+            query_pipeline: s_qp,
+            entity_to_collider: s_map,
+            static_aabbs: s_aabbs,
+        });
+        self.static_dirty = false;
     }
 
     /// Rebuild all Rapier3D rigid bodies, colliders, and query BVHs deterministically from `world`.
@@ -152,90 +420,96 @@ impl PhysicsWorld {
         self.entity_to_collider.clear();
         self.tracked_specs.clear();
 
-        // Iterate entities in strictly sorted EntityId order for bit-exact Rapier insertion order.
-        for entity in world.entities() {
-            let Some(&body) = world.get_physics_body(entity) else {
-                continue;
-            };
-            let lt = world
-                .get_local_transform(entity)
-                .copied()
-                .unwrap_or_default();
-            let vel = world.get_velocity(entity).copied().unwrap_or_default();
-            let canonical = entity.canonical();
-
-            let iso = glam_to_iso(lt.position, lt.rotation);
-            let mut rb_builder = match body.kind {
-                BodyKind::Static => RigidBodyBuilder::fixed(),
-                BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
-                BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
-            };
-            rb_builder = rb_builder
-                .position(iso)
-                .ccd_enabled(body.ccd)
-                .user_data(canonical.raw() as u128);
-            if body.kind == BodyKind::Dynamic {
-                rb_builder = rb_builder
-                    .linvel(vector![vel.linear.x, vel.linear.y, vel.linear.z])
-                    .angvel(vector![vel.angular.x, vel.angular.y, vel.angular.z]);
-            }
-
-            let rb_handle = self.rigid_body_set.insert(rb_builder.build());
-            let shape = build_shared_shape(body.collider, lt.scale);
-            let collider = ColliderBuilder::new(shape)
-                .user_data(canonical.raw() as u128)
-                .build();
-            let col_handle =
-                self.collider_set
-                    .insert_with_parent(collider, rb_handle, &mut self.rigid_body_set);
-
-            self.entity_to_body.insert(canonical, rb_handle);
-            self.entity_to_collider.insert(canonical, col_handle);
-            self.tracked_specs.insert(canonical, body);
+        let items = collect_physics_entities(world);
+        for item in &items {
+            self.insert_single_body(world, *item);
         }
-
         self.query_pipeline.update(&self.collider_set);
+        self.rebuild_shared_static(&items);
     }
 
-    /// Advance the Rapier3D simulation by `dt` seconds and write back transforms & velocities to `world`.
-    pub fn step(&mut self, world: &mut World, dt: f32) {
-        // Detect structural changes (spawned, despawned, or modified PhysicsBody) deterministically.
-        let mut current_specs: BTreeMap<EntityId, PhysicsBody> = BTreeMap::new();
-        for entity in world.entities() {
-            if let Some(&body) = world.get_physics_body(entity) {
-                current_specs.insert(entity.canonical(), body);
+    /// Incrementally synchronize added, removed, or externally mutated physics entities without
+    /// scanning non-physics archetypes or resetting Rapier contact manifolds / warm-starting!
+    pub fn sync_incremental_from_world(&mut self, world: &World) {
+        let items = collect_physics_entities(world);
+
+        // 1. Remove despawned or stripped physics entities via sorted merge walk
+        let mut to_remove = Vec::new();
+        let mut item_idx = 0usize;
+        for &tracked_id in self.tracked_specs.keys() {
+            while item_idx < items.len() && items[item_idx].canonical < tracked_id {
+                item_idx += 1;
+            }
+            if item_idx >= items.len() || items[item_idx].canonical != tracked_id {
+                to_remove.push(tracked_id);
             }
         }
+        let mut structural_changed = !to_remove.is_empty();
+        for dead in to_remove {
+            self.remove_single_body(dead);
+        }
 
-        if current_specs != self.tracked_specs {
-            self.rebuild_from_world(world);
-        } else {
-            // Sync any external ECS mutations (e.g., velocity impulses or kinematic moves) into Rapier.
-            for (&canonical, &rb_handle) in &self.entity_to_body {
-                let Some(rb) = self.rigid_body_set.get_mut(rb_handle) else {
-                    continue;
-                };
-                let body = self.tracked_specs[&canonical];
-                if let Some(&lt) = world.get_local_transform(canonical) {
-                    let iso = glam_to_iso(lt.position, lt.rotation);
-                    match body.kind {
+        // 2. Insert new or spec-changed bodies and sync external transform/velocity edits
+        for &item in &items {
+            match self.tracked_specs.get(&item.canonical).copied() {
+                None => {
+                    self.insert_single_body(world, item);
+                    structural_changed = true;
+                }
+                Some((old_spec, old_scale))
+                    if old_spec != item.body || (old_scale - item.scale).length_squared() > 1e-8 =>
+                {
+                    self.remove_single_body(item.canonical);
+                    self.insert_single_body(world, item);
+                    structural_changed = true;
+                }
+                Some((spec, _)) => {
+                    let Some(&rb_handle) = self.entity_to_body.get(&item.canonical) else {
+                        continue;
+                    };
+                    let Some(rb) = self.rigid_body_set.get_mut(rb_handle) else {
+                        continue;
+                    };
+                    let t = rb.translation();
+                    let r = rb.rotation();
+                    let cur_pos = Vec3::new(t.x, t.y, t.z);
+                    let cur_rot = Quat::from_xyzw(r.i, r.j, r.k, r.w);
+                    match spec.kind {
                         BodyKind::Static => {
-                            let t = rb.translation();
-                            let cur_pos = Vec3::new(t.x, t.y, t.z);
-                            if (cur_pos - lt.position).length_squared() > 1e-10 {
-                                rb.set_position(iso, false);
+                            if !vec3_bits_eq(cur_pos, item.pos) || !quat_bits_eq(cur_rot, item.rot) {
+                                let norm_rot = Quat::from_array(
+                                    sag_kernel::math::quat_normalize_det(item.rot.to_array()),
+                                );
+                                let rot_changed = cur_rot.dot(norm_rot).abs() < (1.0 - 1e-6);
+                                if (cur_pos - item.pos).length_squared() > 1e-10 || rot_changed {
+                                    rb.set_position(glam_to_iso_normalized(item.pos, norm_rot), false);
+                                    self.static_dirty = true;
+                                    structural_changed = true;
+                                }
                             }
                         }
                         BodyKind::Kinematic => {
-                            rb.set_next_kinematic_position(iso);
+                            let pos_diff = (cur_pos - item.pos).length_squared() > 1e-12;
+                            let rot_diff = !quat_bits_eq(cur_rot, item.rot)
+                                && cur_rot.dot(item.rot).abs() < (1.0 - 1e-6);
+                            let was_moving = rb.linvel().norm_squared() > 0.0
+                                || rb.angvel().norm_squared() > 0.0;
+                            if pos_diff || rot_diff || was_moving {
+                                rb.set_next_kinematic_position(glam_to_iso(item.pos, item.rot));
+                            }
                         }
                         BodyKind::Dynamic => {
-                            let t = rb.translation();
-                            let cur_pos = Vec3::new(t.x, t.y, t.z);
-                            if (cur_pos - lt.position).length_squared() > 1e-8 {
-                                rb.set_position(iso, true);
+                            if !vec3_bits_eq(cur_pos, item.pos) || !quat_bits_eq(cur_rot, item.rot) {
+                                let norm_rot = Quat::from_array(
+                                    sag_kernel::math::quat_normalize_det(item.rot.to_array()),
+                                );
+                                let rot_changed = cur_rot.dot(norm_rot).abs() < (1.0 - 1e-5);
+                                if (cur_pos - item.pos).length_squared() > 1e-8 || rot_changed {
+                                    rb.set_position(glam_to_iso_normalized(item.pos, norm_rot), true);
+                                    structural_changed = true;
+                                }
                             }
-                            if let Some(&vel) = world.get_velocity(canonical) {
+                            if let Some(&vel) = world.get_velocity(item.canonical) {
                                 let lv = rb.linvel();
                                 let cur_lv = Vec3::new(lv.x, lv.y, lv.z);
                                 if (cur_lv - vel.linear).length_squared() > 1e-10 {
@@ -259,6 +533,24 @@ impl PhysicsWorld {
             }
         }
 
+        if structural_changed {
+            self.rigid_body_set
+                .propagate_modified_body_positions_to_colliders(&mut self.collider_set);
+            self.query_pipeline.update(&self.collider_set);
+        }
+        if self.static_dirty {
+            self.rebuild_shared_static(&items);
+        }
+    }
+
+    /// Advance the Rapier3D simulation by `dt` seconds and write back transforms & velocities to `world`.
+    pub fn step(&mut self, world: &mut World, dt: f32) {
+        self.sync_incremental_from_world(world);
+
+        if self.entity_to_body.is_empty() {
+            return;
+        }
+
         self.integration_parameters.dt = dt;
         let gravity = vector![self.gravity.x, self.gravity.y, self.gravity.z];
         let physics_hooks = ();
@@ -280,9 +572,14 @@ impl PhysicsWorld {
             &event_handler,
         );
 
-        // Write simulated dynamic body state back into ECS in deterministic BTreeMap order.
+        let has_any_pc = world.archetypes().iter().any(|a| {
+            a.has_component(crate::components::COMP_ID_PLAYER_CONTROLLED) && a.entity_count() > 0
+        });
+
+        // Write simulated dynamic body state back into ECS in deterministic BTreeMap order,
+        // avoiding CoW chunk forks on stationary/sleeping bodies whose values are unchanged!
         for (&canonical, &rb_handle) in &self.entity_to_body {
-            let body = self.tracked_specs[&canonical];
+            let (body, _) = self.tracked_specs[&canonical];
             if body.kind != BodyKind::Dynamic {
                 continue;
             }
@@ -291,44 +588,174 @@ impl PhysicsWorld {
             };
             let t = rb.translation();
             let r = rb.rotation();
-            let new_pos = Vec3::new(t.x, t.y, t.z);
-            let new_rot = Quat::from_xyzw(r.i, r.j, r.k, r.w);
+            let world_pos = Vec3::new(t.x, t.y, t.z);
+            let world_rot = Quat::from_xyzw(r.i, r.j, r.k, r.w);
 
-            if let Some(lt) = world.get_local_transform_mut(canonical) {
-                lt.position = new_pos;
-                lt.rotation = new_rot;
+            let (new_pos, new_rot) = if world.hierarchy().has_parent(canonical) {
+                if let Some(parent_id) = world.parent_of(canonical) {
+                    let parent_sock = world
+                        .hierarchy()
+                        .socket_of(canonical)
+                        .unwrap_or(crate::entity::SocketHash::NONE);
+                    if let Some(parent_tf) = world.socket_world_transform(parent_id, parent_sock) {
+                        let cur_scale = world
+                            .get_local_transform(canonical)
+                            .map(|lt| lt.scale)
+                            .unwrap_or(Vec3::ONE);
+                        let world_mat = glam::Mat4::from_scale_rotation_translation(
+                            cur_scale, world_rot, world_pos,
+                        );
+                        let local_mat = parent_tf.to_matrix().inverse() * world_mat;
+                        let (_, lr, lt_pos) = local_mat.to_scale_rotation_translation();
+                        (lt_pos, lr)
+                    } else {
+                        (world_pos, world_rot)
+                    }
+                } else {
+                    (world_pos, world_rot)
+                }
+            } else {
+                (world_pos, world_rot)
+            };
+
+            let lt_changed = world
+                .get_local_transform(canonical)
+                .is_some_and(|cur| !vec3_bits_eq(cur.position, new_pos) || !quat_bits_eq(cur.rotation, new_rot));
+            if lt_changed {
+                if let Some(lt) = world.get_local_transform_mut(canonical) {
+                    lt.position = new_pos;
+                    lt.rotation = new_rot;
+                }
             }
 
             let lv = rb.linvel();
             let av = rb.angvel();
-            if let Some(vel) = world.get_velocity_mut(canonical) {
-                vel.linear = Vec3::new(lv.x, lv.y, lv.z);
-                vel.angular = Vec3::new(av.x, av.y, av.z);
+            let new_lv = Vec3::new(lv.x, lv.y, lv.z);
+            let new_av = Vec3::new(av.x, av.y, av.z);
+            let vel_changed = world
+                .get_velocity(canonical)
+                .is_some_and(|cur| !vec3_bits_eq(cur.linear, new_lv) || !vec3_bits_eq(cur.angular, new_av));
+            if vel_changed {
+                if let Some(vel) = world.get_velocity_mut(canonical) {
+                    vel.linear = new_lv;
+                    vel.angular = new_av;
+                }
             }
 
             // Update `PlayerControlled::grounded` via downward foot-ray probe if present.
-            if world.get_player_controlled(canonical).is_some() {
-                let half_h = body.collider.half_extents_aabb().y;
-                let ray = Ray::new(point![new_pos.x, new_pos.y, new_pos.z], vector![0.0, -1.0, 0.0]);
-                let mut filter = QueryFilter::default();
-                if let Some(&my_col) = self.entity_to_collider.get(&canonical) {
-                    filter = filter.exclude_collider(my_col);
-                }
-                let grounded = self
-                    .query_pipeline
-                    .cast_ray(
-                        &self.rigid_body_set,
-                        &self.collider_set,
-                        &ray,
-                        half_h + 0.08,
-                        true,
-                        filter,
-                    )
-                    .is_some();
-                if let Some(pc) = world.get_player_controlled_mut(canonical) {
-                    pc.grounded = grounded;
+            if has_any_pc {
+                if let Some(&cur_pc) = world.get_player_controlled(canonical) {
+                    let half_h = body.collider.half_extents_aabb().y;
+                    let ray = Ray::new(
+                        point![world_pos.x, world_pos.y, world_pos.z],
+                        vector![0.0, -1.0, 0.0],
+                    );
+                    let mut filter = QueryFilter::default();
+                    if let Some(&my_col) = self.entity_to_collider.get(&canonical) {
+                        filter = filter.exclude_collider(my_col);
+                    }
+                    let grounded = self
+                        .query_pipeline
+                        .cast_ray(
+                            &self.rigid_body_set,
+                            &self.collider_set,
+                            &ray,
+                            half_h + 0.08,
+                            true,
+                            filter,
+                        )
+                        .is_some();
+                    if cur_pc.grounded != grounded {
+                        if let Some(pc) = world.get_player_controlled_mut(canonical) {
+                            pc.grounded = grounded;
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Swept `KinematicCharacterController` move supporting stairs (`autostep`), slopes,
+    /// `snap_to_ground`, and moving platforms (`TDD-004` §3.3).
+    pub fn move_character_swept(
+        &self,
+        entity: EntityId,
+        desired_translation: Vec3,
+        dt: f32,
+    ) -> CharacterMoveResult {
+        let canonical = entity.canonical();
+        let Some(&col_handle) = self.entity_to_collider.get(&canonical) else {
+            return CharacterMoveResult {
+                corrected_movement: desired_translation,
+                grounded: false,
+                is_sliding_down_slope: false,
+            };
+        };
+        let Some(collider) = self.collider_set.get(col_handle) else {
+            return CharacterMoveResult {
+                corrected_movement: desired_translation,
+                grounded: false,
+                is_sliding_down_slope: false,
+            };
+        };
+
+        let controller = KinematicCharacterController {
+            up: Vector::y_axis(),
+            offset: CharacterLength::Absolute(0.01),
+            slide: true,
+            autostep: Some(CharacterAutostep {
+                max_height: CharacterLength::Absolute(0.5),
+                min_width: CharacterLength::Absolute(0.25),
+                include_dynamic_bodies: true,
+            }),
+            max_slope_climb_angle: 45.0_f32.to_radians(),
+            min_slope_slide_angle: 50.0_f32.to_radians(),
+            snap_to_ground: Some(CharacterLength::Absolute(0.2)),
+            normal_nudge_factor: 1.0e-4,
+        };
+
+        let mut filter = QueryFilter::default().exclude_collider(col_handle);
+        if let Some(&rb_h) = self.entity_to_body.get(&canonical) {
+            filter = filter.exclude_rigid_body(rb_h);
+        }
+
+        let start_pos = self
+            .entity_to_body
+            .get(&canonical)
+            .and_then(|&h| self.rigid_body_set.get(h))
+            .map(|rb| {
+                if rb.is_kinematic() {
+                    *rb.next_position()
+                } else {
+                    *rb.position()
+                }
+            })
+            .unwrap_or_else(|| *collider.position());
+
+        let effective = controller.move_shape(
+            dt.max(1.0e-4),
+            &self.rigid_body_set,
+            &self.collider_set,
+            &self.query_pipeline,
+            collider.shape(),
+            &start_pos,
+            vector![
+                desired_translation.x,
+                desired_translation.y,
+                desired_translation.z
+            ],
+            filter,
+            |_| {},
+        );
+
+        CharacterMoveResult {
+            corrected_movement: Vec3::new(
+                effective.translation.x,
+                effective.translation.y,
+                effective.translation.z,
+            ),
+            grounded: effective.grounded,
+            is_sliding_down_slope: effective.is_sliding_down_slope,
         }
     }
 
@@ -338,35 +765,61 @@ impl PhysicsWorld {
         if len_sq < 1e-12 || max_toi < 0.0 {
             return None;
         }
-        let d = dir / len_sq.sqrt();
+        let d = dir / sag_kernel::math::sqrt_f32(len_sq);
         let ray = Ray::new(point![origin.x, origin.y, origin.z], vector![d.x, d.y, d.z]);
 
-        let (handle, hit) = self.query_pipeline.cast_ray_and_get_normal(
-            &self.rigid_body_set,
-            &self.collider_set,
-            &ray,
-            max_toi,
-            true,
-            QueryFilter::default(),
-        )?;
+        if !self.entity_to_collider.is_empty() {
+            let (handle, hit) = self.query_pipeline.cast_ray_and_get_normal(
+                &self.rigid_body_set,
+                &self.collider_set,
+                &ray,
+                max_toi,
+                true,
+                QueryFilter::default(),
+            )?;
 
-        let collider = self.collider_set.get(handle)?;
-        let entity = EntityId(collider.user_data as u64);
-        let point = origin + d * hit.time_of_impact;
-        let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
+            let collider = self.collider_set.get(handle)?;
+            let entity = EntityId(collider.user_data as u64);
+            let point = origin + d * hit.time_of_impact;
+            let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
 
-        Some(RaycastHit {
-            entity,
-            point,
-            normal,
-            toi: hit.time_of_impact,
-        })
+            return Some(RaycastHit {
+                entity,
+                point,
+                normal,
+                toi: hit.time_of_impact,
+            });
+        }
+
+        // Fallback to zero-copy SharedStaticPhysics when a forked world has not stepped dynamic bodies yet!
+        if !self.shared_static.entity_to_collider.is_empty() {
+            let (handle, hit) = self.shared_static.query_pipeline.cast_ray_and_get_normal(
+                &self.shared_static.rigid_body_set,
+                &self.shared_static.collider_set,
+                &ray,
+                max_toi,
+                true,
+                QueryFilter::default(),
+            )?;
+            let collider = self.shared_static.collider_set.get(handle)?;
+            let entity = EntityId(collider.user_data as u64);
+            let point = origin + d * hit.time_of_impact;
+            let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
+            return Some(RaycastHit {
+                entity,
+                point,
+                normal,
+                toi: hit.time_of_impact,
+            });
+        }
+
+        None
     }
 
     /// Check unobstructed line of sight between `from` and `to`.
     pub fn check_sightline(&self, from: Vec3, to: Vec3) -> SightlineReport {
         let delta = to - from;
-        let distance = delta.length();
+        let distance = sag_kernel::math::sqrt_f32(delta.length_squared());
         if distance < 1e-6 {
             return SightlineReport {
                 clear: true,
@@ -396,7 +849,7 @@ impl PhysicsWorld {
     }
 
     /// Detect interpenetrating collider pairs across ALL physics entities in `world`
-    /// (including Static-vs-Static level-layout overlaps ignored by dynamic solvers).
+    /// using `O(N log N)` X-axis Sweep-and-Prune (`TDD-004` §3.3).
     pub fn check_clipping(&self, world: &World) -> Vec<ClippingPair> {
         struct Entry {
             entity: EntityId,
@@ -406,20 +859,14 @@ impl PhysicsWorld {
             aabb_max: Vec3,
         }
 
-        let mut entries: Vec<Entry> = Vec::new();
-        for entity in world.entities() {
-            let Some(&body) = world.get_physics_body(entity) else {
-                continue;
-            };
-            let lt = world
-                .get_local_transform(entity)
-                .copied()
-                .unwrap_or_default();
-            let iso = glam_to_iso(lt.position, lt.rotation);
-            let shape = build_shared_shape(body.collider, lt.scale);
+        let items = collect_physics_entities(world);
+        let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
+        for item in items {
+            let iso = glam_to_iso(item.pos, item.rot);
+            let shape = build_shared_shape(item.body.collider, item.scale);
             let aabb = shape.compute_aabb(&iso);
             entries.push(Entry {
-                entity: entity.canonical(),
+                entity: item.canonical,
                 iso,
                 shape,
                 aabb_min: Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z),
@@ -427,15 +874,22 @@ impl PhysicsWorld {
             });
         }
 
+        // Sort along X-axis for O(N log N) Sweep-and-Prune!
+        entries.sort_by(|a, b| {
+            a.aabb_min
+                .x
+                .total_cmp(&b.aabb_min.x)
+                .then_with(|| a.entity.cmp(&b.entity))
+        });
+
         let mut pairs = Vec::new();
         for i in 0..entries.len() {
-            for j in (i + 1)..entries.len() {
-                let a = &entries[i];
-                let b = &entries[j];
-                // Fast AABB broad-phase rejection
-                if a.aabb_max.x <= b.aabb_min.x
-                    || b.aabb_max.x <= a.aabb_min.x
-                    || a.aabb_max.y <= b.aabb_min.y
+            let a = &entries[i];
+            for b in &entries[(i + 1)..] {
+                if b.aabb_min.x >= a.aabb_max.x {
+                    break;
+                }
+                if a.aabb_max.y <= b.aabb_min.y
                     || b.aabb_max.y <= a.aabb_min.y
                     || a.aabb_max.z <= b.aabb_min.z
                     || b.aabb_max.z <= a.aabb_min.z
@@ -443,13 +897,24 @@ impl PhysicsWorld {
                     continue;
                 }
 
-                if let Ok(Some(c)) = contact(&a.iso, &*a.shape, &b.iso, &*b.shape, 0.0) {
+                let (first, second) = if a.entity <= b.entity {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if let Ok(Some(c)) = contact(
+                    &first.iso,
+                    &*first.shape,
+                    &second.iso,
+                    &*second.shape,
+                    0.0,
+                ) {
                     if c.dist < -1e-4 {
                         let p1 = Vec3::new(c.point1.x, c.point1.y, c.point1.z);
                         let p2 = Vec3::new(c.point2.x, c.point2.y, c.point2.z);
                         pairs.push(ClippingPair {
-                            entity_a: a.entity,
-                            entity_b: b.entity,
+                            entity_a: first.entity,
+                            entity_b: second.entity,
                             penetration: -c.dist,
                             contact_point: (p1 + p2) * 0.5,
                         });
@@ -457,6 +922,7 @@ impl PhysicsWorld {
                 }
             }
         }
+        pairs.sort_by_key(|p| (p.entity_a, p.entity_b));
         pairs
     }
 
@@ -474,19 +940,35 @@ impl PhysicsWorld {
         };
 
         let mut blockers: Vec<EntityId> = Vec::new();
-        self.query_pipeline.intersections_with_shape(
-            &self.rigid_body_set,
-            &self.collider_set,
-            &shape_pos,
-            &*probe,
-            QueryFilter::default(),
-            |handle| {
-                if let Some(col) = self.collider_set.get(handle) {
-                    blockers.push(EntityId(col.user_data as u64));
-                }
-                true
-            },
-        );
+        if !self.entity_to_collider.is_empty() {
+            self.query_pipeline.intersections_with_shape(
+                &self.rigid_body_set,
+                &self.collider_set,
+                &shape_pos,
+                &*probe,
+                QueryFilter::default(),
+                |handle| {
+                    if let Some(col) = self.collider_set.get(handle) {
+                        blockers.push(EntityId(col.user_data as u64));
+                    }
+                    true
+                },
+            );
+        } else if !self.shared_static.entity_to_collider.is_empty() {
+            self.shared_static.query_pipeline.intersections_with_shape(
+                &self.shared_static.rigid_body_set,
+                &self.shared_static.collider_set,
+                &shape_pos,
+                &*probe,
+                QueryFilter::default(),
+                |handle| {
+                    if let Some(col) = self.shared_static.collider_set.get(handle) {
+                        blockers.push(EntityId(col.user_data as u64));
+                    }
+                    true
+                },
+            );
+        }
         blockers.sort();
         blockers.dedup();
 
@@ -513,21 +995,13 @@ impl PhysicsWorld {
         let max_step_height = 0.6_f32;
         let agent_height = 1.8_f32;
 
-        // Collect static collider world AABBs deterministically.
         let mut static_aabbs: Vec<(Vec3, Vec3)> = Vec::new();
-        for entity in world.entities() {
-            let Some(&body) = world.get_physics_body(entity) else {
-                continue;
-            };
-            if body.kind != BodyKind::Static {
+        for item in collect_physics_entities(world) {
+            if item.body.kind != BodyKind::Static {
                 continue;
             }
-            let lt = world
-                .get_local_transform(entity)
-                .copied()
-                .unwrap_or_default();
-            let iso = glam_to_iso(lt.position, lt.rotation);
-            let shape = build_shared_shape(body.collider, lt.scale);
+            let iso = glam_to_iso(item.pos, item.rot);
+            let shape = build_shared_shape(item.body.collider, item.scale);
             let aabb = shape.compute_aabb(&iso);
             static_aabbs.push((
                 Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z),
@@ -555,8 +1029,12 @@ impl PhysicsWorld {
         let rows = (((max_z - min_z) / cell_size).ceil() as usize + 1).clamp(2, 128);
 
         let world_to_cell = |p: Vec3| -> (usize, usize) {
-            let gx = ((p.x - min_x) / cell_size).round().clamp(0.0, (cols - 1) as f32) as usize;
-            let gz = ((p.z - min_z) / cell_size).round().clamp(0.0, (rows - 1) as f32) as usize;
+            let gx = ((p.x - min_x) / cell_size)
+                .round()
+                .clamp(0.0, (cols - 1) as f32) as usize;
+            let gz = ((p.z - min_z) / cell_size)
+                .round()
+                .clamp(0.0, (rows - 1) as f32) as usize;
             (gx, gz)
         };
         let cell_to_world_xz = |gx: usize, gz: usize| -> (f32, f32) {
@@ -566,7 +1044,6 @@ impl PhysicsWorld {
         let start = world_to_cell(from);
         let goal = world_to_cell(to);
 
-        // Precompute per-cell surface elevation and obstacle blockage.
         let total = cols * rows;
         let mut elevations = vec![from.y; total];
         let mut blocked = vec![false; total];
@@ -577,7 +1054,6 @@ impl PhysicsWorld {
                 let idx = gz * cols + gx;
                 let (wx, wz) = cell_to_world_xz(gx, gz);
 
-                // Find highest static surface at (wx, wz) suitable as a floor/step.
                 let mut best_y: Option<f32> = None;
                 for &(lo, hi) in &static_aabbs {
                     if wx >= lo.x && wx <= hi.x && wz >= lo.z && wz <= hi.z {
@@ -591,35 +1067,31 @@ impl PhysicsWorld {
             }
         }
 
-        // If the world has static floors, mark cells without any floor or with vertical walls blocking agent.
         for gz in 0..rows {
             for gx in 0..cols {
                 let idx = gz * cols + gx;
                 let (wx, wz) = cell_to_world_xz(gx, gz);
                 let surf_y = elevations[idx];
 
-                // Check if any static collider inflated horizontally by `radius` blocks the agent body.
                 let mut is_blocked = false;
                 for &(lo, hi) in &static_aabbs {
                     if wx >= lo.x - radius
                         && wx <= hi.x + radius
                         && wz >= lo.z - radius
                         && wz <= hi.z + radius
+                        && hi.y > surf_y + max_step_height
+                        && lo.y < surf_y + agent_height
                     {
-                        if hi.y > surf_y + max_step_height && lo.y < surf_y + agent_height {
-                            is_blocked = true;
-                            break;
-                        }
+                        is_blocked = true;
+                        break;
                     }
                 }
 
-                // Also if there are explicit floor colliders, avoid walking over empty void.
                 if !is_blocked && has_any_floor {
                     let on_surface = static_aabbs
                         .iter()
                         .any(|&(lo, hi)| wx >= lo.x && wx <= hi.x && wz >= lo.z && wz <= hi.z);
                     if !on_surface {
-                        // Only block void if start itself IS on a floor collider.
                         let (sx, sz) = cell_to_world_xz(start.0, start.1);
                         let start_on_floor = static_aabbs
                             .iter()
@@ -656,7 +1128,6 @@ impl PhysicsWorld {
             };
         }
 
-        // Deterministic integer-cost 8-connected A* (`1000` per cardinal cell, `1414` diagonal).
         let heuristic = |ax: usize, az: usize, bx: usize, bz: usize| -> i64 {
             let dx = ax.abs_diff(bx) as i64;
             let dz = az.abs_diff(bz) as i64;
@@ -668,7 +1139,6 @@ impl PhysicsWorld {
         let mut g_score = vec![i64::MAX; total];
         let mut came_from = vec![usize::MAX; total];
         let mut closed = vec![false; total];
-        // Heap element: Reverse((f_cost, g_cost, gz, gx)) for 100% deterministic tie breaking.
         let mut open: BinaryHeap<Reverse<(i64, i64, usize, usize)>> = BinaryHeap::new();
 
         g_score[start_idx] = 0;
@@ -718,7 +1188,6 @@ impl PhysicsWorld {
                     continue;
                 }
 
-                // Prevent diagonal corner cutting around obstacles.
                 if dx != 0 && dz != 0 {
                     let adj1 = cz * cols + nx;
                     let adj2 = nz * cols + cx;
@@ -727,7 +1196,6 @@ impl PhysicsWorld {
                     }
                 }
 
-                // 2.5D step height constraint
                 if (elevations[n_idx] - cur_y).abs() > max_step_height {
                     continue;
                 }
@@ -747,12 +1215,13 @@ impl PhysicsWorld {
                 reachable: false,
                 path_length: 0.0,
                 waypoints: Vec::new(),
-                blocked_reason: Some("no walkable 2.5D path exists between start and goal".into()),
+                blocked_reason: Some(
+                    "no walkable 2.5D path exists between start and goal".into(),
+                ),
                 nodes_expanded,
             };
         }
 
-        // Reconstruct waypoints from goal back to start.
         let mut chain = Vec::new();
         let mut cur = goal_idx;
         while cur != usize::MAX {
@@ -776,7 +1245,7 @@ impl PhysicsWorld {
 
         let mut path_length = 0.0_f32;
         for pair in waypoints.windows(2) {
-            path_length += (pair[1] - pair[0]).length();
+            path_length += sag_kernel::math::sqrt_f32((pair[1] - pair[0]).length_squared());
         }
 
         ReachabilityReport {
@@ -799,16 +1268,9 @@ impl PhysicsWorld {
     ) -> ElevationSlice {
         let res = grid_res.max(1);
         let mut static_aabbs: Vec<(Vec3, Vec3)> = Vec::new();
-        for entity in world.entities() {
-            let Some(&body) = world.get_physics_body(entity) else {
-                continue;
-            };
-            let lt = world
-                .get_local_transform(entity)
-                .copied()
-                .unwrap_or_default();
-            let iso = glam_to_iso(lt.position, lt.rotation);
-            let shape = build_shared_shape(body.collider, lt.scale);
+        for item in collect_physics_entities(world) {
+            let iso = glam_to_iso(item.pos, item.rot);
+            let shape = build_shared_shape(item.body.collider, item.scale);
             let aabb = shape.compute_aabb(&iso);
             static_aabbs.push((
                 Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z),
@@ -828,7 +1290,6 @@ impl PhysicsWorld {
                 let wx = min_xz[0] + (col as f32 + 0.5) * dx;
                 let mut top_y = f32::NEG_INFINITY;
 
-                // Combine analytic AABB top surface with Rapier raycast if synchronized.
                 for &(lo, hi) in &static_aabbs {
                     if wx >= lo.x && wx <= hi.x && wz >= lo.z && wz <= hi.z {
                         top_y = top_y.max(hi.y);
@@ -871,14 +1332,115 @@ impl PhysicsWorld {
     }
 }
 
-fn glam_to_iso(pos: Vec3, rot: Quat) -> Isometry<Real> {
-    let q = if rot.length_squared() > 1e-8 {
-        rot.normalize()
-    } else {
-        Quat::IDENTITY
-    };
+impl PhysicsBackend for PhysicsWorld {
+    #[inline]
+    fn sync_incremental(&mut self, world: &World) {
+        self.sync_incremental_from_world(world);
+    }
+
+    #[inline]
+    fn step_simulation(&mut self, world: &mut World, dt: f32) {
+        self.step(world, dt);
+    }
+
+    #[inline]
+    fn move_character(
+        &self,
+        entity: EntityId,
+        desired_translation: Vec3,
+        dt: f32,
+    ) -> CharacterMoveResult {
+        self.move_character_swept(entity, desired_translation, dt)
+    }
+
+    #[inline]
+    fn cast_ray(&self, origin: Vec3, dir: Vec3, max_toi: f32) -> Option<RaycastHit> {
+        self.raycast(origin, dir, max_toi)
+    }
+
+    fn snapshot_dynamic_state(&self) -> Option<Arc<DynamicPhysicsSnapshot>> {
+        if self.entity_to_body.is_empty() {
+            return None;
+        }
+        Some(Arc::new(DynamicPhysicsSnapshot {
+            integration_parameters: self.integration_parameters,
+            island_manager: self.island_manager.clone(),
+            broad_phase: self.broad_phase.clone(),
+            narrow_phase: self.narrow_phase.clone(),
+            rigid_body_set: self.rigid_body_set.clone(),
+            collider_set: self.collider_set.clone(),
+            impulse_joint_set: self.impulse_joint_set.clone(),
+            multibody_joint_set: self.multibody_joint_set.clone(),
+            ccd_solver: self.ccd_solver.clone(),
+            query_pipeline: self.query_pipeline.clone(),
+            entity_to_body: self.entity_to_body.clone(),
+            entity_to_collider: self.entity_to_collider.clone(),
+            tracked_specs: self.tracked_specs.clone(),
+        }))
+    }
+
+    fn restore_dynamic_state(
+        &mut self,
+        shared_static: Arc<SharedStaticPhysics>,
+        dynamic: Option<Arc<DynamicPhysicsSnapshot>>,
+    ) {
+        self.shared_static = shared_static;
+        self.static_dirty = false;
+        if let Some(dyn_snap) = dynamic {
+            self.integration_parameters = dyn_snap.integration_parameters;
+            self.island_manager = dyn_snap.island_manager.clone();
+            self.broad_phase = dyn_snap.broad_phase.clone();
+            self.narrow_phase = dyn_snap.narrow_phase.clone();
+            self.rigid_body_set = dyn_snap.rigid_body_set.clone();
+            self.collider_set = dyn_snap.collider_set.clone();
+            self.impulse_joint_set = dyn_snap.impulse_joint_set.clone();
+            self.multibody_joint_set = dyn_snap.multibody_joint_set.clone();
+            self.ccd_solver = dyn_snap.ccd_solver.clone();
+            self.query_pipeline = dyn_snap.query_pipeline.clone();
+            self.entity_to_body = dyn_snap.entity_to_body.clone();
+            self.entity_to_collider = dyn_snap.entity_to_collider.clone();
+            self.tracked_specs = dyn_snap.tracked_specs.clone();
+        } else {
+            self.island_manager = IslandManager::new();
+            self.broad_phase = DefaultBroadPhase::new();
+            self.narrow_phase = NarrowPhase::new();
+            self.rigid_body_set = RigidBodySet::new();
+            self.collider_set = ColliderSet::new();
+            self.impulse_joint_set = ImpulseJointSet::new();
+            self.multibody_joint_set = MultibodyJointSet::new();
+            self.ccd_solver = CCDSolver::new();
+            self.query_pipeline = QueryPipeline::new();
+            self.entity_to_body.clear();
+            self.entity_to_collider.clear();
+            self.tracked_specs.clear();
+        }
+    }
+}
+
+#[inline]
+fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
+#[inline]
+fn quat_bits_eq(a: Quat, b: Quat) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+}
+
+#[inline]
+fn glam_to_iso_normalized(pos: Vec3, q: Quat) -> Isometry<Real> {
     let na_q = UnitQuaternion::new_normalize(Quaternion::new(q.w, q.x, q.y, q.z));
     Isometry::from_parts(Translation::new(pos.x, pos.y, pos.z), na_q)
+}
+
+fn glam_to_iso(pos: Vec3, rot: Quat) -> Isometry<Real> {
+    let q = Quat::from_array(sag_kernel::math::quat_normalize_det(rot.to_array()));
+    glam_to_iso_normalized(pos, q)
 }
 
 fn build_shared_shape(spec: ColliderSpec, scale: Vec3) -> SharedShape {

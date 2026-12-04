@@ -6,7 +6,6 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-sag-kernel.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

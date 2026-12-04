@@ -18,10 +18,12 @@ pub use builder::{
 };
 pub use error::{PluginBuildDiagnostic, PluginError};
 pub use manager::{
-    HotSwapReport, PluginManager, PluginRuntimeMode, PluginTickReport, DEFAULT_SMOKE_TEST_TICKS,
+    sync_manifest_into_world, HotSwapReport, PluginManager, PluginRuntimeMode, PluginTickReport,
+    DEFAULT_SMOKE_TEST_TICKS,
 };
 pub use wasm_host::{
-    WasmPluginInstance, WasmSandboxLimits, DEFAULT_FUEL_PER_TICK, DEFAULT_MAX_MEMORY_BYTES,
+    HostColumnBinding, WasmHostEngine, WasmPluginInstance, WasmSandboxLimits,
+    DEFAULT_FUEL_PER_TICK, DEFAULT_MAX_MEMORY_BYTES,
 };
 
 #[cfg(test)]
@@ -277,7 +279,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "windows", ignore = "wasmtime longjmp GS failure on Windows MSVC")]
     fn wasm_fuel_exhaustion_traps_cleanly_and_hot_swap_rolls_back() {
         let (mut world, player) = world_with_player();
         let configs = sample_dash_configs();
@@ -456,12 +457,645 @@ not json noise line
         let lib_rs = std::fs::read_to_string(created.join("src").join("lib.rs")).unwrap();
         assert!(lib_rs.contains("use sag_sdk::prelude::*;"));
         assert!(lib_rs.contains("pub struct GrappleHookPlugin"));
-        assert!(lib_rs.contains("export_wasm_plugin!(GrappleHookPlugin);"));
+        assert!(lib_rs.contains("impl SagPlugin for GrappleHookPlugin"));
+        assert!(lib_rs.contains("export_sag_plugin!(GrappleHookPlugin);"));
 
         // Duplicate scaffold rejected cleanly
         assert!(matches!(
             scaffold_plugin(&dir.path, "grapple_hook"),
             Err(PluginError::AlreadyExists(_))
         ));
+    }
+
+    #[test]
+    fn v2_column_window_wasm_build_aot_cache_and_custom_pod_component_execution() {
+        use sag_sdk::prelude::*;
+
+        // 1. Custom dynamic `#[sag_component]` (`ComponentId >= 12`) executed via stateless `SagPlugin`!
+        #[sag_component(version = 1, replicate = "ServerAuthoritative")]
+        #[repr(C)]
+        #[derive(Copy, Default, PartialEq, Pod, Zeroable)]
+        pub struct ShieldPool {
+            pub charge: f32,
+            pub max_charge: f32,
+        }
+
+        #[sag_system(group = "FixedSimPlugins", writes = [ShieldPool])]
+        pub fn regen_shields(ctx: &mut SagSystemCtx<'_>, shields: &mut [ShieldPool]) {
+            let dt = ctx.fixed_dt();
+            for s in shields.iter_mut() {
+                s.charge = (s.charge + 10.0 * dt).min(s.max_charge);
+            }
+        }
+
+        #[sag_plugin(name = "shield_regen", version = "0.1.0")]
+        pub struct ShieldRegenPlugin;
+
+        impl SagPlugin for ShieldRegenPlugin {
+            fn manifest() -> PluginManifestDto {
+                PluginManifestDto {
+                    abi_version: sag_sdk::SAG_ABI_VERSION,
+                    plugin_name: Self::PLUGIN_NAME.to_string(),
+                    plugin_version: Self::PLUGIN_VERSION.to_string(),
+                    components: vec![PluginComponentDecl::of::<ShieldPool>()],
+                    configs: Vec::new(),
+                    systems: vec![PluginSystemDecl::from_dag(regen_shields_dag_descriptor())],
+                }
+            }
+
+            fn exec_system(
+                system_idx: usize,
+                ctx: &mut SagSystemCtx<'_>,
+                cols: &mut [RawColBorrow],
+            ) {
+                if system_idx == 0 {
+                    regen_shields_exec_columns(ctx, cols);
+                }
+            }
+        }
+
+        let mut custom_world = World::new();
+        let mut static_mgr = PluginManager::new(PluginRuntimeMode::StaticNative);
+        static_mgr.register_sag_plugin::<ShieldRegenPlugin>(&mut custom_world);
+
+        let shield_cid = custom_world
+            .component_registry()
+            .id_by_name("ShieldPool")
+            .expect("ShieldPool auto-registered");
+        assert!(shield_cid.0 >= sag_world::FIRST_DYNAMIC_COMPONENT_ID);
+
+        let hero = custom_world.spawn();
+        custom_world
+            .set_pod_component(
+                hero,
+                shield_cid,
+                ShieldPool {
+                    charge: 25.0,
+                    max_charge: 100.0,
+                },
+            )
+            .unwrap();
+
+        let cfg_empty = sample_dash_configs();
+        let st_reports = static_mgr.tick_all(&mut custom_world, &cfg_empty, 0, [0.0; 3], 0.5);
+        assert_eq!(st_reports.len(), 1);
+        assert_eq!(st_reports[0].rows_processed, 1);
+        let updated_shield = custom_world
+            .get_pod_component::<ShieldPool>(hero, shield_cid)
+            .unwrap();
+        assert!((updated_shield.charge - 30.0).abs() < 1e-4);
+
+        // 2. Real `wasm32-unknown-unknown` build of `samples/arena_proving_ground/plugins/player_dash`
+        //    + `.cwasm` AOT precompilation cache + 64 KiB `SagColumnView` execution!
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let player_dash_dir = workspace_root
+            .join("samples")
+            .join("arena_proving_ground")
+            .join("plugins")
+            .join("player_dash");
+        let shared_wasm_target = workspace_root.join(".sag_cache").join("test_wasm_target");
+        let aot_dir = TempDir::new("aot_cwasm");
+
+        let builder = IncrementalWasmBuilder::new(&shared_wasm_target);
+        let built = builder
+            .build_plugin(&player_dash_dir)
+            .expect("player_dash must compile cleanly to wasm32-unknown-unknown");
+        assert!(!built.wasm_bytes.is_empty());
+
+        let (mut world, player) = world_with_player();
+        world
+            .set_pawn_input(player, PawnInputState::default())
+            .unwrap();
+        let configs = sample_dash_configs();
+
+        let mut wasm_mgr = PluginManager::new(PluginRuntimeMode::WasmSandbox);
+        wasm_mgr.set_aot_cache_dir(&aot_dir.path);
+
+        let swap = wasm_mgr
+            .hot_swap_wasm("player_dash", &built.wasm_bytes, &world, &configs)
+            .expect("v2 SagColumnView WASM plugin must pass 60-tick smoke test");
+        assert_eq!(swap.smoke_test_ticks, DEFAULT_SMOKE_TEST_TICKS);
+        assert!(
+            wasm_mgr
+                .wasm_plugin("player_dash")
+                .unwrap()
+                .is_v2_column_abi(),
+            "player_dash.wasm must negotiate v2 SagColumnView 64 KiB window ABI"
+        );
+
+        // Verify `.cwasm` AOT cache file was written to disk!
+        let cwasm_count = std::fs::read_dir(&aot_dir.path)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("cwasm"))
+            .count();
+        assert_eq!(cwasm_count, 1, "expected 1 precompiled .cwasm artifact");
+
+        // Execute live tick with ACTION_DASH along +X -> velocity becomes 28.0, cooldown becomes 1.5!
+        let reports = wasm_mgr.tick_all(
+            &mut world,
+            &configs,
+            ACTION_DASH,
+            [1.0, 0.0, 0.0],
+            1.0 / 60.0,
+        );
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].trapped.is_none());
+        assert_eq!(reports[0].rows_processed, 1);
+        assert!(reports[0].dirty_rows >= 1);
+        assert!(reports[0].fuel_used > 0);
+
+        let vel = world.get_velocity(player).unwrap().linear;
+        assert!((vel.x - 28.0).abs() < 1e-4, "expected vx=28.0, got {vel:?}");
+        let ds = world.get_dash_state(player).unwrap();
+        assert!((ds.remaining_cd - 1.5).abs() < 1e-4);
+        assert!((ds.active_timer - 0.18).abs() < 1e-4);
+    }
+
+    #[test]
+    fn epoch_watchdog_interrupts_unfueled_loop_and_static_native_handles_64b_simd_alignment() {
+        use sag_sdk::prelude::*;
+
+        // 1. Even with `fuel_per_tick = u64::MAX` (infinite fuel), the 25ms cooperative
+        //    `EpochWatchdog` thread interrupts an infinite WASM loop cleanly without hanging!
+        let unfueled_limits = WasmSandboxLimits {
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            fuel_per_tick: u64::MAX,
+        };
+        let mut rogue = WasmPluginInstance::from_bytes(
+            "rogue_spin",
+            INFINITE_LOOP_WASM_WAT.as_bytes(),
+            unfueled_limits,
+        )
+        .expect("instantiate rogue WAT");
+        let mut dummy_rows = [EntityBatchRow {
+            entity_id: 1,
+            dt: 1.0 / 60.0,
+            ..Default::default()
+        }];
+        let t0 = std::time::Instant::now();
+        let err = rogue
+            .tick_batch(&mut dummy_rows)
+            .expect_err("EpochWatchdog must interrupt infinite loop even with u64::MAX fuel");
+        assert!(
+            matches!(err, PluginError::Trap(_)),
+            "expected epoch interrupt Trap, got {err:?}"
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "EpochWatchdog took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. 64-byte-aligned SIMD component (`#[repr(C, align(64))]`) executes zero-copy directly
+        //    on `SlabPageStorage` in `StaticNative` without misaligned `RawColBorrow` panics!
+        #[sag_component(version = 1, replicate = "None")]
+        #[repr(C, align(64))]
+        #[derive(Copy, PartialEq, Pod, Zeroable)]
+        pub struct SimdWave64 {
+            pub lanes: [f32; 16],
+        }
+        impl Default for SimdWave64 {
+            fn default() -> Self {
+                Self { lanes: [0.0; 16] }
+            }
+        }
+
+        #[sag_system(group = "FixedSimPlugins", reads = [GlobalTransform], writes = [SimdWave64])]
+        pub fn step_simd_wave(
+            ctx: &mut SagSystemCtx<'_>,
+            globals: &[sag_world::GlobalTransform],
+            waves: &mut [SimdWave64],
+        ) {
+            assert_eq!((globals.as_ptr() as usize) % 16, 0);
+            assert_eq!((waves.as_ptr() as usize) % 64, 0);
+            let dt = ctx.fixed_dt();
+            for (gt, w) in globals.iter().zip(waves.iter_mut()) {
+                w.lanes[0] += gt.matrix.w_axis.x * dt;
+            }
+        }
+
+        #[sag_plugin(name = "simd_wave_test", version = "0.1.0")]
+        pub struct SimdWavePlugin;
+        impl SagPlugin for SimdWavePlugin {
+            fn manifest() -> PluginManifestDto {
+                PluginManifestDto {
+                    abi_version: sag_sdk::SAG_ABI_VERSION,
+                    plugin_name: Self::PLUGIN_NAME.to_string(),
+                    plugin_version: Self::PLUGIN_VERSION.to_string(),
+                    components: vec![PluginComponentDecl::of::<SimdWave64>()],
+                    configs: Vec::new(),
+                    systems: vec![PluginSystemDecl::from_dag(step_simd_wave_dag_descriptor())],
+                }
+            }
+            fn exec_system(
+                system_idx: usize,
+                ctx: &mut SagSystemCtx<'_>,
+                cols: &mut [RawColBorrow],
+            ) {
+                if system_idx == 0 {
+                    step_simd_wave_exec_columns(ctx, cols);
+                }
+            }
+        }
+
+        let mut world = World::new();
+        let mut mgr = PluginManager::new(PluginRuntimeMode::StaticNative);
+        mgr.register_sag_plugin::<SimdWavePlugin>(&mut world);
+        let wave_cid = world
+            .component_registry()
+            .id_by_name("SimdWave64")
+            .unwrap();
+        let e = world.spawn();
+        world
+            .set_global_transform(
+                e,
+                sag_world::GlobalTransform {
+                    matrix: sag_sdk::glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+                },
+            )
+            .unwrap();
+        world
+            .set_pod_component(e, wave_cid, SimdWave64::default())
+            .unwrap();
+
+        let cfg = sample_dash_configs();
+        let rep = mgr.tick_all(&mut world, &cfg, 0, [0.0; 3], 0.5);
+        assert_eq!(rep[0].rows_processed, 1);
+        assert!(
+            (world.get_pod_component::<SimdWave64>(e, wave_cid).unwrap().lanes[0] - 5.0).abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn real_arena_proving_ground_dash_and_live_native_dylib_and_wide64k_subwindow_and_cow_rollback()
+    {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let sample_root = workspace_root.join("samples").join("arena_proving_ground");
+        let player_dash_dir = sample_root.join("plugins").join("player_dash");
+        let shared_wasm_target = workspace_root.join(".sag_cache").join("test_wasm_target");
+
+        // 1. Load REAL `arena_01.ron` + REAL `configs/dash.ron` (`dash_distance: 5.5`,
+        //    `dash_duration: 0.18`, `dash_cooldown: 1.1`) and run `player_dash.wasm`!
+        let mut arena_world =
+            sag_world::load_level_ron(sample_root.join("world").join("levels").join("arena_01.ron"))
+                .expect("load real arena_01.ron");
+        let mut arena_configs = ConfigStore::new(sample_root.join("configs"));
+        assert!(arena_configs.load_dir().expect("load sample configs") >= 1);
+
+        let player_id = arena_world
+            .entities()
+            .into_iter()
+            .find(|&id| arena_world.get_player_controlled(id).is_some())
+            .expect("Player entity in arena_01.ron");
+        // Notice `arena_01.ron` does NOT have `PawnInputState` attached on disk!
+        assert!(arena_world.get_pawn_input(player_id).is_none());
+
+        let builder = IncrementalWasmBuilder::new(&shared_wasm_target);
+        let built_dash = builder
+            .build_plugin(&player_dash_dir)
+            .expect("build player_dash.wasm");
+
+        let mut arena_mgr = PluginManager::new(PluginRuntimeMode::WasmSandbox);
+        arena_mgr
+            .hot_swap_wasm("player_dash", &built_dash.wasm_bytes, &arena_world, &arena_configs)
+            .expect("hot-swap player_dash onto real arena_01 world");
+
+        let dash_reports = arena_mgr.tick_all(
+            &mut arena_world,
+            &arena_configs,
+            ACTION_DASH,
+            [0.0, 0.0, 1.0],
+            1.0 / 60.0,
+        );
+        assert_eq!(dash_reports.len(), 1);
+        assert_eq!(
+            dash_reports[0].rows_processed, 1,
+            "PawnInputState must auto-attach to PlayerControlled entities in arena_01.ron!"
+        );
+        let expected_speed = 5.5_f32 / 0.18_f32;
+        let player_vel = arena_world.get_velocity(player_id).unwrap().linear;
+        assert!(
+            (player_vel.z - expected_speed).abs() < 1e-2,
+            "expected impulse_speed ~{expected_speed} from real dash.ron, got {player_vel:?}"
+        );
+        let player_ds = arena_world.get_dash_state(player_id).unwrap();
+        assert!(
+            (player_ds.remaining_cd - 1.1).abs() < 1e-4,
+            "expected cooldown_sec=1.1 from real dash.ron, got {}",
+            player_ds.remaining_cd
+        );
+
+        // 2. Build an adversarial v2 plugin crate to BOTH `wasm32-unknown-unknown` AND host native `.dll` (`cdylib`)
+        //    testing:
+        //    (a) `Wide64K` (`> 64 KiB` queried columns in 1 chunk) automatic sub-windowing in `WasmSandbox`,
+        //    (b) mid-tick WASM trap (`action_bits == 0xBAD0`) CoW rollback of earlier chunks, and
+        //    (c) live `NativeDylib` `.dll` shadow-copy load, execution, mid-tick `panic!` `catch_unwind` + CoW rollback,
+        //        and shadow `.dll` file deletion on `Drop`!
+        let adv_dir = TempDir::new("adv_plugin");
+        std::fs::create_dir_all(adv_dir.path.join("src")).unwrap();
+        let sdk_path_toml = workspace_root
+            .join("crates")
+            .join("sag-sdk")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        std::fs::write(
+            adv_dir.path.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "adv_probe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sag-sdk = {{ path = "{sdk_path_toml}" }}
+
+[workspace]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::copy(
+            workspace_root.join("Cargo.lock"),
+            adv_dir.path.join("Cargo.lock"),
+        )
+        .unwrap();
+        std::fs::write(
+            adv_dir.path.join("src").join("lib.rs"),
+            r#"use sag_sdk::prelude::*;
+
+#[sag_component(version = 1, replicate = "None")]
+#[repr(C)]
+#[derive(Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct WidePayloadA {
+    pub data: [[f32; 32]; 2], // 256 B
+}
+
+#[sag_component(version = 1, replicate = "None")]
+#[repr(C)]
+#[derive(Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct WidePayloadB {
+    pub data: [[f32; 32]; 2], // 256 B -> 512 B + 28 B PawnInputState = 540 B/row!
+}
+
+#[sag_system(
+    group = "FixedSimPlugins",
+    reads = [PawnInputState, WidePayloadA],
+    writes = [WidePayloadB]
+)]
+pub fn step_wide(
+    _ctx: &mut SagSystemCtx<'_>,
+    inputs: &[PawnInputState],
+    src_a: &[WidePayloadA],
+    dst_b: &mut [WidePayloadB],
+) {
+    for ((inp, a), b) in inputs.iter().zip(src_a.iter()).zip(dst_b.iter_mut()) {
+        // Mutate BEFORE checking panic trigger on later chunk/sub-window to verify CoW rollback!
+        if a.data[0][0] < 0.0 && inp.action_bits == 0xBAD0 {
+            panic!("deliberate second-chunk fault after mutating first chunk");
+        }
+        b.data[0][0] = a.data[0][0] + 10.0;
+        b.data[1][31] = a.data[1][31] + 1.0;
+    }
+}
+
+#[sag_plugin(name = "adv_probe", version = "0.1.0")]
+pub struct AdvProbePlugin;
+
+impl SagPlugin for AdvProbePlugin {
+    fn manifest() -> PluginManifestDto {
+        PluginManifestDto {
+            abi_version: sag_sdk::SAG_ABI_VERSION,
+            plugin_name: Self::PLUGIN_NAME.to_string(),
+            plugin_version: Self::PLUGIN_VERSION.to_string(),
+            components: vec![
+                PluginComponentDecl::of::<WidePayloadA>(),
+                PluginComponentDecl::of::<WidePayloadB>(),
+            ],
+            configs: Vec::new(),
+            systems: vec![PluginSystemDecl::from_dag(step_wide_dag_descriptor())],
+        }
+    }
+
+    fn exec_system(system_idx: usize, ctx: &mut SagSystemCtx<'_>, cols: &mut [RawColBorrow]) {
+        if system_idx == 0 {
+            step_wide_exec_columns(ctx, cols);
+        }
+    }
+}
+
+export_sag_plugin!(AdvProbePlugin);
+"#,
+        )
+        .unwrap();
+
+        // Build `adv_probe.wasm`
+        let built_adv_wasm = builder
+            .build_plugin(&adv_dir.path)
+            .expect("build adv_probe.wasm");
+
+        let mut wide_world = World::new();
+        let mut wasm_mgr = PluginManager::new(PluginRuntimeMode::WasmSandbox);
+        wasm_mgr.set_smoke_test_ticks(2);
+        wasm_mgr
+            .hot_swap_wasm("adv_probe", &built_adv_wasm.wasm_bytes, &wide_world, &arena_configs)
+            .expect("hot-swap adv_probe.wasm");
+        wasm_mgr.sync_wasm_schemas_into_world("adv_probe", &mut wide_world);
+
+        let cid_inp = wide_world
+            .component_registry()
+            .id_by_name("PawnInputState")
+            .unwrap();
+        let cid_a = wide_world
+            .component_registry()
+            .id_by_name("WidePayloadA")
+            .unwrap();
+        let cid_b = wide_world
+            .component_registry()
+            .id_by_name("WidePayloadB")
+            .unwrap();
+
+        // Spawn 200 entities (`200 * 540 B = 108,000 B > 64 KiB` across `Wide64K` chunks + sub-windows!)
+        let spawned = wide_world.spawn_batch_with_signature(200, &[cid_inp, cid_a, cid_b]);
+        for (idx, &eid) in spawned.iter().enumerate() {
+            let mut a = [0.0f32; 128];
+            // Mark the last entity negative so `action_bits == 0xBAD0` traps AFTER mutating chunk 0!
+            a[0] = if idx == 199 { -5.0 } else { idx as f32 };
+            a[63] = 2.0;
+            wide_world
+                .set_raw_pod_component(eid, cid_a, bytemuck::cast_slice(&a[..64]))
+                .unwrap();
+        }
+
+        // (a) Healthy `Wide64K` multi-window execution processes all 200 rows!
+        let rep_ok = wasm_mgr.tick_all(&mut wide_world, &arena_configs, 0, [0.0; 3], 1.0 / 60.0);
+        assert!(rep_ok[0].trapped.is_none(), "unexpected trap: {:?}", rep_ok[0]);
+        assert_eq!(rep_ok[0].rows_processed, 200);
+        let first_b = wide_world.get_raw_pod_component(spawned[0], cid_b).unwrap();
+        let first_b_f0 = f32::from_le_bytes(first_b[0..4].try_into().unwrap());
+        assert!((first_b_f0 - 10.0).abs() < 1e-5);
+        let last_b = wide_world.get_raw_pod_component(spawned[199], cid_b).unwrap();
+        let last_b_f0 = f32::from_le_bytes(last_b[0..4].try_into().unwrap());
+        assert!((last_b_f0 - 5.0).abs() < 1e-5);
+
+        // Reset `WidePayloadB[0]` to `77.0` on entity 0, then trigger `0xBAD0` trap on entity 199:
+        // entity 0 in chunk 0 MUST roll back to `77.0` via CoW!
+        let mut marker_b = [0.0f32; 64];
+        marker_b[0] = 77.0;
+        wide_world
+            .set_raw_pod_component(spawned[0], cid_b, bytemuck::cast_slice(&marker_b))
+            .unwrap();
+        let hash_pre_wasm_trap = wide_world.state_hash();
+
+        let rep_trap =
+            wasm_mgr.tick_all(&mut wide_world, &arena_configs, 0xBAD0, [0.0; 3], 1.0 / 60.0);
+        assert!(rep_trap[0].trapped.is_some());
+        assert_eq!(
+            wide_world.state_hash(),
+            hash_pre_wasm_trap,
+            "mid-tick WASM trap must roll back earlier chunk mutations via CoW!"
+        );
+
+        // (c) Compile `adv_probe` as a REAL host native dynamic library (`.dll` / `.so` / `.dylib`)
+        //     and test `PluginManager::hot_swap_dylib` + `NativeDylib` execution + panic CoW rollback!
+        let shared_dylib_target = workspace_root.join(".sag_cache").join("test_dylib_target");
+        let mut dylib_cmd = std::process::Command::new("cargo");
+        dylib_cmd
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(adv_dir.path.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&shared_dylib_target)
+            .arg("--offline");
+        #[cfg(target_os = "windows")]
+        crate::builder::apply_windows_msvc_env(&mut dylib_cmd);
+
+        let dylib_out = dylib_cmd.output().expect("spawn cargo build for host cdylib");
+        assert!(
+            dylib_out.status.success(),
+            "host cdylib build failed:\n{}",
+            String::from_utf8_lossy(&dylib_out.stderr)
+        );
+
+        let dylib_filename = if cfg!(target_os = "windows") {
+            "adv_probe.dll"
+        } else if cfg!(target_os = "macos") {
+            "libadv_probe.dylib"
+        } else {
+            "libadv_probe.so"
+        };
+        let built_dylib_path = shared_dylib_target.join("debug").join(dylib_filename);
+        assert!(
+            built_dylib_path.is_file(),
+            "expected compiled cdylib at {}",
+            built_dylib_path.display()
+        );
+
+        let mut dylib_world = World::new();
+        let shadow_dir = std::env::temp_dir().join("sag_dylib_shadows");
+        let shadows_before: std::collections::BTreeSet<PathBuf> = std::fs::read_dir(&shadow_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+
+        {
+            let mut dylib_mgr = PluginManager::new(PluginRuntimeMode::NativeDylib);
+            let manifest = dylib_mgr
+                .hot_swap_dylib("adv_probe", &built_dylib_path, &mut dylib_world)
+                .expect("live NativeDylib hot_swap_dylib must succeed");
+            assert_eq!(manifest.plugin_name, "adv_probe");
+
+            let shadows_live: Vec<PathBuf> = std::fs::read_dir(&shadow_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| !shadows_before.contains(p))
+                .collect();
+            assert_eq!(shadows_live.len(), 1, "shadow cdylib must exist while loaded");
+
+            let d_inp = dylib_world
+                .component_registry()
+                .id_by_name("PawnInputState")
+                .unwrap();
+            let d_a = dylib_world
+                .component_registry()
+                .id_by_name("WidePayloadA")
+                .unwrap();
+            let d_b = dylib_world
+                .component_registry()
+                .id_by_name("WidePayloadB")
+                .unwrap();
+            let d_ents = dylib_world.spawn_batch_with_signature(150, &[d_inp, d_a, d_b]);
+            for (idx, &eid) in d_ents.iter().enumerate() {
+                let mut a = [0.0f32; 64];
+                a[0] = if idx == 149 { -3.0 } else { 5.0 };
+                dylib_world
+                    .set_raw_pod_component(eid, d_a, bytemuck::cast_slice(&a))
+                    .unwrap();
+            }
+
+            // Healthy NativeDylib tick
+            let d_rep = dylib_mgr.tick_all(&mut dylib_world, &arena_configs, 0, [0.0; 3], 1.0 / 60.0);
+            assert!(d_rep[0].trapped.is_none());
+            assert_eq!(d_rep[0].rows_processed, 150);
+            let b0_raw = dylib_world.get_raw_pod_component(d_ents[0], d_b).unwrap();
+            assert!(
+                (f32::from_le_bytes(b0_raw[0..4].try_into().unwrap()) - 15.0).abs() < 1e-5
+            );
+
+            // Deliberate guest DLL panic on entity 149 (`0xBAD0`) caught by `catch_unwind` + CoW rollback!
+            let mut sentinel = [0.0f32; 64];
+            sentinel[0] = 99.0;
+            dylib_world
+                .set_raw_pod_component(d_ents[0], d_b, bytemuck::cast_slice(&sentinel))
+                .unwrap();
+            let hash_pre_panic = dylib_world.state_hash();
+
+            let panic_rep =
+                dylib_mgr.tick_all(&mut dylib_world, &arena_configs, 0xBAD0, [0.0; 3], 1.0 / 60.0);
+            assert!(
+                panic_rep[0]
+                    .trapped
+                    .as_deref()
+                    .is_some_and(|s| s.contains("panicked")),
+                "expected caught dylib panic report, got {:?}",
+                panic_rep[0]
+            );
+            assert_eq!(
+                dylib_world.state_hash(),
+                hash_pre_panic,
+                "NativeDylib panic must roll back partial in-place chunk mutations via CoW!"
+            );
+        }
+
+        // After `dylib_mgr` drops, the unmapped shadow `.dll` copy is deleted!
+        let shadows_after: Vec<PathBuf> = std::fs::read_dir(&shadow_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| !shadows_before.contains(p))
+            .collect();
+        assert!(
+            shadows_after.is_empty(),
+            "DylibPluginEntry::drop must delete temporary shadow DLLs, left: {shadows_after:?}"
+        );
     }
 }

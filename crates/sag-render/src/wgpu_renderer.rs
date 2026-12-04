@@ -1652,7 +1652,7 @@ impl WgpuRenderer {
             format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         ) {
-            for px in bytes.chunks_exact_mut(4) {
+            for px in bytes.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }
@@ -1899,7 +1899,7 @@ impl RenderBackend for WgpuRenderer {
 
                 let rgba = self.readback_texture_bytes(&depth_color_tex, req.width, req.height, 4)?;
                 let mut gray = Vec::with_capacity((req.width * req.height) as usize);
-                for px in rgba.chunks_exact(4) {
+                for px in rgba.as_chunks::<4>().0 {
                     gray.push(px[0]);
                 }
                 let img = GrayImage::from_raw(req.width, req.height, gray).ok_or_else(|| {
@@ -1947,7 +1947,7 @@ impl RenderBackend for WgpuRenderer {
                 }
 
                 let mut rgba_out = Vec::with_capacity((req.width * req.height * 4) as usize);
-                for chunk in raw_bytes.chunks_exact(4) {
+                for chunk in raw_bytes.as_chunks::<4>().0 {
                     let pick_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     if pick_id == 0 {
                         rgba_out.extend_from_slice(&[0, 0, 0, 255]);
@@ -2308,7 +2308,7 @@ fn compute_sun_light_view_proj(frame: &RenderFrameInput) -> Mat4 {
 
 fn extract_wireframe_edges(mesh: &MeshData) -> Vec<[f32; 3]> {
     let mut unique_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let pairs = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
         for (a, b) in pairs {
             let edge = if a < b { (a, b) } else { (b, a) };
@@ -2353,7 +2353,12 @@ fn append_volume_box(
             0.98,
         ]
     } else {
-        [vol.color[0], vol.color[1], vol.color[2], (vol.color[3].max(0.55)).min(0.95)]
+        let alpha = if vol.color[3].is_finite() {
+            vol.color[3].clamp(0.55, 0.95)
+        } else {
+            0.55
+        };
+        [vol.color[0], vol.color[1], vol.color[2], alpha]
     };
 
     const EDGES: [(usize, usize); 12] = [

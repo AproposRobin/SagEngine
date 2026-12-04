@@ -2,6 +2,8 @@
 //! revisers, semantic Change-Ledger, LockGuard, CoW atomic transactions, progressive discovery,
 //! token-budgeted world queries, and symbolic spatial probes.
 
+#![allow(clippy::result_large_err)]
+
 use crate::ledger::{
     append_ledger_jsonl, load_ledger_jsonl, ChangeLedgerEntry, EntityChangeKind,
     EntityChangeRecord, ReviewState,
@@ -153,7 +155,7 @@ impl ProjectRuntime {
         let _ = blueprints.load_dir(root.join("blueprints"))?;
 
         let volumes = load_volumes_from_project(root).map_err(BusError::Message)?;
-        let revisers = load_revisers_from_project(root).map_err(BusError::Message)?;
+        let mut revisers = load_revisers_from_project(root).map_err(BusError::Message)?;
 
         // Load start level manifest if present, else first sorted *.ron in world/levels/, else empty World.
         let level_path = root.join(&manifest.start_level);
@@ -182,7 +184,21 @@ impl ProjectRuntime {
 
         world.commit_snapshot();
 
-        let ledger = load_ledger_jsonl(root);
+        let mut ledger = load_ledger_jsonl(root);
+        // Auto-upgrade legacy v1 `generation == 0` entity references in `revisers` and `ledger`
+        // so companion files (such as `rev_0001.ron` and `ledger.jsonl` alongside `arena_01.ron`)
+        // match the upgraded `NonZero` generation `EntityId`s in `world`.
+        for ticket in revisers.values_mut() {
+            if let ReviserTarget::Entity(ref mut raw) = ticket.target {
+                *raw = EntityId::upgrade_legacy_v1_raw(*raw).raw();
+            }
+        }
+        for entry in &mut ledger {
+            for rec in &mut entry.affected_entities {
+                rec.entity_id = EntityId::upgrade_legacy_v1_raw(rec.entity_id).raw();
+            }
+        }
+
         let next_batch_id = ledger.iter().map(|e| e.batch_id).max().unwrap_or(0) + 1;
         let next_reviser_seq = compute_next_reviser_seq(&revisers);
 
@@ -297,7 +313,7 @@ impl ProjectRuntime {
             .map(|r| r.entity_id)
             .collect();
         for raw in affected {
-            let eid = EntityId(raw);
+            let eid = EntityId::upgrade_legacy_v1_raw(raw);
             if self.world.is_alive(eid) {
                 let _ = self.world.clear_flag(eid, FLAG_UNREVIEWED);
             }
@@ -711,7 +727,9 @@ impl ProjectRuntime {
                     for (rev_id, ticket) in &mut fork_revisers {
                         if ticket.status.is_open() {
                             if let ReviserTarget::Entity(target_raw) = ticket.target {
-                                if EntityId(target_raw).canonical() == eid.canonical() {
+                                if EntityId::upgrade_legacy_v1_raw(target_raw).canonical()
+                                    == eid.canonical()
+                                {
                                     ticket.target = ReviserTarget::WorldPoint(last_pos);
                                     ticket.volume_id = last_vol.clone();
                                     ticket.target_deleted = true;
@@ -1593,7 +1611,7 @@ impl ProjectRuntime {
         for rev in self.revisers.values() {
             if rev.status.is_open() {
                 if let ReviserTarget::Entity(raw) = rev.target {
-                    reviser_entities.insert(EntityId(raw).canonical());
+                    reviser_entities.insert(EntityId::upgrade_legacy_v1_raw(raw).canonical());
                 }
             }
         }
@@ -1842,7 +1860,9 @@ impl ProjectRuntime {
         }
 
         match (target_entity, &ticket.target) {
-            (Some(eid), ReviserTarget::Entity(raw)) => EntityId(*raw).canonical() == eid.canonical(),
+            (Some(eid), ReviserTarget::Entity(raw)) => {
+                EntityId::upgrade_legacy_v1_raw(*raw).canonical() == eid.canonical()
+            }
             (Some(eid), ReviserTarget::Volume(vol_id)) => {
                 // Allow if entity belongs to that volume (by metadata or spatial containment).
                 let meta_match = self

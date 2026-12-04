@@ -1,38 +1,75 @@
-use crate::chunk::ArchetypeStore;
-use crate::components::{
-    ComponentMask, DashState, GlobalTransform, Health, LocalTransform, PhysicsBody,
-    PlayerControlled, SemanticMeta, Velocity, COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM,
-    COMP_BIT_HEALTH, COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED,
-    COMP_BIT_SEMANTIC_META, COMP_BIT_VELOCITY, COMP_DASH_STATE, COMP_GLOBAL_TRANSFORM, COMP_HEALTH,
-    COMP_LOCAL_TRANSFORM, COMP_PHYSICS_BODY, COMP_PLAYER_CONTROLLED, COMP_SEMANTIC_META,
-    COMP_VELOCITY,
+//! Dynamic `65,535`-Component Archetypal SoA [`World`] with `TableGraph` O(1) transitions,
+//! paged CoW [`EntityMetaTable`], parallel work-stealing chunk execution, dirty-driven hierarchy
+//! propagation (`SocketHash` aware), binary `ColumnPatchPlan` live migration, rollback-complete
+//! physics + blueprint snapshots, and parallel `LtHash` Merkle `state_hash()` (`TDD-004`).
+
+use crate::cell::WorldPos;
+use crate::chunk::{
+    signature_from_mask, ArchetypeChunk, ArchetypeStore, ColumnLayout, TableGraph, TableSignature,
 };
-use crate::entity::{EntityId, EntityMeta, FLAG_HUMAN_LOCKED, FLAG_UNREVIEWED};
+use crate::components::{
+    ArchetypeInstance, ArchetypeRegistry, BodyKind, ComponentMask, ComponentRegistry, DashState,
+    GlobalTransform, Health, LocalTransform, PhysicsBody, PlayerControlled, PrevGlobalTransform,
+    SemanticMeta, Velocity, COMP_BIT_ARCHETYPE_INSTANCE, COMP_BIT_DASH_STATE,
+    COMP_BIT_GLOBAL_TRANSFORM, COMP_BIT_HEALTH, COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PAWN_INPUT,
+    COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED, COMP_BIT_PREV_GLOBAL_TRANSFORM,
+    COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS, COMP_DASH_STATE, COMP_GLOBAL_TRANSFORM,
+    COMP_ID_ARCHETYPE_INSTANCE, COMP_ID_DASH_STATE, COMP_ID_GLOBAL_TRANSFORM, COMP_ID_HEALTH,
+    COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN_INPUT, COMP_ID_PHYSICS_BODY, COMP_ID_PLAYER_CONTROLLED,
+    COMP_ID_PREV_GLOBAL_TRANSFORM, COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY, COMP_ID_WORLD_POS,
+    COMP_LOCAL_TRANSFORM, COMP_VELOCITY,
+};
+use crate::entity::{
+    ComponentId, EcsTableId, EntityId, EntityMeta, EntityMetaTable, SocketHash, FLAG_HUMAN_LOCKED,
+    FLAG_UNREVIEWED,
+};
 use crate::error::{WorldError, WorldResult};
 use crate::hierarchy::HierarchyGraph;
-use crate::physics::PhysicsWorld;
-use crate::schema::SchemaRegistry;
-use crate::snapshot::{SnapshotRing, WorldSnapshot};
-use crate::sparse::SparseTable;
+use crate::physics::{PhysicsBackend, PhysicsWorld};
+use crate::schema::{ColumnPatchPlan, SchemaRegistry};
+use crate::snapshot::{BlueprintRuntimeBlob, SnapshotRing, WorldSnapshot};
+use crate::sparse::{PagedSparseSet, SparseTable};
+use crate::spatial::SpatialGrid;
+use bytemuck::Pod;
 use glam::Mat4;
+use sag_kernel::JobPool;
+use sag_sdk::PawnInputState;
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-/// Custom AI-first Archetypal SoA ECS World with Copy-on-Write Snapshots, Depth-Bucketed
-/// Hierarchy, Sparse Tags/Relations, Runtime Schema Registry, and Deterministic Rapier3D Bridge.
+static NEXT_RUNTIME_SYNC_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_runtime_sync_id() -> u64 {
+    NEXT_RUNTIME_SYNC_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Custom AI-first Archetypal SoA ECS World with Copy-on-Write Snapshots, `TableGraph` transitions,
+/// Depth-Bucketed Hierarchy, `PagedSparseSet` side storage, Runtime Schema Registry, and Deterministic Rapier3D Bridge.
 #[derive(Debug)]
 pub struct World {
     tick: u64,
     next_index: u32,
-    free_indices: Vec<u32>,
-    entity_meta: Vec<EntityMeta>,
+    free_indices: Arc<Vec<u32>>,
+    entity_meta: EntityMetaTable,
     archetypes: Vec<ArchetypeStore>,
-    archetype_by_mask: BTreeMap<ComponentMask, u32>,
+    low_mask_table: BTreeMap<ComponentMask, u32>,
+    signature_to_table: Arc<BTreeMap<TableSignature, EcsTableId>>,
+    table_graph: Arc<TableGraph>,
+    component_registry: Arc<ComponentRegistry>,
+    object_archetypes: Arc<ArchetypeRegistry>,
     sparse: SparseTable,
+    blueprint_runtimes: PagedSparseSet<BlueprintRuntimeBlob>,
     hierarchy: HierarchyGraph,
-    schemas: SchemaRegistry,
+    schemas: Arc<SchemaRegistry>,
     snapshots: SnapshotRing,
     physics: PhysicsWorld,
+    spatial_grid: SpatialGrid,
     entity_count: usize,
+    timeline_epoch: u64,
+    runtime_sync_id: u64,
 }
 
 impl Default for World {
@@ -49,24 +86,41 @@ impl World {
 
     /// Construct an empty `World` with a custom snapshot ring capacity.
     pub fn with_snapshot_capacity(max_snapshots: usize) -> Self {
+        let component_registry = ComponentRegistry::with_builtins();
         let mut archetypes = Vec::new();
-        let mut archetype_by_mask = BTreeMap::new();
-        archetypes.push(ArchetypeStore::new(0, 0));
-        archetype_by_mask.insert(0, 0);
+        let mut low_mask_table = BTreeMap::new();
+        let mut sig_map = BTreeMap::new();
+
+        let empty_sig = TableSignature::new();
+        archetypes.push(ArchetypeStore::from_signature(
+            EcsTableId(0),
+            empty_sig.clone(),
+            &component_registry,
+        ));
+        low_mask_table.insert(0, 0);
+        sig_map.insert(empty_sig, EcsTableId(0));
 
         Self {
             tick: 0,
             next_index: 0,
-            free_indices: Vec::new(),
-            entity_meta: Vec::new(),
+            free_indices: Arc::new(Vec::new()),
+            entity_meta: EntityMetaTable::new(),
             archetypes,
-            archetype_by_mask,
+            low_mask_table,
+            signature_to_table: Arc::new(sig_map),
+            table_graph: Arc::new(TableGraph::default()),
+            component_registry: Arc::new(component_registry),
+            object_archetypes: Arc::new(ArchetypeRegistry::new()),
             sparse: SparseTable::new(),
+            blueprint_runtimes: PagedSparseSet::new(),
             hierarchy: HierarchyGraph::new(),
-            schemas: SchemaRegistry::with_core_schemas(),
+            schemas: Arc::new(SchemaRegistry::with_core_schemas()),
             snapshots: SnapshotRing::new(max_snapshots),
             physics: PhysicsWorld::new(),
+            spatial_grid: SpatialGrid::new(),
             entity_count: 0,
+            timeline_epoch: alloc_runtime_sync_id(),
+            runtime_sync_id: alloc_runtime_sync_id(),
         }
     }
 
@@ -95,16 +149,39 @@ impl World {
         self.entity_count
     }
 
-    /// Number of allocated archetype stores.
+    /// Number of allocated ECS table (`ArchetypeStore`) instances.
     #[inline]
     pub fn archetype_count(&self) -> usize {
         self.archetypes.len()
     }
 
-    /// Read-only access to the underlying archetype stores (for inspection / CoW verification).
+    /// Read-only access to the underlying SoA archetype stores.
     #[inline]
     pub fn archetypes(&self) -> &[ArchetypeStore] {
         &self.archetypes
+    }
+
+    /// Mutable access to underlying SoA archetype stores (for `sag-plugins` `SagColumnView` execution).
+    #[inline]
+    pub fn archetypes_mut(&mut self) -> &mut [ArchetypeStore] {
+        &mut self.archetypes
+    }
+
+    /// Dynamic `0..=65,534` component registry.
+    #[inline]
+    pub fn component_registry(&self) -> &ComponentRegistry {
+        &self.component_registry
+    }
+
+    /// Authored Object Archetype registry (`objects/<slug>/archetype.ron`, `XDRIFT-10`).
+    #[inline]
+    pub fn object_archetypes(&self) -> &ArchetypeRegistry {
+        &self.object_archetypes
+    }
+
+    #[inline]
+    pub fn object_archetypes_mut(&mut self) -> &mut ArchetypeRegistry {
+        Arc::make_mut(&mut self.object_archetypes)
     }
 
     /// Spawn a new empty entity in partition `0` with flags `0`.
@@ -113,110 +190,262 @@ impl World {
         self.spawn_in_partition(0, 0)
     }
 
-    /// Spawn a new empty entity in the given 4-bit `partition` and 4-bit `flags`.
-    pub fn spawn_in_partition(&mut self, partition: u8, flags: u8) -> EntityId {
-        let flags_masked = flags & 0x0F;
-        let (index, generation) = if let Some(idx) = self.free_indices.pop() {
-            let gen_val = self.entity_meta[idx as usize].generation;
+    /// Spawn a new entity with full 8-bit `domain_partition` (`0..=255`) and 16-bit `flags_u16` (`TDD-004`).
+    ///
+    /// Returns an immutable [`EntityId`] (`[32b slot | 24b NonZero gen | 8b domain_partition]`);
+    /// all mutable flags reside exclusively inside [`EntityMeta`].
+    pub fn spawn_v2(&mut self, domain_partition: u8, flags_u16: u16) -> EntityId {
+        let low_flags = (flags_u16 as u8) & 0x0F;
+        let (index, generation) = if let Some(idx) = self.pop_free_index() {
+            let gen_val = self.entity_meta.get(idx as usize).unwrap().generation;
             (idx, gen_val)
         } else {
             let idx = self.next_index;
-            self.next_index = self.next_index.checked_add(1).expect("entity index overflow");
+            assert!(idx < u32::MAX, "entity index overflow (u32::MAX reserved for INVALID)");
+            self.next_index = idx + 1;
             let gen_val = 1u32;
             self.entity_meta.push(EntityMeta {
                 generation: gen_val,
-                archetype_id: 0,
-                chunk_idx: 0,
-                row_idx: 0,
-                flags: 0,
                 alive: false,
+                ..Default::default()
             });
             (idx, gen_val)
         };
 
-        let id = EntityId::new(index, generation, partition, flags_masked);
-        let (chunk_idx, row_idx) = self.archetypes[0].push_empty_row(id.canonical());
-        self.entity_meta[index as usize] = EntityMeta {
+        let canonical = EntityId::new_canonical(index, generation, domain_partition);
+        let (chunk_idx, row_idx) = self.archetypes[0].push_empty_row_with_registry(
+            canonical,
+            &self.component_registry,
+            self.tick,
+        );
+        *self.entity_meta.get_mut(index as usize).unwrap() = EntityMeta {
             generation,
             archetype_id: 0,
             chunk_idx,
             row_idx,
-            flags: flags_masked,
+            flags: low_flags,
             alive: true,
+            flags_u16,
+            domain_partition,
         };
         self.entity_count += 1;
-        id
+        canonical
+    }
+
+    /// Spawn a new empty entity in the given 8-bit `partition` (`0..=255`) and initial `flags` (`EntityMeta`).
+    #[inline]
+    pub fn spawn_in_partition(&mut self, partition: u8, flags: u8) -> EntityId {
+        let flags_masked = flags & 0x0F;
+        self.spawn_v2(partition, u16::from(flags_masked))
+    }
+
+    /// Bulk-spawns `count` entities directly into the target SoA table matching `signature`
+    /// with zero intermediate `archetypes[0]` migrations!
+    pub fn spawn_batch_with_signature(
+        &mut self,
+        count: usize,
+        signature: &[ComponentId],
+    ) -> Vec<EntityId> {
+        let mut sig = TableSignature::from_slice(signature);
+        sig.sort_unstable();
+        sig.dedup();
+        let table_id = self.get_or_create_table_by_signature(&sig);
+        let arch_idx = table_id.0 as usize;
+
+        self.entity_meta.reserve(count);
+        let mut out = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            let (index, generation) = if let Some(idx) = self.pop_free_index() {
+                let gen_val = self.entity_meta.get(idx as usize).unwrap().generation;
+                (idx, gen_val)
+            } else {
+                let idx = self.next_index;
+                self.next_index = self.next_index.checked_add(1).expect("entity index overflow");
+                let gen_val = 1u32;
+                self.entity_meta.push(EntityMeta {
+                    generation: gen_val,
+                    alive: false,
+                    ..Default::default()
+                });
+                (idx, gen_val)
+            };
+
+            let canonical = EntityId::new_canonical(index, generation, 0);
+            let (chunk_idx, row_idx) = self.archetypes[arch_idx].push_empty_row_with_registry(
+                canonical,
+                &self.component_registry,
+                self.tick,
+            );
+            *self.entity_meta.get_mut(index as usize).unwrap() = EntityMeta {
+                generation,
+                archetype_id: table_id.0,
+                chunk_idx,
+                row_idx,
+                flags: 0,
+                alive: true,
+                flags_u16: 0,
+                domain_partition: 0,
+            };
+            out.push(canonical);
+        }
+
+        self.entity_count += count;
+        out
+    }
+
+    /// High-speed batch spawn of dynamic kinematic entities (`LocalTransform` + `GlobalTransform` + `Velocity`)
+    /// directly into their final SoA chunks!
+    pub fn spawn_batch_kinematic(&mut self, specs: &[(LocalTransform, Velocity)]) -> Vec<EntityId> {
+        let sig = [
+            COMP_ID_LOCAL_TRANSFORM,
+            COMP_ID_GLOBAL_TRANSFORM,
+            COMP_ID_VELOCITY,
+        ];
+        let table_id = self.get_or_create_table_by_signature(&sig);
+        let arch_idx = table_id.0 as usize;
+        let tick = self.tick;
+
+        self.entity_meta.reserve(specs.len());
+        let mut out = Vec::with_capacity(specs.len());
+
+        for &(lt, vel) in specs {
+            let (index, generation) = if let Some(idx) = self.pop_free_index() {
+                let gen_val = self.entity_meta.get(idx as usize).unwrap().generation;
+                (idx, gen_val)
+            } else {
+                let idx = self.next_index;
+                self.next_index = self.next_index.checked_add(1).expect("entity index overflow");
+                let gen_val = 1u32;
+                self.entity_meta.push(EntityMeta {
+                    generation: gen_val,
+                    alive: false,
+                    ..Default::default()
+                });
+                (idx, gen_val)
+            };
+
+            let canonical = EntityId::new_canonical(index, generation, 0);
+            let (chunk_idx, row_idx) = self.archetypes[arch_idx].push_empty_row_with_registry(
+                canonical,
+                &self.component_registry,
+                tick,
+            );
+            let arch = &mut self.archetypes[arch_idx];
+            arch.set_component_by_id(COMP_ID_LOCAL_TRANSFORM, chunk_idx, row_idx, lt, tick);
+            arch.set_component_by_id(
+                COMP_ID_GLOBAL_TRANSFORM,
+                chunk_idx,
+                row_idx,
+                GlobalTransform::from_matrix(lt.to_matrix()),
+                tick,
+            );
+            arch.set_component_by_id(COMP_ID_VELOCITY, chunk_idx, row_idx, vel, tick);
+
+            *self.entity_meta.get_mut(index as usize).unwrap() = EntityMeta {
+                generation,
+                archetype_id: table_id.0,
+                chunk_idx,
+                row_idx,
+                flags: 0,
+                alive: true,
+                flags_u16: 0,
+                domain_partition: 0,
+            };
+            out.push(canonical);
+        }
+
+        self.entity_count += specs.len();
+        out
     }
 
     /// Spawn an entity at an exact [`EntityId`] (used by deterministic manifest loading).
+    ///
+    /// Upgrades legacy `generation == 0` handles to `generation = 1` (`NonZero`) automatically.
     pub fn spawn_with_id(&mut self, id: EntityId) -> WorldResult<EntityId> {
-        if id.is_invalid() {
+        if id.is_invalid() || id.index() == u32::MAX {
             return Err(WorldError::InvalidOperation(
                 "cannot spawn EntityId::INVALID".into(),
             ));
         }
         let idx = id.index() as usize;
+        let gen = id.generation().max(1);
+        let domain_partition = id.partition();
+        let canonical = EntityId::new_canonical(id.index(), gen, domain_partition);
+
         if idx >= self.entity_meta.len() {
             let old_len = self.entity_meta.len();
+            self.entity_meta.reserve(idx - old_len + 1);
             for skipped in old_len..idx {
                 self.entity_meta.push(EntityMeta {
                     generation: 1,
-                    archetype_id: 0,
-                    chunk_idx: 0,
-                    row_idx: 0,
-                    flags: 0,
                     alive: false,
+                    ..Default::default()
                 });
-                self.free_indices.push(skipped as u32);
+                Arc::make_mut(&mut self.free_indices).push(skipped as u32);
             }
             self.entity_meta.push(EntityMeta::default());
             self.next_index = self.entity_meta.len() as u32;
         } else {
-            if self.entity_meta[idx].alive {
+            if self.entity_meta.get(idx).unwrap().alive {
                 return Err(WorldError::InvalidOperation(format!(
                     "entity slot {} is already occupied",
                     idx
                 )));
             }
-            if let Some(pos) = self.free_indices.iter().position(|&f| f == id.index()) {
-                self.free_indices.remove(pos);
+            let free = Arc::make_mut(&mut self.free_indices);
+            if let Some(pos) = free.iter().position(|&f| f == id.index()) {
+                free.remove(pos);
             }
         }
 
-        let (chunk_idx, row_idx) = self.archetypes[0].push_empty_row(id.canonical());
-        self.entity_meta[idx] = EntityMeta {
-            generation: id.generation(),
+        let (chunk_idx, row_idx) = self.archetypes[0].push_empty_row_with_registry(
+            canonical,
+            &self.component_registry,
+            self.tick,
+        );
+        *self.entity_meta.get_mut(idx).unwrap() = EntityMeta {
+            generation: gen,
             archetype_id: 0,
             chunk_idx,
             row_idx,
-            flags: id.flags(),
+            flags: 0,
             alive: true,
+            flags_u16: 0,
+            domain_partition,
         };
         self.entity_count += 1;
-        Ok(id)
+        Ok(canonical)
     }
 
     /// Despawn `entity`, recycling its index slot and bumping its 24-bit generation counter.
-    /// Returns `true` if the entity was alive and removed, or `false` if already dead/stale.
     pub fn despawn(&mut self, entity: EntityId) -> bool {
         let Some(meta) = self.live_meta(entity) else {
             return false;
         };
 
-        let moved = self.archetypes[meta.archetype_id as usize]
-            .swap_remove(meta.chunk_idx, meta.row_idx);
+        let moved = self.archetypes[meta.archetype_id as usize].swap_remove_at_tick(
+            meta.chunk_idx,
+            meta.row_idx,
+            self.tick,
+        );
         if let Some(moved_id) = moved {
-            self.entity_meta[moved_id.index() as usize].row_idx = meta.row_idx;
+            if let Some(m_slot) = self.entity_meta.get_mut(moved_id.index() as usize) {
+                m_slot.row_idx = meta.row_idx;
+            }
         }
 
         self.sparse.remove_entity(entity);
+        self.blueprint_runtimes.remove(entity);
         self.hierarchy.remove_entity(entity);
+        self.runtime_sync_id = alloc_runtime_sync_id();
 
-        let slot = &mut self.entity_meta[entity.index() as usize];
+        let slot = self.entity_meta.get_mut(entity.index() as usize).unwrap();
         slot.alive = false;
         slot.flags = 0;
+        slot.flags_u16 = 0;
         slot.bump_generation();
-        self.free_indices.push(entity.index());
+        Arc::make_mut(&mut self.free_indices).push(entity.index());
         self.entity_count -= 1;
         true
     }
@@ -233,26 +462,60 @@ impl World {
         self.live_meta(entity)
     }
 
-    /// Set one or more 4-bit entity flags on `entity`, returning the updated `EntityId`.
+    /// Set one or more 4-bit entity flags in [`EntityMeta`], returning the immutable `EntityId`.
     pub fn set_flag(&mut self, entity: EntityId, flag: u8) -> WorldResult<EntityId> {
         let meta = self
             .live_meta(entity)
             .ok_or(WorldError::EntityNotFound(entity))?;
         let new_flags = meta.flags | (flag & 0x0F);
-        self.entity_meta[entity.index() as usize].flags = new_flags;
-        let canonical = self.canonical_id_for_meta(meta);
-        Ok(canonical.with_flags_replaced(new_flags))
+        let slot = self.entity_meta.get_mut(entity.index() as usize).unwrap();
+        slot.flags = new_flags;
+        slot.flags_u16 = (slot.flags_u16 & !0x000F) | u16::from(new_flags);
+        Ok(self.canonical_id_for_meta(meta))
     }
 
-    /// Clear one or more 4-bit entity flags on `entity`, returning the updated `EntityId`.
+    /// Clear one or more 4-bit entity flags in [`EntityMeta`], returning the immutable `EntityId`.
     pub fn clear_flag(&mut self, entity: EntityId, flag: u8) -> WorldResult<EntityId> {
         let meta = self
             .live_meta(entity)
             .ok_or(WorldError::EntityNotFound(entity))?;
         let new_flags = meta.flags & !(flag & 0x0F);
-        self.entity_meta[entity.index() as usize].flags = new_flags;
-        let canonical = self.canonical_id_for_meta(meta);
-        Ok(canonical.with_flags_replaced(new_flags))
+        let slot = self.entity_meta.get_mut(entity.index() as usize).unwrap();
+        slot.flags = new_flags;
+        slot.flags_u16 = (slot.flags_u16 & !0x000F) | u16::from(new_flags);
+        Ok(self.canonical_id_for_meta(meta))
+    }
+
+    /// Read the low 4-bit flags mirror (`FLAG_REPLICATED`, `FLAG_PERSISTENT`, `FLAG_HUMAN_LOCKED`, `FLAG_UNREVIEWED`) from [`EntityMeta`].
+    #[inline]
+    pub fn flags(&self, entity: EntityId) -> u8 {
+        self.live_meta(entity).map(|m| m.flags).unwrap_or(0)
+    }
+
+    /// Set v2.0 `u16` entity flags (`FLAG16_TRANSFORM_LOCKED`, `FLAG16_INSTANCE_LOCKED`, `FLAG16_DORMANT`, etc.).
+    pub fn set_flags_u16(&mut self, entity: EntityId, mask: u16) -> WorldResult<()> {
+        let _ = self
+            .live_meta(entity)
+            .ok_or(WorldError::EntityNotFound(entity))?;
+        let slot = self.entity_meta.get_mut(entity.index() as usize).unwrap();
+        slot.flags_u16 |= mask;
+        slot.flags = (slot.flags_u16 as u8) & 0x0F;
+        Ok(())
+    }
+
+    pub fn clear_flags_u16(&mut self, entity: EntityId, mask: u16) -> WorldResult<()> {
+        let _ = self
+            .live_meta(entity)
+            .ok_or(WorldError::EntityNotFound(entity))?;
+        let slot = self.entity_meta.get_mut(entity.index() as usize).unwrap();
+        slot.flags_u16 &= !mask;
+        slot.flags = (slot.flags_u16 as u8) & 0x0F;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn flags_u16(&self, entity: EntityId) -> u16 {
+        self.live_meta(entity).map(|m| m.flags_u16).unwrap_or(0)
     }
 
     /// Check whether `entity` is alive and currently has all bits in `flag` set.
@@ -278,15 +541,14 @@ impl World {
         self.has_flag(entity, FLAG_UNREVIEWED)
     }
 
-    /// Return all live entities stamped with their current flags in deterministic sorted `EntityId` order.
+    /// Return all live immutable [`EntityId`]s in deterministic sorted order.
     pub fn entities(&self) -> Vec<EntityId> {
         let mut out = Vec::with_capacity(self.entity_count);
         for arch in &self.archetypes {
             for chunk in arch.chunks() {
-                for &canonical in &chunk.entities {
-                    let meta = self.entity_meta[canonical.index() as usize];
-                    debug_assert!(meta.alive);
-                    out.push(canonical.with_flags_replaced(meta.flags));
+                for &canonical in chunk.entities.iter() {
+                    debug_assert!(self.entity_meta.get(canonical.index() as usize).unwrap().alive);
+                    out.push(canonical);
                 }
             }
         }
@@ -295,11 +557,267 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
-    // Typed Component Getters, Mutable Getters, Setters & Removers
+    // Dynamic `65,535`-Component Registration, Access & Binary Migration API
     // -------------------------------------------------------------------------
 
-    pub fn set_local_transform(&mut self, entity: EntityId, value: LocalTransform) -> WorldResult<()> {
-        self.set_copy_component(entity, COMP_BIT_LOCAL_TRANSFORM, COMP_LOCAL_TRANSFORM, value)
+    /// Registers a static Rust `#[repr(C)] Pod` component type (`12..=65,534`, idempotent).
+    pub fn register_pod_component<T: Pod + Default + Send + Sync + 'static>(
+        &mut self,
+        name: &str,
+    ) -> ComponentId {
+        if let Some(id) = self.component_registry.id_by_type::<T>() {
+            return id;
+        }
+        Arc::make_mut(&mut self.component_registry).register_pod::<T>(name)
+    }
+
+    /// Registers a `#[sag_component]` `Pod` type, automatically extracting `f32` field byte offsets
+    /// for IEEE-754 `-0.0` / `NaN` canonical `state_hash()` digests!
+    pub fn register_sag_component<
+        T: Pod + Default + sag_sdk::SagComponentMeta + Send + Sync + 'static,
+    >(
+        &mut self,
+    ) -> ComponentId {
+        Arc::make_mut(&mut self.component_registry).register_sag_component::<T>()
+    }
+
+    /// Updates canonical `f32` word byte offsets for dynamic `Pod` component `id` (`>= 12`).
+    pub fn set_component_f32_byte_offsets(&mut self, id: ComponentId, offsets: &[u16]) {
+        Arc::make_mut(&mut self.component_registry).set_f32_byte_offsets(id, offsets);
+    }
+
+    /// Registers a dynamic `Pod` component from a WASM plugin's `PluginManifestDto`.
+    pub fn register_raw_pod_component(
+        &mut self,
+        name: &str,
+        elem_size: usize,
+        elem_align: usize,
+        default_bytes: Option<&[u8]>,
+    ) -> ComponentId {
+        Arc::make_mut(&mut self.component_registry).register_raw_pod(
+            name,
+            elem_size,
+            elem_align,
+            default_bytes,
+        )
+    }
+
+    /// Attaches or updates any registered `Pod` component `cid` (`0..=65,534`) on `entity`.
+    pub fn set_pod_component<T: Pod + Copy + 'static>(
+        &mut self,
+        entity: EntityId,
+        cid: ComponentId,
+        value: T,
+    ) -> WorldResult<()> {
+        let meta = self
+            .live_meta(entity)
+            .ok_or(WorldError::EntityNotFound(entity))?;
+        if !self.archetypes[meta.archetype_id as usize].has_component(cid) {
+            let dst_table = self.resolve_add_component(EcsTableId(meta.archetype_id), cid);
+            self.migrate_entity_to_table(entity, dst_table)?;
+        }
+        let meta = *self.entity_meta.get(entity.index() as usize).unwrap();
+        let ok = self.archetypes[meta.archetype_id as usize].set_component_by_id(
+            cid,
+            meta.chunk_idx,
+            meta.row_idx,
+            value,
+            self.tick,
+        );
+        if !ok {
+            return Err(WorldError::InvalidOperation(format!(
+                "ComponentId({}) missing column in table {}",
+                cid.0, meta.archetype_id
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_pod_component<T: Pod + Copy + 'static>(
+        &self,
+        entity: EntityId,
+        cid: ComponentId,
+    ) -> Option<&T> {
+        let meta = self.live_meta(entity)?;
+        self.archetypes[meta.archetype_id as usize].get_component_by_id::<T>(
+            cid,
+            meta.chunk_idx,
+            meta.row_idx,
+        )
+    }
+
+    #[inline]
+    pub fn get_pod_component_mut<T: Pod + Copy + 'static>(
+        &mut self,
+        entity: EntityId,
+        cid: ComponentId,
+    ) -> Option<&mut T> {
+        let meta = self.live_meta(entity)?;
+        let tick = self.tick;
+        self.archetypes[meta.archetype_id as usize].get_component_mut_by_id::<T>(
+            cid,
+            meta.chunk_idx,
+            meta.row_idx,
+            tick,
+        )
+    }
+
+    /// Writes raw `Pod` bytes for dynamically registered plugin components without static Rust types!
+    pub fn set_raw_pod_component(
+        &mut self,
+        entity: EntityId,
+        cid: ComponentId,
+        bytes: &[u8],
+    ) -> WorldResult<()> {
+        let meta = self
+            .live_meta(entity)
+            .ok_or(WorldError::EntityNotFound(entity))?;
+        if !self.archetypes[meta.archetype_id as usize].has_component(cid) {
+            let dst_table = self.resolve_add_component(EcsTableId(meta.archetype_id), cid);
+            self.migrate_entity_to_table(entity, dst_table)?;
+        }
+        let meta = *self.entity_meta.get(entity.index() as usize).unwrap();
+        let arch = &mut self.archetypes[meta.archetype_id as usize];
+        let col = *arch.column_layout_by_id(cid).ok_or_else(|| {
+            WorldError::InvalidOperation(format!("ComponentId({}) has no Pod column", cid.0))
+        })?;
+        if bytes.len() != col.elem_size {
+            return Err(WorldError::InvalidOperation(format!(
+                "ComponentId({}) expected {} bytes, got {}",
+                cid.0,
+                col.elem_size,
+                bytes.len()
+            )));
+        }
+        arch.chunks_mut()[meta.chunk_idx as usize].write_raw(&col, meta.row_idx, bytes, self.tick);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_raw_pod_component(&self, entity: EntityId, cid: ComponentId) -> Option<&[u8]> {
+        let meta = self.live_meta(entity)?;
+        let arch = &self.archetypes[meta.archetype_id as usize];
+        let col = arch.column_layout_by_id(cid)?;
+        Some(arch.chunks()[meta.chunk_idx as usize].read_raw(col, meta.row_idx))
+    }
+
+    pub fn remove_component_by_id(&mut self, entity: EntityId, cid: ComponentId) -> WorldResult<()> {
+        let meta = self
+            .live_meta(entity)
+            .ok_or(WorldError::EntityNotFound(entity))?;
+        if self.archetypes[meta.archetype_id as usize].has_component(cid) {
+            let dst_table = self.resolve_remove_component(EcsTableId(meta.archetype_id), cid);
+            self.migrate_entity_to_table(entity, dst_table)?;
+        }
+        Ok(())
+    }
+
+    /// Executes binary `ColumnPatchPlan` live migration across all SoA chunks containing `cid`,
+    /// safely repacking rows & updating `EntityMeta` even if `dst_elem_size` changes chunk capacity!
+    pub fn migrate_component_column(
+        &mut self,
+        cid: ComponentId,
+        new_align: usize,
+        default_bytes: &[u8],
+        plan: &ColumnPatchPlan,
+    ) -> usize {
+        let Some(name) = self.component_registry.get(cid).map(|i| i.name.clone()) else {
+            return 0;
+        };
+        Arc::make_mut(&mut self.component_registry).register_raw_pod(
+            &name,
+            plan.dst_elem_size,
+            new_align,
+            Some(default_bytes),
+        );
+
+        let mut total_migrated = 0usize;
+        let tick = self.tick;
+        let mut patch_buf = vec![0u8; plan.dst_elem_size.max(1)];
+
+        for table_idx in 0..self.archetypes.len() {
+            if !self.archetypes[table_idx].has_component(cid) {
+                continue;
+            }
+            let old_store = &self.archetypes[table_idx];
+            let Some(&old_target_col) = old_store.column_layout_by_id(cid) else {
+                continue;
+            };
+            let mut fresh_store = ArchetypeStore::from_signature(
+                old_store.table_id,
+                old_store.signature.clone(),
+                &self.component_registry,
+            );
+            let new_target_col = *fresh_store
+                .column_layout_by_id(cid)
+                .expect("migrated table must still contain target column");
+
+            for old_chunk in old_store.chunks() {
+                for old_row in 0..old_chunk.len {
+                    let eid = old_chunk.entities[old_row as usize];
+                    let (dst_c, dst_r) = fresh_store.push_empty_row_with_registry(
+                        eid,
+                        &self.component_registry,
+                        tick,
+                    );
+
+                    // Copy all OTHER columns verbatim
+                    for oc in &old_store.columns {
+                        if oc.component_id == cid {
+                            continue;
+                        }
+                        if let Some(&nc) = fresh_store.column_layout_by_id(oc.component_id) {
+                            let raw = old_chunk.read_raw(oc, old_row);
+                            fresh_store.chunks_mut()[dst_c as usize]
+                                .write_raw(&nc, dst_r, raw, tick);
+                        }
+                    }
+
+                    // Apply binary ColumnPatchPlan to `cid`!
+                    let src_raw = old_chunk.read_raw(&old_target_col, old_row);
+                    if plan.dst_elem_size > 0 {
+                        plan.apply_to_column(src_raw, &mut patch_buf[..plan.dst_elem_size], 1);
+                        fresh_store.chunks_mut()[dst_c as usize].write_raw(
+                            &new_target_col,
+                            dst_r,
+                            &patch_buf[..plan.dst_elem_size],
+                            tick,
+                        );
+                    }
+
+                    if let Some(ref sem_vec) = old_chunk.semantic {
+                        if let Some(sem) = sem_vec.get(old_row as usize) {
+                            if let Some(dst_sem) = fresh_store.get_semantic_mut(dst_c, dst_r) {
+                                *dst_sem = sem.clone();
+                            }
+                        }
+                    }
+
+                    if let Some(meta) = self.entity_meta.get_mut(eid.index() as usize) {
+                        meta.chunk_idx = dst_c;
+                        meta.row_idx = dst_r;
+                    }
+                    total_migrated += 1;
+                }
+            }
+
+            self.archetypes[table_idx] = fresh_store;
+        }
+
+        total_migrated
+    }
+
+    // -------------------------------------------------------------------------
+    // Typed Core Component Getters, Mutable Getters, Setters & Removers
+    // -------------------------------------------------------------------------
+
+    pub fn set_local_transform(
+        &mut self,
+        entity: EntityId,
+        value: LocalTransform,
+    ) -> WorldResult<()> {
+        self.set_copy_by_id(entity, COMP_ID_LOCAL_TRANSFORM, value)
     }
 
     #[inline]
@@ -313,11 +831,15 @@ impl World {
     }
 
     pub fn remove_local_transform(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_LOCAL_TRANSFORM)
+        self.remove_component_by_id(entity, COMP_ID_LOCAL_TRANSFORM)
     }
 
-    pub fn set_global_transform(&mut self, entity: EntityId, value: GlobalTransform) -> WorldResult<()> {
-        self.set_copy_component(entity, COMP_BIT_GLOBAL_TRANSFORM, COMP_GLOBAL_TRANSFORM, value)
+    pub fn set_global_transform(
+        &mut self,
+        entity: EntityId,
+        value: GlobalTransform,
+    ) -> WorldResult<()> {
+        self.set_copy_by_id(entity, COMP_ID_GLOBAL_TRANSFORM, value)
     }
 
     #[inline]
@@ -331,11 +853,69 @@ impl World {
     }
 
     pub fn remove_global_transform(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_GLOBAL_TRANSFORM)
+        self.remove_component_by_id(entity, COMP_ID_GLOBAL_TRANSFORM)
+    }
+
+    pub fn set_prev_global_transform(
+        &mut self,
+        entity: EntityId,
+        value: PrevGlobalTransform,
+    ) -> WorldResult<()> {
+        self.set_copy_by_id(entity, COMP_ID_PREV_GLOBAL_TRANSFORM, value)
+    }
+
+    #[inline]
+    pub fn get_prev_global_transform(&self, entity: EntityId) -> Option<&PrevGlobalTransform> {
+        self.get_copy_component(entity, COMP_BIT_PREV_GLOBAL_TRANSFORM)
+    }
+
+    pub fn set_world_pos(&mut self, entity: EntityId, value: WorldPos) -> WorldResult<()> {
+        self.set_copy_by_id(entity, COMP_ID_WORLD_POS, value.normalize())
+    }
+
+    #[inline]
+    pub fn get_world_pos(&self, entity: EntityId) -> Option<&WorldPos> {
+        self.get_copy_component(entity, COMP_BIT_WORLD_POS)
+    }
+
+    #[inline]
+    pub fn get_world_pos_mut(&mut self, entity: EntityId) -> Option<&mut WorldPos> {
+        self.get_copy_component_mut(entity, COMP_BIT_WORLD_POS)
+    }
+
+    pub fn remove_world_pos(&mut self, entity: EntityId) -> WorldResult<()> {
+        self.remove_component_by_id(entity, COMP_ID_WORLD_POS)
+    }
+
+    pub fn set_pawn_input(&mut self, entity: EntityId, value: PawnInputState) -> WorldResult<()> {
+        self.set_copy_by_id(entity, COMP_ID_PAWN_INPUT, value)
+    }
+
+    #[inline]
+    pub fn get_pawn_input(&self, entity: EntityId) -> Option<&PawnInputState> {
+        self.get_copy_component(entity, COMP_BIT_PAWN_INPUT)
+    }
+
+    #[inline]
+    pub fn get_pawn_input_mut(&mut self, entity: EntityId) -> Option<&mut PawnInputState> {
+        self.get_copy_component_mut(entity, COMP_BIT_PAWN_INPUT)
+    }
+
+    pub fn set_archetype_instance(
+        &mut self,
+        entity: EntityId,
+        value: ArchetypeInstance,
+    ) -> WorldResult<()> {
+        self.set_copy_by_id(entity, COMP_ID_ARCHETYPE_INSTANCE, value)
+    }
+
+    #[inline]
+    pub fn get_archetype_instance(&self, entity: EntityId) -> Option<&ArchetypeInstance> {
+        self.get_copy_component(entity, COMP_BIT_ARCHETYPE_INSTANCE)
     }
 
     pub fn set_velocity(&mut self, entity: EntityId, value: Velocity) -> WorldResult<()> {
-        self.set_copy_component(entity, COMP_BIT_VELOCITY, COMP_VELOCITY, value)
+        self.set_copy_by_id(entity, COMP_ID_VELOCITY, value)
     }
 
     #[inline]
@@ -349,11 +929,11 @@ impl World {
     }
 
     pub fn remove_velocity(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_VELOCITY)
+        self.remove_component_by_id(entity, COMP_ID_VELOCITY)
     }
 
     pub fn set_health(&mut self, entity: EntityId, value: Health) -> WorldResult<()> {
-        self.set_copy_component(entity, COMP_BIT_HEALTH, COMP_HEALTH, value)
+        self.set_copy_by_id(entity, COMP_ID_HEALTH, value)
     }
 
     #[inline]
@@ -367,11 +947,11 @@ impl World {
     }
 
     pub fn remove_health(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_HEALTH)
+        self.remove_component_by_id(entity, COMP_ID_HEALTH)
     }
 
     pub fn set_dash_state(&mut self, entity: EntityId, value: DashState) -> WorldResult<()> {
-        self.set_copy_component(entity, COMP_BIT_DASH_STATE, COMP_DASH_STATE, value)
+        self.set_copy_by_id(entity, COMP_ID_DASH_STATE, value)
     }
 
     #[inline]
@@ -385,7 +965,7 @@ impl World {
     }
 
     pub fn remove_dash_state(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_DASH_STATE)
+        self.remove_component_by_id(entity, COMP_ID_DASH_STATE)
     }
 
     pub fn set_player_controlled(
@@ -393,12 +973,7 @@ impl World {
         entity: EntityId,
         value: PlayerControlled,
     ) -> WorldResult<()> {
-        self.set_copy_component(
-            entity,
-            COMP_BIT_PLAYER_CONTROLLED,
-            COMP_PLAYER_CONTROLLED,
-            value,
-        )
+        self.set_copy_by_id(entity, COMP_ID_PLAYER_CONTROLLED, value)
     }
 
     #[inline]
@@ -407,16 +982,19 @@ impl World {
     }
 
     #[inline]
-    pub fn get_player_controlled_mut(&mut self, entity: EntityId) -> Option<&mut PlayerControlled> {
+    pub fn get_player_controlled_mut(
+        &mut self,
+        entity: EntityId,
+    ) -> Option<&mut PlayerControlled> {
         self.get_copy_component_mut(entity, COMP_BIT_PLAYER_CONTROLLED)
     }
 
     pub fn remove_player_controlled(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_PLAYER_CONTROLLED)
+        self.remove_component_by_id(entity, COMP_ID_PLAYER_CONTROLLED)
     }
 
     pub fn set_physics_body(&mut self, entity: EntityId, value: PhysicsBody) -> WorldResult<()> {
-        self.set_copy_component(entity, COMP_BIT_PHYSICS_BODY, COMP_PHYSICS_BODY, value)
+        self.set_copy_by_id(entity, COMP_ID_PHYSICS_BODY, value)
     }
 
     #[inline]
@@ -430,19 +1008,19 @@ impl World {
     }
 
     pub fn remove_physics_body(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_PHYSICS_BODY)
+        self.remove_component_by_id(entity, COMP_ID_PHYSICS_BODY)
     }
 
     pub fn set_semantic_meta(&mut self, entity: EntityId, value: SemanticMeta) -> WorldResult<()> {
         let meta = self
             .live_meta(entity)
             .ok_or(WorldError::EntityNotFound(entity))?;
-        let old_mask = self.archetypes[meta.archetype_id as usize].component_mask;
-        let new_mask = old_mask | COMP_SEMANTIC_META;
-        if old_mask != new_mask {
-            self.migrate_entity(entity, new_mask)?;
+        if !self.archetypes[meta.archetype_id as usize].has_component(COMP_ID_SEMANTIC_META) {
+            let dst_table =
+                self.resolve_add_component(EcsTableId(meta.archetype_id), COMP_ID_SEMANTIC_META);
+            self.migrate_entity_to_table(entity, dst_table)?;
         }
-        let meta = self.entity_meta[entity.index() as usize];
+        let meta = *self.entity_meta.get(entity.index() as usize).unwrap();
         if let Some(slot) = self.archetypes[meta.archetype_id as usize]
             .get_semantic_mut(meta.chunk_idx, meta.row_idx)
         {
@@ -464,11 +1042,11 @@ impl World {
     }
 
     pub fn remove_semantic_meta(&mut self, entity: EntityId) -> WorldResult<()> {
-        self.remove_component_bit(entity, COMP_SEMANTIC_META)
+        self.remove_component_by_id(entity, COMP_ID_SEMANTIC_META)
     }
 
     // -------------------------------------------------------------------------
-    // High-Throughput Contiguous SoA Batch Sweeps
+    // High-Throughput Contiguous & Parallel Work-Stealing SoA Sweeps
     // -------------------------------------------------------------------------
 
     /// Sweep all archetypes containing both `LocalTransform` and `Velocity` directly over
@@ -515,8 +1093,344 @@ impl World {
         });
     }
 
+    /// Parallel work-stealing kinematic integration across `pool` (`TDD-004` Exit Gate #3).
+    ///
+    /// Automatically skips `BodyKind::Dynamic` rigid bodies (which are integrated by `rapier3d`
+    /// in `step_physics`) and updates root `GlobalTransform`s in a single flat work-stealing pass!
+    pub fn integrate_velocities_parallel(&mut self, dt: f32, pool: &JobPool) {
+        #[derive(Copy, Clone)]
+        struct IntegrateJob {
+            chunk_addr: usize,
+            col_lt: ColumnLayout,
+            col_vel: ColumnLayout,
+            col_gt: Option<ColumnLayout>,
+            col_wp: Option<ColumnLayout>,
+            col_pb: Option<ColumnLayout>,
+            may_have_children: bool,
+        }
+
+        let required = COMP_LOCAL_TRANSFORM | COMP_VELOCITY;
+        let tick = self.tick;
+        let hierarchy = &self.hierarchy;
+        let hier_empty = hierarchy.is_empty();
+        let hier_rev = hierarchy.revision();
+
+        let mut arch_has_children: SmallVec<[bool; 16]> =
+            SmallVec::from_elem(false, self.archetypes.len());
+        if !hier_empty {
+            for level in hierarchy.levels().iter().skip(1) {
+                for entry in level {
+                    if let Some(m) = self.entity_meta.get(entry.entity.index() as usize) {
+                        if m.alive {
+                            arch_has_children[m.archetype_id as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut jobs = Vec::with_capacity(1024);
+        for (arch_idx, arch) in self.archetypes.iter_mut().enumerate() {
+            if (arch.component_mask & required) != required {
+                continue;
+            }
+            let Some(&col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+                continue;
+            };
+            let Some(&col_vel) = arch.column_layout(COMP_BIT_VELOCITY) else {
+                continue;
+            };
+            let col_gt = arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM).copied();
+            let col_wp = arch.column_layout(COMP_BIT_WORLD_POS).copied();
+            let col_pb = arch.column_layout(COMP_BIT_PHYSICS_BODY).copied();
+            let may_have_children = arch_has_children[arch_idx];
+
+            for chunk in arch.chunks_mut() {
+                if !chunk.is_empty() {
+                    jobs.push(IntegrateJob {
+                        chunk_addr: chunk as *mut ArchetypeChunk as usize,
+                        col_lt,
+                        col_vel,
+                        col_gt,
+                        col_wp,
+                        col_pb,
+                        may_have_children,
+                    });
+                }
+            }
+        }
+
+        if jobs.is_empty() {
+            return;
+        }
+
+        let num_tasks = (pool.thread_count() * 2).min(jobs.len()).max(1);
+        let base = jobs.len() / num_tasks;
+        let rem = jobs.len() % num_tasks;
+        let jobs_ref = &jobs;
+
+        pool.execute_tasks(num_tasks, |_worker, task_idx| {
+            let start = task_idx * base + task_idx.min(rem);
+            let count = base + usize::from(task_idx < rem);
+
+            for job in &jobs_ref[start..start + count] {
+                // SAFETY: Each `IntegrateJob` points to a distinct `ArchetypeChunk`, and `task_idx`
+                // owns the disjoint slice `start..start + count` exclusively.
+                let chunk = unsafe { &mut *(job.chunk_addr as *mut ArchetypeChunk) };
+                let len = chunk.len as usize;
+                if len == 0 {
+                    continue;
+                }
+                if let Some(c_pb) = job.col_pb {
+                    let pbs = chunk.column_slice::<PhysicsBody>(&c_pb);
+                    if pbs.iter().all(|pb| pb.kind == BodyKind::Dynamic) {
+                        continue;
+                    }
+                }
+
+                let gt_axes_valid =
+                    chunk.last_hierarchy_sync_tick != 0 && chunk.last_hierarchy_revision == hier_rev;
+
+                chunk.mark_col_all_rows_dirty(&job.col_lt, tick);
+                if let Some(ref c_gt) = job.col_gt {
+                    chunk.mark_col_all_rows_dirty(c_gt, tick);
+                }
+                if let Some(ref c_wp) = job.col_wp {
+                    chunk.mark_col_all_rows_dirty(c_wp, tick);
+                }
+
+                // Fast fused hot-path for root-only non-physics chunks (`99%+` of dynamic entities):
+                // avoids `chunk.entities` heap pointer chase AND fuses `LT + Vel -> GT.w_axis` in 1 register pass!
+                if !job.may_have_children && job.col_pb.is_none() && job.col_wp.is_none() {
+                    let bytes = chunk.page.make_mut_bytes();
+                    unsafe {
+                        let lts = std::slice::from_raw_parts_mut(
+                            bytes.as_mut_ptr().add(job.col_lt.byte_offset) as *mut LocalTransform,
+                            len,
+                        );
+                        let vels = std::slice::from_raw_parts(
+                            bytes.as_ptr().add(job.col_vel.byte_offset) as *const Velocity,
+                            len,
+                        );
+                        if let Some(c_gt) = job.col_gt {
+                            let gts = std::slice::from_raw_parts_mut(
+                                bytes.as_mut_ptr().add(c_gt.byte_offset) as *mut GlobalTransform,
+                                len,
+                            );
+                            if gt_axes_valid {
+                                for i in 0..len {
+                                    let pos = lts[i].position + vels[i].linear * dt;
+                                    lts[i].position = pos;
+                                    gts[i].matrix.w_axis = pos.extend(1.0);
+                                }
+                            } else {
+                                for i in 0..len {
+                                    lts[i].position += vels[i].linear * dt;
+                                    gts[i].matrix = lts[i].to_matrix();
+                                }
+                            }
+                            chunk.last_hierarchy_sync_tick = 1;
+                            chunk.last_hierarchy_revision = hier_rev;
+                        } else {
+                            for i in 0..len {
+                                lts[i].position += vels[i].linear * dt;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let all_roots =
+                    !job.may_have_children || !hierarchy.any_in_slice_has_parent(&chunk.entities[..len]);
+                let ids_opt = (!all_roots).then(|| &chunk.entities[..len]);
+                let bytes = chunk.page.make_mut_bytes();
+                unsafe {
+                    let lts = std::slice::from_raw_parts_mut(
+                        bytes.as_mut_ptr().add(job.col_lt.byte_offset) as *mut LocalTransform,
+                        len,
+                    );
+                    let vels = std::slice::from_raw_parts(
+                        bytes.as_ptr().add(job.col_vel.byte_offset) as *const Velocity,
+                        len,
+                    );
+                    let pbs_opt = job.col_pb.map(|c_pb| {
+                        std::slice::from_raw_parts(
+                            bytes.as_ptr().add(c_pb.byte_offset) as *const PhysicsBody,
+                            len,
+                        )
+                    });
+
+                    if let Some(pbs) = pbs_opt {
+                        for i in 0..len {
+                            if pbs[i].kind != BodyKind::Dynamic {
+                                lts[i].position += vels[i].linear * dt;
+                            }
+                        }
+                    } else {
+                        for i in 0..len {
+                            lts[i].position += vels[i].linear * dt;
+                        }
+                    }
+
+                    if let Some(c_wp) = job.col_wp {
+                        let wps = std::slice::from_raw_parts_mut(
+                            bytes.as_mut_ptr().add(c_wp.byte_offset) as *mut WorldPos,
+                            len,
+                        );
+                        if let Some(pbs) = pbs_opt {
+                            for i in 0..len {
+                                if pbs[i].kind != BodyKind::Dynamic {
+                                    wps[i] = wps[i].translate(vels[i].linear * dt);
+                                }
+                            }
+                        } else {
+                            for i in 0..len {
+                                wps[i] = wps[i].translate(vels[i].linear * dt);
+                            }
+                        }
+                    }
+
+                    if let Some(c_gt) = job.col_gt {
+                        let gts = std::slice::from_raw_parts_mut(
+                            bytes.as_mut_ptr().add(c_gt.byte_offset) as *mut GlobalTransform,
+                            len,
+                        );
+                        if gt_axes_valid {
+                            if let Some(ids) = ids_opt {
+                                for i in 0..len {
+                                    if !hierarchy.has_parent(ids[i]) {
+                                        gts[i].matrix.w_axis = lts[i].position.extend(1.0);
+                                    }
+                                }
+                            } else {
+                                for i in 0..len {
+                                    gts[i].matrix.w_axis = lts[i].position.extend(1.0);
+                                }
+                            }
+                        } else if let Some(ids) = ids_opt {
+                            for i in 0..len {
+                                if !hierarchy.has_parent(ids[i]) {
+                                    gts[i].matrix = lts[i].to_matrix();
+                                }
+                            }
+                        } else {
+                            for i in 0..len {
+                                gts[i].matrix = lts[i].to_matrix();
+                            }
+                        }
+                        chunk.last_hierarchy_sync_tick = 1;
+                        chunk.last_hierarchy_revision = hier_rev;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Full deterministic parallel simulation step (`advance_tick` + work-stealing SoA velocity/WorldPos
+    /// integration + incremental Rapier3D physics + parallel CSR `SpatialGrid` + dirty-driven parallel
+    /// hierarchy propagation).
+    ///
+    /// Produces **100% bit-identical `state_hash()` across `1`, `4`, `8`, and `16` threads**!
+    pub fn step_simulation_parallel(&mut self, dt: f32, pool: &JobPool) {
+        self.advance_tick();
+        self.integrate_velocities_parallel(dt, pool);
+        let has_any_physics = self.physics.body_count() > 0
+            || self
+                .archetypes
+                .iter()
+                .any(|a| a.has_component(COMP_ID_PHYSICS_BODY) && a.entity_count() > 0);
+        if has_any_physics {
+            self.step_physics(dt);
+        }
+        self.sync_hierarchy_with_pool(pool);
+        self.rebuild_spatial_grid_with_pool(pool);
+    }
+
     // -------------------------------------------------------------------------
-    // Hierarchy API
+    // Spatial Grid API
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    pub fn spatial_grid(&self) -> &SpatialGrid {
+        &self.spatial_grid
+    }
+
+    /// Rebuilds the deterministic 2-pass CSR [`SpatialGrid`] in parallel across `pool`.
+    pub fn rebuild_spatial_grid_with_pool(&mut self, pool: &JobPool) {
+        let hier_rev = self.hierarchy.revision();
+        let mut arch_has_children: SmallVec<[bool; 16]> =
+            SmallVec::from_elem(false, self.archetypes.len());
+        if !self.hierarchy.is_empty() {
+            for level in self.hierarchy.levels().iter().skip(1) {
+                for entry in level {
+                    if let Some(m) = self.entity_meta.get(entry.entity.index() as usize) {
+                        if m.alive {
+                            arch_has_children[m.archetype_id as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut views = Vec::with_capacity(1024);
+        for (arch_idx, arch) in self.archetypes.iter().enumerate() {
+            let Some(&col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+                continue;
+            };
+            let col_gt = arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM).copied();
+            let has_children = arch_has_children[arch_idx];
+            for chunk in arch.chunks() {
+                if !chunk.is_empty() {
+                    // When a root-only chunk is already synced (`GT.translation == LT.position`),
+                    // reading 48B `LocalTransform` instead of 64B `GlobalTransform` cuts DRAM traffic by 25%!
+                    let effective_gt = if !has_children
+                        && chunk.last_hierarchy_sync_tick != 0
+                        && chunk.last_hierarchy_revision == hier_rev
+                    {
+                        None
+                    } else {
+                        col_gt
+                    };
+                    views.push((chunk, col_lt, effective_gt));
+                }
+            }
+        }
+        let mut grid = std::mem::take(&mut self.spatial_grid);
+        grid.rebuild_from_chunks_parallel(&views, pool);
+        self.spatial_grid = grid;
+    }
+    /// Rebuilds the deterministic 2-pass CSR [`SpatialGrid`] (`16m` fine buckets, zero `HashMap`s).
+    pub fn rebuild_spatial_grid(&mut self) {
+        let mut batches: Vec<Vec<(EntityId, glam::Vec3)>> = Vec::new();
+        for arch in &self.archetypes {
+            let Some(col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+                continue;
+            };
+            let col_gt = arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM);
+            for chunk in arch.chunks() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mut batch = Vec::with_capacity(chunk.len as usize);
+                if let Some(c_gt) = col_gt {
+                    let gts = chunk.column_slice::<GlobalTransform>(c_gt);
+                    for i in 0..(chunk.len as usize) {
+                        batch.push((chunk.entities[i].canonical(), gts[i].translation()));
+                    }
+                } else {
+                    let lts = chunk.column_slice::<LocalTransform>(col_lt);
+                    for i in 0..(chunk.len as usize) {
+                        batch.push((chunk.entities[i].canonical(), lts[i].position));
+                    }
+                }
+                batches.push(batch);
+            }
+        }
+        self.spatial_grid.rebuild_from_ordered_batches(&batches);
+    }
+
+    // -------------------------------------------------------------------------
+    // Hierarchy API (`SocketHash` & Dirty-Driven Propagation)
     // -------------------------------------------------------------------------
 
     #[inline]
@@ -524,15 +1438,33 @@ impl World {
         &self.hierarchy
     }
 
+    pub fn begin_hierarchy_batch(&mut self) {
+        self.hierarchy.begin_batch();
+    }
+
+    pub fn end_hierarchy_batch(&mut self) {
+        self.hierarchy.end_batch();
+    }
+
     /// Attach `child` under `parent`, rejecting dead entities or cycles (`SAG_E031_HIERARCHY_CYCLE`).
     pub fn set_parent(&mut self, child: EntityId, parent: EntityId) -> WorldResult<()> {
+        self.set_parent_with_socket(child, parent, SocketHash::NONE)
+    }
+
+    /// Attach `child` under `parent` anchored to named socket `socket` (`OQ-004-11`).
+    pub fn set_parent_with_socket(
+        &mut self,
+        child: EntityId,
+        parent: EntityId,
+        socket: SocketHash,
+    ) -> WorldResult<()> {
         if !self.is_alive(child) {
             return Err(WorldError::EntityNotFound(child));
         }
         if !self.is_alive(parent) {
             return Err(WorldError::EntityNotFound(parent));
         }
-        self.hierarchy.set_parent(child, parent)
+        self.hierarchy.set_parent_with_socket(child, parent, socket)
     }
 
     /// Detach `child` from its current parent.
@@ -554,11 +1486,65 @@ impl World {
         self.hierarchy.children_of(entity)
     }
 
-    /// Propagate `LocalTransform` -> `GlobalTransform` depth-by-depth across all hierarchy levels.
-    ///
-    /// Automatically ensures every entity with a `LocalTransform` also has a `GlobalTransform` column.
-    pub fn sync_hierarchy(&mut self) {
-        // Ensure all entities with LocalTransform have GlobalTransform allocated.
+    /// Resolves the world-space transform of `entity` (or a named `socket` on `entity`'s
+    /// [`ObjectArchetypeManifest`], `OQ-004-11`), walking parent hierarchy + parent sockets
+    /// even if `sync_hierarchy()` has not run yet this tick!
+    pub fn socket_world_transform(
+        &self,
+        entity: EntityId,
+        socket: SocketHash,
+    ) -> Option<LocalTransform> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        let mut world_mat = self.compute_entity_world_matrix(entity)?;
+        if socket != SocketHash::NONE {
+            let inst = self.get_archetype_instance(entity)?;
+            let sock_mat = self.object_archetypes.get(inst.archetype_id)?.socket_matrix(socket)?;
+            world_mat *= sock_mat;
+        }
+        let (scale, rotation, position) = world_mat.to_scale_rotation_translation();
+        Some(LocalTransform {
+            position,
+            rotation,
+            scale,
+        })
+    }
+
+    pub(crate) fn compute_entity_world_matrix(&self, entity: EntityId) -> Option<Mat4> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        let local_mat = self
+            .get_local_transform(entity)
+            .map(|lt| lt.to_matrix())
+            .or_else(|| self.get_global_transform(entity).map(|gt| gt.matrix))?;
+
+        let Some(parent) = self.hierarchy.parent_of(entity) else {
+            return Some(local_mat);
+        };
+        let mut parent_world = self
+            .compute_entity_world_matrix(parent)
+            .unwrap_or(Mat4::IDENTITY);
+        let parent_sock = self
+            .hierarchy
+            .socket_of(entity)
+            .unwrap_or(SocketHash::NONE);
+        if parent_sock != SocketHash::NONE {
+            if let Some(sock_mat) = read_socket_mat(
+                &self.entity_meta,
+                &self.archetypes,
+                &self.object_archetypes,
+                parent,
+                parent_sock,
+            ) {
+                parent_world *= sock_mat;
+            }
+        }
+        Some(parent_world * local_mat)
+    }
+
+    fn ensure_global_transforms(&mut self) {
         let mut need_global = Vec::new();
         for arch in &self.archetypes {
             if (arch.component_mask & COMP_LOCAL_TRANSFORM) != 0
@@ -572,47 +1558,284 @@ impl World {
         for id in need_global {
             let _ = self.set_global_transform(id, GlobalTransform::default());
         }
+    }
 
-        // Level 0: sweep all root / unparented entities with LocalTransform + GlobalTransform.
+    /// Propagate `LocalTransform` -> `GlobalTransform` depth-by-depth with dirty-chunk skipping
+    /// and `SocketHash` resolution!
+    pub fn sync_hierarchy(&mut self) {
+        self.ensure_global_transforms();
+
         let required = COMP_LOCAL_TRANSFORM | COMP_GLOBAL_TRANSFORM;
         let hierarchy = &self.hierarchy;
+        let hier_rev = hierarchy.revision();
+        let tick = self.tick;
+
         for arch in &mut self.archetypes {
-            if (arch.component_mask & required) == required {
-                arch.for_each_chunk_mut_and_ref::<GlobalTransform, LocalTransform>(
-                    COMP_BIT_GLOBAL_TRANSFORM,
-                    COMP_BIT_LOCAL_TRANSFORM,
-                    |ids, globals, locals| {
-                        for ((&id, g), l) in ids.iter().zip(globals.iter_mut()).zip(locals.iter()) {
-                            if hierarchy.parent_of(id).is_none() {
-                                g.matrix = l.to_matrix();
-                            }
-                        }
-                    },
-                );
+            if (arch.component_mask & required) != required {
+                continue;
+            }
+            let (Some(&col_gt), Some(&col_lt)) = (
+                arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM),
+                arch.column_layout(COMP_BIT_LOCAL_TRANSFORM),
+            ) else {
+                continue;
+            };
+            for chunk in arch.chunks_mut() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if chunk.last_hierarchy_sync_tick != 0 && chunk.last_hierarchy_revision == hier_rev
+                {
+                    continue;
+                }
+                let (ids, globals, locals) = chunk
+                    .entities_and_column_mut_and_ref::<GlobalTransform, LocalTransform>(
+                        &col_gt, &col_lt, tick,
+                    );
+                for ((&id, g), l) in ids.iter().zip(globals.iter_mut()).zip(locals.iter()) {
+                    if !hierarchy.has_parent(id) {
+                        g.matrix = l.to_matrix();
+                    }
+                }
+                chunk.last_hierarchy_sync_tick = 1;
+                chunk.last_hierarchy_revision = hier_rev;
             }
         }
 
-        // Levels 1..N: depth-by-depth sweep where every parent's GlobalTransform is already finalized.
-        let entity_meta = &self.entity_meta;
-        let archetypes = &mut self.archetypes;
-        for depth in 1..hierarchy.levels().len() {
-            for entry in &hierarchy.levels()[depth] {
-                let parent_mat = read_global_mat(entity_meta, archetypes, entry.parent)
-                    .unwrap_or(Mat4::IDENTITY);
-                let local_mat = read_local_mat(entity_meta, archetypes, entry.entity)
-                    .unwrap_or(Mat4::IDENTITY);
-                write_global_mat(
-                    entity_meta,
-                    archetypes,
-                    entry.entity,
-                    parent_mat * local_mat,
+        self.propagate_child_levels(tick, None);
+    }
+
+    /// Parallel work-stealing `sync_hierarchy` across `pool` (`TDD-004` §3.1).
+    pub fn sync_hierarchy_with_pool(&mut self, pool: &JobPool) {
+        self.ensure_global_transforms();
+
+        let required = COMP_LOCAL_TRANSFORM | COMP_GLOBAL_TRANSFORM;
+        let hierarchy = &self.hierarchy;
+        let hier_empty = hierarchy.is_empty();
+        let hier_rev = hierarchy.revision();
+        let tick = self.tick;
+
+        let mut dirty_jobs: SmallVec<[(usize, ColumnLayout, ColumnLayout); 32]> = SmallVec::new();
+        for arch in &mut self.archetypes {
+            if (arch.component_mask & required) != required {
+                continue;
+            }
+            let (Some(&col_gt), Some(&col_lt)) = (
+                arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM),
+                arch.column_layout(COMP_BIT_LOCAL_TRANSFORM),
+            ) else {
+                continue;
+            };
+            for chunk in arch.chunks_mut() {
+                if !chunk.is_empty()
+                    && (chunk.last_hierarchy_sync_tick == 0
+                        || chunk.last_hierarchy_revision != hier_rev)
+                {
+                    dirty_jobs.push((chunk as *mut ArchetypeChunk as usize, col_gt, col_lt));
+                }
+            }
+        }
+
+        let sync_one_chunk = |chunk_addr: usize, col_gt: &ColumnLayout, col_lt: &ColumnLayout| {
+            let chunk = unsafe { &mut *(chunk_addr as *mut ArchetypeChunk) };
+            let (ids, globals, locals) = chunk
+                .entities_and_column_mut_and_ref::<GlobalTransform, LocalTransform>(
+                    col_gt, col_lt, tick,
                 );
+            if hier_empty {
+                for (g, l) in globals.iter_mut().zip(locals.iter()) {
+                    g.matrix = l.to_matrix();
+                }
+            } else {
+                for ((&id, g), l) in ids.iter().zip(globals.iter_mut()).zip(locals.iter()) {
+                    if !hierarchy.has_parent(id) {
+                        g.matrix = l.to_matrix();
+                    }
+                }
+            }
+            chunk.last_hierarchy_sync_tick = 1;
+            chunk.last_hierarchy_revision = hier_rev;
+        };
+
+        if dirty_jobs.len() <= 2 {
+            for &(addr, ref col_gt, ref col_lt) in &dirty_jobs {
+                sync_one_chunk(addr, col_gt, col_lt);
+            }
+        } else {
+            let num_tasks = (pool.thread_count() * 2).min(dirty_jobs.len()).max(1);
+            let base = dirty_jobs.len() / num_tasks;
+            let rem = dirty_jobs.len() % num_tasks;
+            let jobs_ref = &dirty_jobs;
+            pool.execute_tasks(num_tasks, |_worker, task_idx| {
+                let start = task_idx * base + task_idx.min(rem);
+                let count = base + usize::from(task_idx < rem);
+                for &(addr, ref col_gt, ref col_lt) in &jobs_ref[start..start + count] {
+                    sync_one_chunk(addr, col_gt, col_lt);
+                }
+            });
+        }
+
+        self.propagate_child_levels(tick, Some(pool));
+    }
+
+    fn propagate_child_levels(&mut self, tick: u64, pool: Option<&JobPool>) {
+        let levels = self.hierarchy.levels();
+        if levels.len() <= 1 {
+            return;
+        }
+        let entity_meta = &self.entity_meta;
+        let obj_archs = &self.object_archetypes;
+        let archetypes = &mut self.archetypes;
+
+        type ArchHierarchyCols = (
+            Option<ColumnLayout>,
+            Option<ColumnLayout>,
+            Option<ColumnLayout>,
+        );
+        let arch_cols: SmallVec<[ArchHierarchyCols; 16]> = archetypes
+            .iter()
+            .map(|a| {
+                (
+                    a.column_layout(COMP_BIT_LOCAL_TRANSFORM).copied(),
+                    a.column_layout(COMP_BIT_GLOBAL_TRANSFORM).copied(),
+                    a.column_layout(COMP_BIT_ARCHETYPE_INSTANCE).copied(),
+                )
+            })
+            .collect();
+
+        let mut world_mats = Vec::new();
+        for level in levels.iter().skip(1) {
+            if let Some(pool) = pool.filter(|p| p.thread_count() > 1 && level.len() >= 256) {
+                world_mats.resize(level.len(), Mat4::IDENTITY);
+                let arch_ref: &[ArchetypeStore] = &*archetypes;
+                let cols_ref = &arch_cols;
+                pool.par_chunks_mut(&mut world_mats, 256, |_worker, start, out_slice| {
+                    for (offset, dst_mat) in out_slice.iter_mut().enumerate() {
+                        let entry = &level[start + offset];
+                        let mut parent_mat = Mat4::IDENTITY;
+                        if let Some(&p_meta) = entity_meta.get(entry.parent.index() as usize) {
+                            if p_meta.alive && p_meta.generation == entry.parent.generation() {
+                                let p_arch_idx = p_meta.archetype_id as usize;
+                                let p_chunk =
+                                    &arch_ref[p_arch_idx].chunks()[p_meta.chunk_idx as usize];
+                                if let Some(ref c_gt) = cols_ref[p_arch_idx].1 {
+                                    if let Some(gt) =
+                                        p_chunk.get::<GlobalTransform>(c_gt, p_meta.row_idx)
+                                    {
+                                        parent_mat = gt.matrix;
+                                    }
+                                }
+                                if entry.socket != SocketHash::NONE {
+                                    if let Some(ref c_ai) = cols_ref[p_arch_idx].2 {
+                                        if let Some(inst) =
+                                            p_chunk.get::<ArchetypeInstance>(c_ai, p_meta.row_idx)
+                                        {
+                                            if let Some(sock_mat) = obj_archs
+                                                .get(inst.archetype_id)
+                                                .and_then(|oa| oa.socket_matrix(entry.socket))
+                                            {
+                                                parent_mat *= sock_mat;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut local_mat = Mat4::IDENTITY;
+                        if let Some(&c_meta) = entity_meta.get(entry.entity.index() as usize) {
+                            if c_meta.alive && c_meta.generation == entry.entity.generation() {
+                                let c_arch_idx = c_meta.archetype_id as usize;
+                                if let Some(ref c_lt) = cols_ref[c_arch_idx].0 {
+                                    let c_chunk =
+                                        &arch_ref[c_arch_idx].chunks()[c_meta.chunk_idx as usize];
+                                    if let Some(l) =
+                                        c_chunk.get::<LocalTransform>(c_lt, c_meta.row_idx)
+                                    {
+                                        local_mat = l.to_matrix();
+                                    }
+                                }
+                            }
+                        }
+                        *dst_mat = parent_mat * local_mat;
+                    }
+                });
+
+                for (entry, &mat) in level.iter().zip(world_mats.iter()) {
+                    let Some(&c_meta) = entity_meta.get(entry.entity.index() as usize) else {
+                        continue;
+                    };
+                    if !c_meta.alive || c_meta.generation != entry.entity.generation() {
+                        continue;
+                    }
+                    let c_arch_idx = c_meta.archetype_id as usize;
+                    let Some(ref c_gt) = arch_cols[c_arch_idx].1 else {
+                        continue;
+                    };
+                    let c_chunk =
+                        &mut archetypes[c_arch_idx].chunks_mut()[c_meta.chunk_idx as usize];
+                    if let Some(gt) = c_chunk.get_mut::<GlobalTransform>(c_gt, c_meta.row_idx, tick)
+                    {
+                        gt.matrix = mat;
+                    }
+                }
+                continue;
+            }
+
+            for entry in level {
+                let mut parent_mat = Mat4::IDENTITY;
+                if let Some(&p_meta) = entity_meta.get(entry.parent.index() as usize) {
+                    if p_meta.alive && p_meta.generation == entry.parent.generation() {
+                        let p_arch_idx = p_meta.archetype_id as usize;
+                        let p_chunk = &archetypes[p_arch_idx].chunks()[p_meta.chunk_idx as usize];
+                        if let Some(ref c_gt) = arch_cols[p_arch_idx].1 {
+                            if let Some(gt) = p_chunk.get::<GlobalTransform>(c_gt, p_meta.row_idx) {
+                                parent_mat = gt.matrix;
+                            }
+                        }
+                        if entry.socket != SocketHash::NONE {
+                            if let Some(ref c_ai) = arch_cols[p_arch_idx].2 {
+                                if let Some(inst) =
+                                    p_chunk.get::<ArchetypeInstance>(c_ai, p_meta.row_idx)
+                                {
+                                    if let Some(sock_mat) = obj_archs
+                                        .get(inst.archetype_id)
+                                        .and_then(|oa| oa.socket_matrix(entry.socket))
+                                    {
+                                        parent_mat *= sock_mat;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let Some(&c_meta) = entity_meta.get(entry.entity.index() as usize) else {
+                    continue;
+                };
+                if !c_meta.alive || c_meta.generation != entry.entity.generation() {
+                    continue;
+                }
+                let c_arch_idx = c_meta.archetype_id as usize;
+                let Some(ref c_gt) = arch_cols[c_arch_idx].1 else {
+                    continue;
+                };
+                let c_chunk = &mut archetypes[c_arch_idx].chunks_mut()[c_meta.chunk_idx as usize];
+                let local_mat = arch_cols[c_arch_idx]
+                    .0
+                    .as_ref()
+                    .and_then(|c_lt| c_chunk.get::<LocalTransform>(c_lt, c_meta.row_idx))
+                    .map(|l| l.to_matrix())
+                    .unwrap_or(Mat4::IDENTITY);
+                if let Some(gt) = c_chunk.get_mut::<GlobalTransform>(c_gt, c_meta.row_idx, tick) {
+                    gt.matrix = parent_mat * local_mat;
+                }
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Sparse Tags & Relations API
+    // Sparse Tags, Relations & Rollback-Safe Blueprint Runtimes
     // -------------------------------------------------------------------------
 
     #[inline]
@@ -623,6 +1846,32 @@ impl World {
     #[inline]
     pub fn sparse_mut(&mut self) -> &mut SparseTable {
         &mut self.sparse
+    }
+
+    #[inline]
+    pub fn blueprint_runtimes(&self) -> &PagedSparseSet<BlueprintRuntimeBlob> {
+        &self.blueprint_runtimes
+    }
+
+    /// Monotonic world-timeline identifier bumped on new worlds, `restore_from_snapshot`, and
+    /// `fork_snapshot` so external caches (`BlueprintVm`) discard stale pre-restore pending queues
+    /// while preserving in-timeline `attach`/`detach` across ordinary `despawn` calls.
+    #[inline]
+    pub fn timeline_epoch(&self) -> u64 {
+        self.timeline_epoch
+    }
+
+    /// Monotonic structural sync token bumped whenever `blueprint_runtimes`, `despawn`, or
+    /// `restore_from_snapshot` mutates `World`'s runtime set externally.
+    #[inline]
+    pub fn runtime_sync_id(&self) -> u64 {
+        self.runtime_sync_id
+    }
+
+    #[inline]
+    pub fn blueprint_runtimes_mut(&mut self) -> &mut PagedSparseSet<BlueprintRuntimeBlob> {
+        self.runtime_sync_id = alloc_runtime_sync_id();
+        &mut self.blueprint_runtimes
     }
 
     pub fn add_tag(&mut self, entity: EntityId, tag: impl Into<String>) -> WorldResult<bool> {
@@ -682,11 +1931,11 @@ impl World {
 
     #[inline]
     pub fn schemas_mut(&mut self) -> &mut SchemaRegistry {
-        &mut self.schemas
+        Arc::make_mut(&mut self.schemas)
     }
 
     // -------------------------------------------------------------------------
-    // CoW Snapshots, Rollback, Forking & Deterministic State Hashing
+    // CoW Snapshots, Rollback, Forking & Parallel `LtHash` `state_hash()`
     // -------------------------------------------------------------------------
 
     #[inline]
@@ -694,15 +1943,16 @@ impl World {
         &self.snapshots
     }
 
-    /// Capture an O(chunks) Copy-on-Write [`WorldSnapshot`] at the current tick and store it
-    /// in the internal [`SnapshotRing`].
+    /// Capture an `O(pages + chunks)` Copy-on-Write [`WorldSnapshot`] (including `SharedStaticPhysics`,
+    /// `DynamicPhysicsSnapshot`, and `BlueprintRuntimeBlob`s) and store it in [`SnapshotRing`].
     pub fn commit_snapshot(&mut self) -> WorldSnapshot {
         let snap = self.create_snapshot();
         self.snapshots.commit(snap.clone());
         snap
     }
 
-    /// Rewind this world to the exact CoW snapshot stored at `tick`.
+    /// Rewind this world (including full Rapier dynamic solver manifolds & Blueprint FSM state!)
+    /// to the exact CoW snapshot stored at `tick`.
     pub fn restore_snapshot(&mut self, tick: u64) -> WorldResult<()> {
         let snap = self
             .snapshots
@@ -717,40 +1967,61 @@ impl World {
     pub fn restore_from_snapshot(&mut self, snap: &WorldSnapshot) {
         self.tick = snap.tick;
         self.next_index = snap.next_index;
-        self.free_indices = snap.free_indices.clone();
+        self.free_indices = Arc::clone(&snap.free_indices);
         self.entity_meta = snap.entity_meta.clone();
         self.archetypes = snap.archetypes.iter().map(ArchetypeStore::clone_cow).collect();
-        self.archetype_by_mask = snap.archetype_by_mask.clone();
+        self.low_mask_table = snap.low_mask_table.clone();
+        self.signature_to_table = Arc::clone(&snap.signature_to_table);
+        self.table_graph = Arc::clone(&snap.table_graph);
+        self.component_registry = Arc::clone(&snap.component_registry);
+        self.object_archetypes = Arc::clone(&snap.object_archetypes);
         self.sparse = snap.sparse.clone();
+        self.blueprint_runtimes = snap.blueprint_runtimes.clone();
         self.hierarchy = snap.hierarchy.clone();
-        self.schemas = snap.schemas.clone();
+        self.schemas = Arc::clone(&snap.schemas);
         self.entity_count = snap.entity_count;
-        // Reset physics cache so next step/rebuild reflects restored entities cleanly.
-        self.physics = PhysicsWorld::with_gravity(self.physics.gravity);
+        self.timeline_epoch = alloc_runtime_sync_id();
+        self.runtime_sync_id = alloc_runtime_sync_id();
+        self.physics.restore_dynamic_state(
+            Arc::clone(&snap.shared_static_physics),
+            snap.dynamic_physics.as_ref().map(Arc::clone),
+        );
     }
 
-    /// Fork an independent `World` sharing all 16 KiB SoA chunks Copy-on-Write (`Arc::clone`).
-    ///
-    /// Mutating the forked world (e.g., for headless 300-tick AI verification) copies only the
-    /// chunks actually modified and never affects the parent `World`.
+    /// Fork an independent `World` sharing all `ChunkPage`s, `EntityMetaPage`s, and `SharedStaticPhysics`
+    /// zero-copy via `Arc::clone`!
     pub fn fork_snapshot(&self) -> World {
+        let mut forked_phys = PhysicsWorld::with_gravity(self.physics.gravity);
+        forked_phys.restore_dynamic_state(
+            Arc::clone(self.physics.shared_static()),
+            self.physics.snapshot_dynamic_state(),
+        );
+
         World {
             tick: self.tick,
             next_index: self.next_index,
-            free_indices: self.free_indices.clone(),
+            free_indices: Arc::clone(&self.free_indices),
             entity_meta: self.entity_meta.clone(),
             archetypes: self
                 .archetypes
                 .iter()
                 .map(ArchetypeStore::clone_cow)
                 .collect(),
-            archetype_by_mask: self.archetype_by_mask.clone(),
+            low_mask_table: self.low_mask_table.clone(),
+            signature_to_table: Arc::clone(&self.signature_to_table),
+            table_graph: Arc::clone(&self.table_graph),
+            component_registry: Arc::clone(&self.component_registry),
+            object_archetypes: Arc::clone(&self.object_archetypes),
             sparse: self.sparse.clone(),
+            blueprint_runtimes: self.blueprint_runtimes.clone(),
             hierarchy: self.hierarchy.clone(),
-            schemas: self.schemas.clone(),
+            schemas: Arc::clone(&self.schemas),
             snapshots: SnapshotRing::new(self.snapshots.max_snapshots()),
-            physics: PhysicsWorld::with_gravity(self.physics.gravity),
+            physics: forked_phys,
+            spatial_grid: SpatialGrid::new(),
             entity_count: self.entity_count,
+            timeline_epoch: alloc_runtime_sync_id(),
+            runtime_sync_id: alloc_runtime_sync_id(),
         }
     }
 
@@ -761,78 +2032,140 @@ impl World {
             .get(tick)
             .ok_or(WorldError::SnapshotNotFound(tick))?;
         let mut forked = World::with_snapshot_capacity(self.snapshots.max_snapshots());
-        forked.physics = PhysicsWorld::with_gravity(self.physics.gravity);
+        forked.physics.gravity = self.physics.gravity;
         forked.restore_from_snapshot(snap);
         Ok(forked)
     }
 
-    /// Compute a canonical 256-bit `blake3` state digest across tick, all live entities
-    /// (in deterministic sorted `EntityId` order), component payloads, hierarchy, and sparse tables.
+    /// Compute canonical 256-bit `BLAKE3` + Bellare-Micciancio `LtHash` state digest.
+    ///
+    /// Order-independent across chunk/row layout AND 100% bit-identical to
+    /// [`Self::state_hash_with_pool`] across `1`, `4`, `8`, and `16` worker threads!
     pub fn state_hash(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&self.tick.to_le_bytes());
+        let mut chunk_lt = [0u64; 4];
+        for arch in &self.archetypes {
+            for chunk in arch.chunks() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let lt = chunk.compute_or_get_lt_hash(
+                    &arch.signature,
+                    &arch.columns,
+                    &self.component_registry,
+                    |_| 0,
+                );
+                add_lt_hash(&mut chunk_lt, lt);
+            }
+        }
+        self.finalize_state_hash_from_chunk_lt(chunk_lt)
+    }
 
-        let entities = self.entities();
-        hasher.update(&(entities.len() as u64).to_le_bytes());
+    /// Parallel work-stealing `state_hash` across `pool` (`1`, `4`, `8`, `16` threads produce
+    /// **100% bit-identical** `[u8; 32]` digests to [`Self::state_hash`]!).
+    pub fn state_hash_with_pool(&self, pool: &JobPool) -> [u8; 32] {
+        let mut chunk_lt = [0u64; 4];
+        let reg = &*self.component_registry;
+        for arch in &self.archetypes {
+            let chunks = arch.chunks();
+            if chunks.is_empty() {
+                continue;
+            }
+            let sig = &arch.signature;
+            let cols = &arch.columns;
+            let partials =
+                pool.par_map_chunks_deterministic(chunks.len(), 8, |_worker, range| {
+                    let mut local_lt = [0u64; 4];
+                    for chunk in &chunks[range] {
+                        if !chunk.is_empty() {
+                            add_lt_hash(
+                                &mut local_lt,
+                                chunk.compute_or_get_lt_hash(sig, cols, reg, |_| 0),
+                            );
+                        }
+                    }
+                    local_lt
+                });
+            for lt in partials {
+                add_lt_hash(&mut chunk_lt, lt);
+            }
+        }
+        self.finalize_state_hash_from_chunk_lt(chunk_lt)
+    }
 
-        for id in entities {
-            hasher.update(&id.raw().to_le_bytes());
-            let meta = self.entity_meta[id.index() as usize];
-            let arch = &self.archetypes[meta.archetype_id as usize];
-            hasher.update(&arch.component_mask.to_le_bytes());
-
-            if let Some(c) = arch.get_component::<LocalTransform>(
-                COMP_BIT_LOCAL_TRANSFORM,
-                meta.chunk_idx,
-                meta.row_idx,
-            ) {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) = arch.get_component::<GlobalTransform>(
-                COMP_BIT_GLOBAL_TRANSFORM,
-                meta.chunk_idx,
-                meta.row_idx,
-            ) {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) =
-                arch.get_component::<Velocity>(COMP_BIT_VELOCITY, meta.chunk_idx, meta.row_idx)
-            {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) =
-                arch.get_component::<Health>(COMP_BIT_HEALTH, meta.chunk_idx, meta.row_idx)
-            {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) =
-                arch.get_component::<DashState>(COMP_BIT_DASH_STATE, meta.chunk_idx, meta.row_idx)
-            {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) = arch.get_component::<PlayerControlled>(
-                COMP_BIT_PLAYER_CONTROLLED,
-                meta.chunk_idx,
-                meta.row_idx,
-            ) {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) = arch.get_component::<PhysicsBody>(
-                COMP_BIT_PHYSICS_BODY,
-                meta.chunk_idx,
-                meta.row_idx,
-            ) {
-                c.hash_into(&mut hasher);
-            }
-            if let Some(c) = arch.get_semantic(meta.chunk_idx, meta.row_idx) {
-                c.hash_into(&mut hasher);
+    fn finalize_state_hash_from_chunk_lt(&self, chunk_lt: [u64; 4]) -> [u8; 32] {
+        // Compute order-independent LtHash of non-zero EntityMeta flags & non-zero domain partitions
+        let mut flags_lt = [0u64; 4];
+        let total_slots = self.entity_meta.len();
+        let mut h = blake3::Hasher::new();
+        for (p_idx, page) in self.entity_meta.pages().iter().enumerate() {
+            let base = p_idx * crate::entity::ENTITY_META_PAGE_SLOTS;
+            let count = (total_slots - base).min(crate::entity::ENTITY_META_PAGE_SLOTS);
+            for (off, meta) in page.slots[..count].iter().enumerate() {
+                if meta.alive && (meta.flags_u16 != 0 || meta.domain_partition != 0) {
+                    let idx = (base + off) as u32;
+                    let canonical =
+                        EntityId::new_canonical(idx, meta.generation, meta.domain_partition);
+                    h.reset();
+                    h.update(b"sag-world::meta-flags::v2");
+                    h.update(&canonical.raw().to_le_bytes());
+                    h.update(&meta.flags_u16.to_le_bytes());
+                    h.update(&[meta.domain_partition]);
+                    let b = h.finalize();
+                    let bytes = b.as_bytes();
+                    flags_lt[0] =
+                        flags_lt[0].wrapping_add(u64::from_le_bytes(bytes[0..8].try_into().unwrap()));
+                    flags_lt[1] = flags_lt[1]
+                        .wrapping_add(u64::from_le_bytes(bytes[8..16].try_into().unwrap()));
+                    flags_lt[2] = flags_lt[2]
+                        .wrapping_add(u64::from_le_bytes(bytes[16..24].try_into().unwrap()));
+                    flags_lt[3] = flags_lt[3]
+                        .wrapping_add(u64::from_le_bytes(bytes[24..32].try_into().unwrap()));
+                }
             }
         }
 
-        self.hierarchy.hash_into(&mut hasher);
-        self.sparse.hash_into(&mut hasher);
+        // Order-independent LtHash of BlueprintRuntimeBlob entries
+        let mut bp_lt = [0u64; 4];
+        if !self.blueprint_runtimes.is_empty() {
+            for (&eid, blob) in self
+                .blueprint_runtimes
+                .entities()
+                .iter()
+                .zip(self.blueprint_runtimes.values().iter())
+            {
+                h.reset();
+                h.update(b"sag-world::bp-runtime::v2");
+                h.update(&eid.canonical().raw().to_le_bytes());
+                blob.hash_into(&mut h);
+                let b = h.finalize();
+                let bytes = b.as_bytes();
+                bp_lt[0] =
+                    bp_lt[0].wrapping_add(u64::from_le_bytes(bytes[0..8].try_into().unwrap()));
+                bp_lt[1] =
+                    bp_lt[1].wrapping_add(u64::from_le_bytes(bytes[8..16].try_into().unwrap()));
+                bp_lt[2] =
+                    bp_lt[2].wrapping_add(u64::from_le_bytes(bytes[16..24].try_into().unwrap()));
+                bp_lt[3] =
+                    bp_lt[3].wrapping_add(u64::from_le_bytes(bytes[24..32].try_into().unwrap()));
+            }
+        }
 
-        *hasher.finalize().as_bytes()
+        let mut root = blake3::Hasher::new();
+        root.update(b"sag-world::state-hash::v2");
+        root.update(&self.tick.to_le_bytes());
+        root.update(&(self.entity_count as u64).to_le_bytes());
+        for lane in chunk_lt {
+            root.update(&lane.to_le_bytes());
+        }
+        for lane in flags_lt {
+            root.update(&lane.to_le_bytes());
+        }
+        for lane in bp_lt {
+            root.update(&lane.to_le_bytes());
+        }
+        self.hierarchy.hash_into(&mut root);
+        self.sparse.hash_into(&mut root);
+        *root.finalize().as_bytes()
     }
 
     // -------------------------------------------------------------------------
@@ -856,6 +2189,22 @@ impl World {
         self.physics = phys;
     }
 
+    /// Incrementally synchronize added/removed/mutated physics bodies without resetting contact manifolds.
+    pub fn sync_physics_incremental(&mut self) {
+        let mut phys = std::mem::take(&mut self.physics);
+        phys.sync_incremental(self);
+        self.physics = phys;
+    }
+
+    /// Temporarily splits out the embedded [`PhysicsWorld`] so systems (such as `BlueprintVm::tick_all`)
+    /// can borrow `&mut World` and `&PhysicsWorld` simultaneously without copying!
+    pub fn with_world_and_physics<R>(&mut self, f: impl FnOnce(&mut World, &PhysicsWorld) -> R) -> R {
+        let phys = std::mem::take(&mut self.physics);
+        let res = f(self, &phys);
+        self.physics = phys;
+        res
+    }
+
     /// Step the embedded deterministic Rapier3D physics simulation by `dt` seconds.
     pub fn step_physics(&mut self, dt: f32) {
         let mut phys = std::mem::take(&mut self.physics);
@@ -864,25 +2213,41 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
-    // Private Helpers
+    // Private TableGraph & Migration Helpers
     // -------------------------------------------------------------------------
+
+    #[inline]
+    fn pop_free_index(&mut self) -> Option<u32> {
+        if self.free_indices.is_empty() {
+            None
+        } else {
+            Arc::make_mut(&mut self.free_indices).pop()
+        }
+    }
 
     fn create_snapshot(&self) -> WorldSnapshot {
         WorldSnapshot {
             tick: self.tick,
             state_hash: self.state_hash(),
             next_index: self.next_index,
-            free_indices: self.free_indices.clone(),
+            free_indices: Arc::clone(&self.free_indices),
             entity_meta: self.entity_meta.clone(),
             archetypes: self
                 .archetypes
                 .iter()
                 .map(ArchetypeStore::clone_cow)
                 .collect(),
-            archetype_by_mask: self.archetype_by_mask.clone(),
+            low_mask_table: self.low_mask_table.clone(),
+            signature_to_table: Arc::clone(&self.signature_to_table),
+            table_graph: Arc::clone(&self.table_graph),
+            component_registry: Arc::clone(&self.component_registry),
+            object_archetypes: Arc::clone(&self.object_archetypes),
             sparse: self.sparse.clone(),
+            blueprint_runtimes: self.blueprint_runtimes.clone(),
             hierarchy: self.hierarchy.clone(),
-            schemas: self.schemas.clone(),
+            schemas: Arc::clone(&self.schemas),
+            shared_static_physics: Arc::clone(self.physics.shared_static()),
+            dynamic_physics: self.physics.snapshot_dynamic_state(),
             entity_count: self.entity_count,
         }
     }
@@ -893,7 +2258,10 @@ impl World {
             return None;
         }
         let meta = *self.entity_meta.get(entity.index() as usize)?;
-        if meta.alive && meta.generation == entity.generation() {
+        if meta.alive
+            && meta.generation == entity.generation()
+            && meta.domain_partition == entity.partition()
+        {
             Some(meta)
         } else {
             None
@@ -906,28 +2274,91 @@ impl World {
             [meta.row_idx as usize]
     }
 
-    fn get_or_create_archetype(&mut self, mask: ComponentMask) -> u32 {
-        if let Some(&id) = self.archetype_by_mask.get(&mask) {
-            return id;
+    pub(crate) fn get_or_create_table_by_signature(&mut self, sig: &[ComponentId]) -> EcsTableId {
+        let mut canonical_sig = TableSignature::from_slice(sig);
+        canonical_sig.sort_unstable();
+        canonical_sig.dedup();
+
+        // Fast path for pure low-64 component masks
+        let all_low = canonical_sig.iter().all(|c| c.0 < 64);
+        if all_low {
+            let mut mask = 0u64;
+            for &c in &canonical_sig {
+                mask |= 1u64 << c.0;
+            }
+            if let Some(&id) = self.low_mask_table.get(&mask) {
+                return EcsTableId(id);
+            }
         }
-        let id = self.archetypes.len() as u32;
-        self.archetypes.push(ArchetypeStore::new(id, mask));
-        self.archetype_by_mask.insert(mask, id);
-        id
+
+        if let Some(&tid) = self.signature_to_table.get(&canonical_sig) {
+            return tid;
+        }
+
+        let new_id = EcsTableId(self.archetypes.len() as u32);
+        let store =
+            ArchetypeStore::from_signature(new_id, canonical_sig.clone(), &self.component_registry);
+        if all_low {
+            self.low_mask_table.insert(store.component_mask, new_id.0);
+        }
+        self.archetypes.push(store);
+        Arc::make_mut(&mut self.signature_to_table).insert(canonical_sig, new_id);
+        new_id
     }
 
-    fn migrate_entity(&mut self, entity: EntityId, new_mask: ComponentMask) -> WorldResult<()> {
+    fn resolve_add_component(&mut self, src: EcsTableId, cid: ComponentId) -> EcsTableId {
+        if let Some(&dst) = self.table_graph.add_edges.get(&(src, cid)) {
+            return dst;
+        }
+        let mut next_sig = self.archetypes[src.0 as usize].signature.clone();
+        if let Err(pos) = next_sig.binary_search(&cid) {
+            next_sig.insert(pos, cid);
+        }
+        let dst = self.get_or_create_table_by_signature(&next_sig);
+        let graph = Arc::make_mut(&mut self.table_graph);
+        graph.add_edges.insert((src, cid), dst);
+        graph.remove_edges.insert((dst, cid), src);
+        dst
+    }
+
+    fn resolve_remove_component(&mut self, src: EcsTableId, cid: ComponentId) -> EcsTableId {
+        if let Some(&dst) = self.table_graph.remove_edges.get(&(src, cid)) {
+            return dst;
+        }
+        let mut next_sig = self.archetypes[src.0 as usize].signature.clone();
+        if let Ok(pos) = next_sig.binary_search(&cid) {
+            next_sig.remove(pos);
+        }
+        let dst = self.get_or_create_table_by_signature(&next_sig);
+        let graph = Arc::make_mut(&mut self.table_graph);
+        graph.remove_edges.insert((src, cid), dst);
+        graph.add_edges.insert((dst, cid), src);
+        dst
+    }
+
+    #[allow(dead_code)]
+    fn get_or_create_archetype(&mut self, mask: ComponentMask) -> u32 {
+        if let Some(&id) = self.low_mask_table.get(&mask) {
+            return id;
+        }
+        let sig = signature_from_mask(mask);
+        self.get_or_create_table_by_signature(&sig).0
+    }
+
+    fn migrate_entity_to_table(&mut self, entity: EntityId, dst_table: EcsTableId) -> WorldResult<()> {
         let meta = self
             .live_meta(entity)
             .ok_or(WorldError::EntityNotFound(entity))?;
         let old_arch_id = meta.archetype_id;
-        if self.archetypes[old_arch_id as usize].component_mask == new_mask {
+        let new_arch_id = dst_table.0;
+        if old_arch_id == new_arch_id {
             return Ok(());
         }
 
-        let new_arch_id = self.get_or_create_archetype(new_mask);
         let canonical = self.canonical_id_for_meta(meta);
-        let (new_chunk, new_row) = self.archetypes[new_arch_id as usize].push_empty_row(canonical);
+        let tick = self.tick;
+        let (new_chunk, new_row) = self.archetypes[new_arch_id as usize]
+            .push_empty_row_with_registry(canonical, &self.component_registry, tick);
 
         if old_arch_id < new_arch_id {
             let (left, right) = self.archetypes.split_at_mut(new_arch_id as usize);
@@ -937,6 +2368,7 @@ impl World {
                 &left[old_arch_id as usize],
                 meta.chunk_idx,
                 meta.row_idx,
+                tick,
             );
         } else {
             let (left, right) = self.archetypes.split_at_mut(old_arch_id as usize);
@@ -946,42 +2378,48 @@ impl World {
                 &right[0],
                 meta.chunk_idx,
                 meta.row_idx,
+                tick,
             );
         }
 
-        let moved = self.archetypes[old_arch_id as usize].swap_remove(meta.chunk_idx, meta.row_idx);
+        let moved = self.archetypes[old_arch_id as usize].swap_remove_at_tick(
+            meta.chunk_idx,
+            meta.row_idx,
+            tick,
+        );
         if let Some(moved_id) = moved {
-            self.entity_meta[moved_id.index() as usize].row_idx = meta.row_idx;
+            if let Some(m_slot) = self.entity_meta.get_mut(moved_id.index() as usize) {
+                m_slot.row_idx = meta.row_idx;
+            }
         }
 
-        let slot = &mut self.entity_meta[entity.index() as usize];
+        let slot = self.entity_meta.get_mut(entity.index() as usize).unwrap();
         slot.archetype_id = new_arch_id;
         slot.chunk_idx = new_chunk;
         slot.row_idx = new_row;
         Ok(())
     }
 
-    fn set_copy_component<T: Copy + 'static>(
+    fn set_copy_by_id<T: Copy + 'static>(
         &mut self,
         entity: EntityId,
-        bit_index: u8,
-        mask_bit: ComponentMask,
+        cid: ComponentId,
         value: T,
     ) -> WorldResult<()> {
         let meta = self
             .live_meta(entity)
             .ok_or(WorldError::EntityNotFound(entity))?;
-        let old_mask = self.archetypes[meta.archetype_id as usize].component_mask;
-        let new_mask = old_mask | mask_bit;
-        if old_mask != new_mask {
-            self.migrate_entity(entity, new_mask)?;
+        if !self.archetypes[meta.archetype_id as usize].has_component(cid) {
+            let dst_table = self.resolve_add_component(EcsTableId(meta.archetype_id), cid);
+            self.migrate_entity_to_table(entity, dst_table)?;
         }
-        let meta = self.entity_meta[entity.index() as usize];
-        self.archetypes[meta.archetype_id as usize].set_component(
-            bit_index,
+        let meta = *self.entity_meta.get(entity.index() as usize).unwrap();
+        self.archetypes[meta.archetype_id as usize].set_component_by_id(
+            cid,
             meta.chunk_idx,
             meta.row_idx,
             value,
+            self.tick,
         );
         Ok(())
     }
@@ -1003,78 +2441,40 @@ impl World {
         bit_index: u8,
     ) -> Option<&mut T> {
         let meta = self.live_meta(entity)?;
-        self.archetypes[meta.archetype_id as usize].get_component_mut(
-            bit_index,
+        let tick = self.tick;
+        self.archetypes[meta.archetype_id as usize].get_component_mut_by_id(
+            ComponentId(u16::from(bit_index)),
             meta.chunk_idx,
             meta.row_idx,
+            tick,
         )
     }
-
-    fn remove_component_bit(
-        &mut self,
-        entity: EntityId,
-        mask_bit: ComponentMask,
-    ) -> WorldResult<()> {
-        let meta = self
-            .live_meta(entity)
-            .ok_or(WorldError::EntityNotFound(entity))?;
-        let old_mask = self.archetypes[meta.archetype_id as usize].component_mask;
-        let new_mask = old_mask & !mask_bit;
-        if old_mask != new_mask {
-            self.migrate_entity(entity, new_mask)?;
-        }
-        Ok(())
-    }
 }
 
 #[inline]
-fn read_local_mat(
-    entity_meta: &[EntityMeta],
+fn add_lt_hash(acc: &mut [u64; 4], other: [u64; 4]) {
+    acc[0] = acc[0].wrapping_add(other[0]);
+    acc[1] = acc[1].wrapping_add(other[1]);
+    acc[2] = acc[2].wrapping_add(other[2]);
+    acc[3] = acc[3].wrapping_add(other[3]);
+}
+
+#[inline]
+fn read_socket_mat(
+    entity_meta: &EntityMetaTable,
     archetypes: &[ArchetypeStore],
-    entity: EntityId,
+    obj_archs: &ArchetypeRegistry,
+    parent: EntityId,
+    socket: SocketHash,
 ) -> Option<Mat4> {
-    let meta = *entity_meta.get(entity.index() as usize)?;
-    if !meta.alive || meta.generation != entity.generation() {
+    let meta = *entity_meta.get(parent.index() as usize)?;
+    if !meta.alive || meta.generation != parent.generation() {
         return None;
     }
-    archetypes[meta.archetype_id as usize]
-        .get_component::<LocalTransform>(COMP_BIT_LOCAL_TRANSFORM, meta.chunk_idx, meta.row_idx)
-        .map(|l| l.to_matrix())
-}
-
-#[inline]
-fn read_global_mat(
-    entity_meta: &[EntityMeta],
-    archetypes: &[ArchetypeStore],
-    entity: EntityId,
-) -> Option<Mat4> {
-    let meta = *entity_meta.get(entity.index() as usize)?;
-    if !meta.alive || meta.generation != entity.generation() {
-        return None;
-    }
-    archetypes[meta.archetype_id as usize]
-        .get_component::<GlobalTransform>(COMP_BIT_GLOBAL_TRANSFORM, meta.chunk_idx, meta.row_idx)
-        .map(|g| g.matrix)
-}
-
-#[inline]
-fn write_global_mat(
-    entity_meta: &[EntityMeta],
-    archetypes: &mut [ArchetypeStore],
-    entity: EntityId,
-    matrix: Mat4,
-) {
-    let Some(&meta) = entity_meta.get(entity.index() as usize) else {
-        return;
-    };
-    if !meta.alive || meta.generation != entity.generation() {
-        return;
-    }
-    if let Some(g) = archetypes[meta.archetype_id as usize].get_component_mut::<GlobalTransform>(
-        COMP_BIT_GLOBAL_TRANSFORM,
+    let inst = archetypes[meta.archetype_id as usize].get_component::<ArchetypeInstance>(
+        COMP_BIT_ARCHETYPE_INSTANCE,
         meta.chunk_idx,
         meta.row_idx,
-    ) {
-        g.matrix = matrix;
-    }
+    )?;
+    obj_archs.get(inst.archetype_id)?.socket_matrix(socket)
 }

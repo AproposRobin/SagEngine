@@ -8,7 +8,11 @@ description = "Custom AI-first Archetypal SoA ECS, CoW Snapshot Ring, Depth-Buck
 
 [dependencies]
 sag-kernel = { workspace = true }
+sag-sdk = { workspace = true }
+bytemuck = { workspace = true }
+crc32fast = { workspace = true }
 glam = { workspace = true }
+parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ron = { workspace = true }
@@ -17,3 +21,7 @@ smallvec = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+sag-blueprints = { workspace = true }
+sag-config = { workspace = true }

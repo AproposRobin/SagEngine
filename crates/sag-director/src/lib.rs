@@ -987,4 +987,55 @@ mod tests {
         assert!(snippet.contains("127.0.0.1:41234"));
         assert!(snippet.contains("sag --project . state"));
     }
+
+    #[test]
+    fn arena_proving_ground_legacy_gen0_reviser_and_ledger_upgrade_matches_exit_gate() {
+        let sample_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("samples")
+            .join("arena_proving_ground");
+        let mut rt = ProjectRuntime::load_project(&sample_root).expect("load arena_proving_ground");
+
+        let exit_gate = EntityId::new_canonical(15, 1, 0);
+        assert!(rt.world.is_alive(exit_gate));
+
+        // Companion `rev_0001.ron` (`Entity(15)`) and `ledger.jsonl` (`entity_id: 15`) must upgrade to `gen == 1`!
+        let rev = rt.revisers.get("rev_0001").expect("rev_0001 loaded");
+        assert_eq!(rev.target, ReviserTarget::Entity(exit_gate.raw()));
+        let batch_2 = rt.ledger.iter().find(|e| e.batch_id == 2).expect("batch 2 loaded");
+        assert_eq!(batch_2.affected_entities[0].entity_id, exit_gate.raw());
+
+        // Highlight glow must detect `UnreviewedModified` on `ExitGate`
+        let hl = compute_entity_highlight(
+            exit_gate.raw(),
+            rt.world.flags(exit_gate),
+            None,
+            &rt.ledger,
+            &LayerVisibility::default(),
+        );
+        assert_eq!(hl, HIGHLIGHT_UNREVIEWED_MODIFIED);
+
+        // Selecting either legacy `15` or upgraded `exit_gate.raw()` resolves `ExitGate` in Director UI
+        let snap_legacy_sel =
+            DirectorViewSnapshot::from_runtime(&rt, Some(15), 60.0, RenderStats::default(), false);
+        assert_eq!(
+            snap_legacy_sel.selected_entity.as_ref().map(|e| e.entity_id),
+            Some(exit_gate.raw())
+        );
+
+        // `query_world` prioritizes `ExitGate` as the first entity in `vol/north_exit` via `rev_0001`
+        let q = rt.query_world(Some("vol/north_exit"), 512, false);
+        let first_id = q["entities"][0]["id"].as_u64().unwrap();
+        assert_eq!(first_id, exit_gate.raw());
+
+        // `acknowledge_batch(2)` clears `FLAG_UNREVIEWED` on `ExitGate` (detach `project_root` so sample files on disk stay untouched!)
+        rt.project_root = std::path::PathBuf::new();
+        let _ = rt.world.set_flag(exit_gate, FLAG_UNREVIEWED).unwrap();
+        assert!(rt.world.is_unreviewed(exit_gate));
+        rt.acknowledge_batch(2).expect("acknowledge batch 2");
+        assert!(!rt.world.is_unreviewed(exit_gate));
+    }
 }

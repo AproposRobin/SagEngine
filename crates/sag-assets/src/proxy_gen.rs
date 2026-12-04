@@ -75,6 +75,7 @@ fn triplanar_uv(pos: Vec3, normal: Vec3, grid_scale_m: f32) -> [f32; 2] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_flat_tri(
     vertices: &mut Vec<ProxyVertex>,
     indices: &mut Vec<u32>,
@@ -106,6 +107,7 @@ fn push_flat_tri(
     indices.extend_from_slice(&[base, base + 1, base + 2]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_flat_quad(
     vertices: &mut Vec<ProxyVertex>,
     indices: &mut Vec<u32>,

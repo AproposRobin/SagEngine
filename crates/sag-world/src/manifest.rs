@@ -1,12 +1,14 @@
+use crate::cell::WorldPos;
 use crate::components::{
     DashState, GlobalTransform, Health, LocalTransform, PhysicsBody, PlayerControlled,
     SemanticMeta, Velocity,
 };
-use crate::entity::EntityId;
-use crate::error::WorldResult;
+use crate::entity::{EntityId, SocketHash};
+use crate::error::{WorldError, WorldResult};
 use crate::sparse::Relation;
 use crate::world::World;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Deterministic serialized representation of one entity inside a RON level manifest.
@@ -15,10 +17,14 @@ pub struct EntityRecord {
     pub id: EntityId,
     #[serde(default)]
     pub parent: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_socket: Option<SocketHash>,
     #[serde(default)]
     pub local_transform: Option<LocalTransform>,
     #[serde(default)]
     pub global_transform: Option<GlobalTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_pos: Option<WorldPos>,
     #[serde(default)]
     pub velocity: Option<Velocity>,
     #[serde(default)]
@@ -31,6 +37,8 @@ pub struct EntityRecord {
     pub physics_body: Option<PhysicsBody>,
     #[serde(default)]
     pub semantic_meta: Option<SemanticMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags_u16: Option<u16>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -50,7 +58,7 @@ pub struct LevelManifest {
 impl Default for LevelManifest {
     fn default() -> Self {
         Self {
-            format_version: 1,
+            format_version: 2,
             tick: 0,
             entities: Vec::new(),
         }
@@ -77,24 +85,31 @@ pub fn export_manifest(world: &World) -> LevelManifest {
             .cloned()
             .collect();
 
+        let saved_flags = world
+            .entity_meta(id)
+            .and_then(|m| (m.flags_u16 != 0).then_some(m.flags_u16));
+
         entities.push(EntityRecord {
             id,
             parent: world.parent_of(id),
+            parent_socket: world.hierarchy().socket_of(id),
             local_transform: world.get_local_transform(id).copied(),
             global_transform: world.get_global_transform(id).copied(),
+            world_pos: world.get_world_pos(id).copied(),
             velocity: world.get_velocity(id).copied(),
             health: world.get_health(id).copied(),
             dash_state: world.get_dash_state(id).copied(),
             player_controlled: world.get_player_controlled(id).copied(),
             physics_body: world.get_physics_body(id).copied(),
             semantic_meta: world.get_semantic_meta(id).cloned(),
+            flags_u16: saved_flags,
             tags,
             relations,
         });
     }
 
     LevelManifest {
-        format_version: 1,
+        format_version: 2,
         tick: world.tick(),
         entities,
     }
@@ -102,55 +117,127 @@ pub fn export_manifest(world: &World) -> LevelManifest {
 
 /// Reconstruct an exact [`World`] from a [`LevelManifest`], preserving entity IDs, flags,
 /// components, hierarchy links, tags, relations, and tick.
+///
+/// Automatically upgrades legacy `format_version <= 1` and `generation == 0` manifests (such as
+/// `arena_01.ron`) to immutable v2.0 `NonZero` generation handles (`>= 1`) while remapping
+/// `parent` and `relations` references deterministically (`TDD-004` §3.1 / `OQ-004-07`).
 pub fn import_manifest(manifest: &LevelManifest) -> WorldResult<World> {
     let mut world = World::new();
     world.set_tick(manifest.tick);
 
-    // First pass: spawn all entities with exact EntityIds and attach components & tags.
-    let mut sorted_records = manifest.entities.clone();
-    sorted_records.sort_by_key(|r| r.id);
+    let is_legacy_v1 = manifest.format_version <= 1;
+    let mut id_remap: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    let mut upgraded_records: Vec<(EntityId, u16, &EntityRecord)> =
+        Vec::with_capacity(manifest.entities.len());
 
-    for rec in &sorted_records {
-        world.spawn_with_id(rec.id)?;
+    for rec in &manifest.entities {
+        if rec.id.is_invalid() {
+            return Err(WorldError::InvalidOperation(
+                "cannot import EntityId::INVALID from manifest".into(),
+            ));
+        }
+        let raw = rec.id.raw();
+        let index = rec.id.index();
+        let gen = rec.id.generation().max(1);
+        let (part, merged_flags) = if is_legacy_v1 {
+            let legacy_part = ((raw >> 56) & 0x0F) as u8;
+            let legacy_flags = ((raw >> 60) & 0x0F) as u16;
+            (legacy_part, rec.flags_u16.unwrap_or(0) | legacy_flags)
+        } else {
+            (rec.id.partition(), rec.flags_u16.unwrap_or(0))
+        };
+        let upgraded_id = EntityId::new_canonical(index, gen, part);
+        id_remap.insert(rec.id, upgraded_id);
+        if is_legacy_v1 {
+            id_remap.insert(EntityId(raw & !(0x0Fu64 << 60)), upgraded_id);
+        }
+        upgraded_records.push((upgraded_id, merged_flags, rec));
+    }
+
+    upgraded_records.sort_by_key(|&(id, _, _)| id);
+
+    let remap_ref = |old_ref: EntityId| -> EntityId {
+        if let Some(&mapped) = id_remap.get(&old_ref) {
+            return mapped;
+        }
+        if is_legacy_v1 {
+            let stripped = EntityId(old_ref.raw() & !(0x0Fu64 << 60));
+            if let Some(&mapped) = id_remap.get(&stripped) {
+                return mapped;
+            }
+        }
+        if old_ref.is_invalid() {
+            EntityId::INVALID
+        } else {
+            let part = if is_legacy_v1 {
+                ((old_ref.raw() >> 56) & 0x0F) as u8
+            } else {
+                old_ref.partition()
+            };
+            EntityId::new_canonical(old_ref.index(), old_ref.generation().max(1), part)
+        }
+    };
+
+    for &(eid, merged_flags, rec) in &upgraded_records {
+        world.spawn_with_id(eid)?;
+        if merged_flags != 0 {
+            world.set_flags_u16(eid, merged_flags)?;
+        }
 
         if let Some(lt) = rec.local_transform {
-            world.set_local_transform(rec.id, lt)?;
+            world.set_local_transform(eid, lt)?;
         }
         if let Some(gt) = rec.global_transform {
-            world.set_global_transform(rec.id, gt)?;
+            world.set_global_transform(eid, gt)?;
+        }
+        if let Some(wp) = rec.world_pos {
+            world.set_world_pos(eid, wp)?;
         }
         if let Some(v) = rec.velocity {
-            world.set_velocity(rec.id, v)?;
+            world.set_velocity(eid, v)?;
         }
         if let Some(h) = rec.health {
-            world.set_health(rec.id, h)?;
+            world.set_health(eid, h)?;
         }
         if let Some(d) = rec.dash_state {
-            world.set_dash_state(rec.id, d)?;
+            world.set_dash_state(eid, d)?;
         }
         if let Some(pc) = rec.player_controlled {
-            world.set_player_controlled(rec.id, pc)?;
+            world.set_player_controlled(eid, pc)?;
         }
         if let Some(pb) = rec.physics_body {
-            world.set_physics_body(rec.id, pb)?;
+            world.set_physics_body(eid, pb)?;
         }
         if let Some(ref sm) = rec.semantic_meta {
-            world.set_semantic_meta(rec.id, sm.clone())?;
+            world.set_semantic_meta(eid, sm.clone())?;
         }
         for tag in &rec.tags {
-            world.add_tag(rec.id, tag.clone())?;
+            world.add_tag(eid, tag.clone())?;
         }
     }
 
-    // Second pass: restore parent-child hierarchy and directed relations now that all entities exist.
-    for rec in &sorted_records {
+    // Batched hierarchy reconstruction (`O(K log K)` instead of `O(K²)`!)
+    world.begin_hierarchy_batch();
+    let mut attach_res: WorldResult<()> = Ok(());
+    for &(eid, _, rec) in &upgraded_records {
         if let Some(parent) = rec.parent {
-            world.set_parent(rec.id, parent)?;
+            let new_parent = remap_ref(parent);
+            let sock = rec.parent_socket.unwrap_or(SocketHash::NONE);
+            if let Err(e) = world.set_parent_with_socket(eid, new_parent, sock) {
+                attach_res = Err(e);
+                break;
+            }
         }
         for rel in &rec.relations {
-            world.add_relation(rec.id, rel.kind.clone(), rel.target)?;
+            let new_target = remap_ref(rel.target);
+            if let Err(e) = world.add_relation(eid, rel.kind.clone(), new_target) {
+                attach_res = Err(e);
+                break;
+            }
         }
     }
+    world.end_hierarchy_batch();
+    attach_res?;
 
     Ok(world)
 }
@@ -172,7 +259,7 @@ pub fn deserialize_level_ron(ron_str: &str) -> WorldResult<World> {
     import_manifest(&manifest)
 }
 
-/// Save `world` to disk as a deterministic RON level manifest.
+/// Save `world` to disk atomically (write temp + rename) as a deterministic RON level manifest.
 pub fn save_level_ron(world: &World, path: impl AsRef<Path>) -> WorldResult<()> {
     let path_ref = path.as_ref();
     if let Some(parent) = path_ref.parent() {
@@ -181,7 +268,16 @@ pub fn save_level_ron(world: &World, path: impl AsRef<Path>) -> WorldResult<()> 
         }
     }
     let ron_text = serialize_level_ron(world)?;
-    std::fs::write(path_ref, ron_text)?;
+    let file_name = path_ref
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("level.ron");
+    let tmp_path = path_ref.with_file_name(format!(".{file_name}.sag_tmp"));
+    std::fs::write(&tmp_path, ron_text)?;
+    if std::fs::rename(&tmp_path, path_ref).is_err() {
+        let _ = std::fs::remove_file(path_ref);
+        std::fs::rename(&tmp_path, path_ref)?;
+    }
     Ok(())
 }
 
