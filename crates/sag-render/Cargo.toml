@@ -1,0 +1,19 @@
+[package]
+name = "sag-render"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+sag-kernel.workspace = true
+sag-assets.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true

@@ -1,0 +1,3285 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TDD Forge — Technical Design Document Creator</title>
+
+  <!-- Google Fonts: Inter & JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+          colors: {
+            surface: {
+              950: '#09090b',
+              900: '#0f1014',
+              850: '#14151b',
+              800: '#191b23',
+              700: '#272a36',
+            },
+          },
+        },
+      },
+    };
+  </script>
+
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Marked.js for Markdown Rendering -->
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <!-- Mermaid.js for Architecture Diagrams -->
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #09090b;
+      color: #e4e4e7;
+    }
+
+    ::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #272a36;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3f4456;
+    }
+
+    /* Rendered Markdown Typography (Preview Pane) */
+    .tdd-prose {
+      color: #d4d4d8;
+      line-height: 1.72;
+      font-size: 0.9375rem;
+    }
+    .tdd-prose h1, .tdd-prose h2, .tdd-prose h3, .tdd-prose h4 {
+      color: #f4f4f5;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      margin-top: 1.4rem;
+      margin-bottom: 0.6rem;
+    }
+    .tdd-prose h1 { font-size: 1.45rem; }
+    .tdd-prose h2 { font-size: 1.18rem; }
+    .tdd-prose h3 { font-size: 1.02rem; color: #e4e4e7; }
+    .tdd-prose h4 { font-size: 0.92rem; color: #a1a1aa; }
+    .tdd-prose p {
+      margin-bottom: 0.85rem;
+    }
+    .tdd-prose p:last-child {
+      margin-bottom: 0;
+    }
+    .tdd-prose ul, .tdd-prose ol {
+      margin: 0.5rem 0 1rem 1.35rem;
+    }
+    .tdd-prose ul { list-style-type: disc; }
+    .tdd-prose ol { list-style-type: decimal; }
+    .tdd-prose li {
+      margin-bottom: 0.35rem;
+    }
+    .tdd-prose li > input[type="checkbox"] {
+      margin-right: 0.5rem;
+      accent-color: #6366f1;
+    }
+    .tdd-prose a {
+      color: #38bdf8;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .tdd-prose strong {
+      color: #f4f4f5;
+      font-weight: 600;
+    }
+    .tdd-prose hr {
+      border-color: #272a36;
+      margin: 1.5rem 0;
+    }
+    .tdd-prose blockquote {
+      border-left: 3px solid #6366f1;
+      background: rgba(99, 102, 241, 0.08);
+      padding: 0.75rem 1rem;
+      border-radius: 0 0.5rem 0.5rem 0;
+      margin: 1rem 0;
+      color: #e4e4e7;
+    }
+    .tdd-prose code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.84em;
+      background: #1b1d26;
+      border: 1px solid #2e3242;
+      color: #67e8f9;
+      padding: 0.12rem 0.38rem;
+      border-radius: 0.375rem;
+    }
+    .tdd-prose pre {
+      background: #0c0d12;
+      border: 1px solid #272a36;
+      border-radius: 0.625rem;
+      padding: 0.9rem 1.05rem;
+      overflow-x: auto;
+      margin: 1rem 0;
+    }
+    .tdd-prose pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: #e4e4e7;
+      font-size: 0.825rem;
+      line-height: 1.6;
+    }
+    .tdd-prose img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 0.5rem;
+      margin: 0.85rem 0;
+    }
+    .tdd-prose .table-scroll-wrap {
+      width: 100%;
+      overflow-x: auto;
+      margin: 1rem 0;
+      border: 1px solid #272a36;
+      border-radius: 0.5rem;
+    }
+    .tdd-prose .table-scroll-wrap table {
+      margin: 0;
+      border: none;
+      border-radius: 0;
+    }
+    .tdd-prose table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1rem 0;
+      font-size: 0.875rem;
+      border: 1px solid #272a36;
+      border-radius: 0.5rem;
+    }
+    .tdd-prose thead {
+      background: #151720;
+    }
+    .tdd-prose th {
+      text-align: left;
+      font-weight: 600;
+      color: #f4f4f5;
+      padding: 0.65rem 0.85rem;
+      border-bottom: 1px solid #272a36;
+      overflow-wrap: break-word;
+    }
+    .tdd-prose td {
+      padding: 0.6rem 0.85rem;
+      border-bottom: 1px solid #222530;
+      color: #d4d4d8;
+      vertical-align: top;
+      overflow-wrap: break-word;
+    }
+    .tdd-prose tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .tdd-prose tbody tr:nth-child(even) {
+      background: rgba(255, 255, 255, 0.015);
+    }
+
+    /* Mermaid Container */
+    .mermaid-wrapper {
+      background: #0c0d12;
+      border: 1px solid #272a36;
+      border-radius: 0.625rem;
+      padding: 1.15rem;
+      margin: 1rem 0;
+      overflow-x: auto;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 76px;
+    }
+    .mermaid-wrapper svg {
+      max-width: 100%;
+      height: auto;
+    }
+
+    /* Publication-Ready Light-Mode Print / PDF Stylesheet */
+    @media print {
+      @page {
+        margin: 14mm 12mm;
+        size: auto;
+      }
+
+      * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+
+      html, body {
+        display: block !important;
+        width: auto !important;
+        height: auto !important;
+        min-height: 0 !important;
+        overflow: visible !important;
+        background: #ffffff !important;
+        color: #0f172a !important;
+      }
+
+      .no-print,
+      #sidebar,
+      #sidebar-backdrop,
+      #topbar,
+      #editor-pane,
+      #empty-state-view,
+      #toast-container,
+      #new-tdd-modal,
+      #confirm-modal,
+      #section-modal {
+        display: none !important;
+      }
+
+      #app-shell,
+      #workspace-main,
+      #active-workspace {
+        display: block !important;
+        width: 100% !important;
+        height: auto !important;
+        min-height: 0 !important;
+        overflow: visible !important;
+        position: static !important;
+      }
+
+      #preview-pane {
+        display: block !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        height: auto !important;
+        min-height: 0 !important;
+        overflow: visible !important;
+        background: #ffffff !important;
+        padding: 0 !important;
+        border: none !important;
+      }
+
+      #preview-document {
+        width: 100% !important;
+        max-width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+        border: none !important;
+        box-shadow: none !important;
+        color: #0f172a !important;
+      }
+
+      #preview-document header {
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+
+      .print-card {
+        background: #f8fafc !important;
+        border: 1px solid #cbd5e1 !important;
+        color: #0f172a !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+
+      .print-heading {
+        color: #0f172a !important;
+        border-color: #cbd5e1 !important;
+        break-after: avoid !important;
+        page-break-after: avoid !important;
+      }
+
+      .print-muted {
+        color: #475569 !important;
+      }
+
+      .print-badge {
+        background: #f1f5f9 !important;
+        color: #1e293b !important;
+        border: 1px solid #cbd5e1 !important;
+      }
+
+      .preview-section {
+        display: block !important;
+        page-break-inside: auto !important;
+        break-inside: auto !important;
+        margin-bottom: 18pt !important;
+      }
+
+      .tdd-prose {
+        color: #1e293b !important;
+        font-size: 9.75pt !important;
+        line-height: 1.55 !important;
+      }
+      .tdd-prose h1, .tdd-prose h2, .tdd-prose h3, .tdd-prose h4, .tdd-prose strong {
+        color: #0f172a !important;
+      }
+      .tdd-prose h1, .tdd-prose h2, .tdd-prose h3, .tdd-prose h4 {
+        break-after: avoid !important;
+        page-break-after: avoid !important;
+      }
+      .tdd-prose p, .tdd-prose li {
+        orphans: 3;
+        widows: 3;
+      }
+      .tdd-prose a {
+        color: #2563eb !important;
+      }
+      .tdd-prose blockquote {
+        background: #f8fafc !important;
+        border-left: 3px solid #4f46e5 !important;
+        color: #1e293b !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .tdd-prose code {
+        background: #f1f5f9 !important;
+        border: 1px solid #e2e8f0 !important;
+        color: #0f172a !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
+      }
+      .tdd-prose pre {
+        background: #f8fafc !important;
+        border: 1px solid #cbd5e1 !important;
+        overflow: visible !important;
+        white-space: pre-wrap !important;
+        word-break: break-word !important;
+        padding: 7pt 9pt !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .tdd-prose pre code {
+        color: #0f172a !important;
+        background: transparent !important;
+        border: none !important;
+        font-size: 7.8pt !important;
+        line-height: 1.45 !important;
+        white-space: pre-wrap !important;
+        overflow-wrap: anywhere !important;
+      }
+
+      /* Multi-page, zero-cutoff table printing */
+      .tdd-prose .table-scroll-wrap {
+        width: 100% !important;
+        max-width: 100% !important;
+        overflow: visible !important;
+        border: none !important;
+        border-radius: 0 !important;
+        margin: 8pt 0 12pt !important;
+      }
+      .tdd-prose table {
+        width: 100% !important;
+        max-width: 100% !important;
+        table-layout: auto !important;
+        border-collapse: collapse !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 0 !important;
+        overflow: visible !important;
+        font-size: 8.2pt !important;
+        line-height: 1.38 !important;
+        page-break-inside: auto !important;
+        break-inside: auto !important;
+      }
+      .tdd-prose thead {
+        display: table-header-group !important;
+        background: #f1f5f9 !important;
+      }
+      .tdd-prose tbody {
+        display: table-row-group !important;
+      }
+      .tdd-prose tr {
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .tdd-prose th,
+      .tdd-prose td {
+        padding: 4.5pt 6pt !important;
+        border: 1px solid #cbd5e1 !important;
+        overflow-wrap: anywhere !important;
+        word-wrap: break-word !important;
+        word-break: break-word !important;
+        vertical-align: top !important;
+      }
+      .tdd-prose th {
+        color: #0f172a !important;
+        background: #f1f5f9 !important;
+        font-weight: 600 !important;
+      }
+      .tdd-prose td {
+        color: #1e293b !important;
+      }
+      .tdd-prose tbody tr:nth-child(even) {
+        background: #f8fafc !important;
+      }
+      .tdd-prose td code,
+      .tdd-prose th code {
+        white-space: pre-wrap !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
+        font-size: 7.4pt !important;
+        padding: 0.06rem 0.24rem !important;
+      }
+
+      /* Embedded images & vector Mermaid diagrams */
+      .tdd-prose img {
+        max-width: 100% !important;
+        height: auto !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .mermaid-wrapper {
+        display: block !important;
+        text-align: center !important;
+        background: #ffffff !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 6pt !important;
+        padding: 10pt !important;
+        margin: 10pt 0 !important;
+        overflow: visible !important;
+        min-height: 0 !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .mermaid-wrapper svg {
+        display: block !important;
+        margin: 0 auto !important;
+        max-width: 100% !important;
+        width: auto !important;
+        height: auto !important;
+        max-height: 225mm !important;
+        filter: none !important;
+      }
+
+      /* Multi-Doc Suite PDF Export (Master Cover + Page Breaks) */
+      .print-suite-cover {
+        display: block !important;
+        margin-bottom: 12pt !important;
+      }
+      .print-suite-cover table {
+        width: 100% !important;
+        border-collapse: collapse !important;
+        border: 1px solid #cbd5e1 !important;
+        font-size: 8.4pt !important;
+        line-height: 1.4 !important;
+      }
+      .print-suite-cover thead {
+        display: table-header-group !important;
+        background: #f1f5f9 !important;
+      }
+      .print-suite-cover tr {
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .print-suite-cover th,
+      .print-suite-cover td {
+        padding: 5pt 7pt !important;
+        border: 1px solid #cbd5e1 !important;
+        vertical-align: top !important;
+        text-align: left !important;
+      }
+      .print-suite-cover th {
+        color: #0f172a !important;
+        background: #f1f5f9 !important;
+        font-weight: 600 !important;
+      }
+      .print-suite-cover td {
+        color: #1e293b !important;
+      }
+      .print-suite-cover tbody tr:nth-child(even) {
+        background: #f8fafc !important;
+      }
+      .print-suite-cover a {
+        color: #0f172a !important;
+        text-decoration: none !important;
+      }
+      .print-doc-entry {
+        display: block !important;
+        break-before: page !important;
+        page-break-before: always !important;
+      }
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col bg-surface-950 text-zinc-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
+
+  <!-- Hidden file input for JSON import -->
+  <input type="file" id="json-import-input" accept=".json,application/json" class="hidden" />
+
+  <!-- ========================================================= -->
+  <!-- TOP HEADER BAR                                            -->
+  <!-- ========================================================= -->
+  <header id="topbar" class="no-print h-14 shrink-0 border-b border-zinc-800/90 bg-surface-900/95 backdrop-blur flex items-center justify-between px-3 sm:px-4 gap-2 z-30">
+    <!-- Left: Sidebar Toggle, Brand, Prominent "+ New TDD", Active Doc Pill -->
+    <div class="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
+      <button id="btn-toggle-sidebar" title="Toggle Sidebar" class="p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 transition shrink-0">
+        <i data-lucide="panel-left" class="w-4 h-4"></i>
+      </button>
+
+      <!-- Brand -->
+      <div class="flex items-center gap-2 pr-2 sm:border-r border-zinc-800 shrink-0">
+        <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-cyan-500 flex items-center justify-center shadow-sm shadow-indigo-500/20">
+          <i data-lucide="anvil" class="w-4 h-4 text-white"></i>
+        </div>
+        <span class="font-semibold text-sm tracking-tight text-zinc-100 hidden sm:inline">TDD Forge</span>
+      </div>
+
+      <!-- Prominent "+ New TDD" Button -->
+      <button id="btn-header-new-tdd" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm shadow-indigo-500/25 transition shrink-0">
+        <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+        <span>New TDD</span>
+      </button>
+
+      <!-- Active Document Indicator (hidden in empty state) -->
+      <div id="header-active-doc-info" class="hidden md:flex items-center gap-2 min-w-0 pl-1">
+        <span id="header-doc-code" class="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-zinc-800 text-cyan-300 border border-zinc-700/80 shrink-0">TDD-001</span>
+        <span id="header-doc-title" class="text-xs font-medium text-zinc-300 truncate max-w-[180px] xl:max-w-[260px]"></span>
+      </div>
+    </div>
+
+    <!-- Center: View Mode Switcher (visible when doc is active) -->
+    <div id="header-view-switcher" class="hidden items-center bg-surface-950 border border-zinc-800 rounded-lg p-0.5 shrink-0">
+      <button data-view="split" class="view-mode-btn hidden lg:flex px-2.5 py-1 rounded-md text-xs font-medium transition items-center gap-1.5 text-zinc-400 hover:text-zinc-200">
+        <i data-lucide="columns-2" class="w-3.5 h-3.5"></i>
+        <span>Split</span>
+      </button>
+      <button data-view="editor" class="view-mode-btn px-2.5 py-1 rounded-md text-xs font-medium transition flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200">
+        <i data-lucide="pen-line" class="w-3.5 h-3.5"></i>
+        <span class="hidden sm:inline">Editor</span>
+      </button>
+      <button data-view="preview" class="view-mode-btn px-2.5 py-1 rounded-md text-xs font-medium transition flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200">
+        <i data-lucide="eye" class="w-3.5 h-3.5"></i>
+        <span class="hidden sm:inline">Preview</span>
+      </button>
+    </div>
+
+    <!-- Right: Save Status, Explicit Save, Exports & Workspace Backup -->
+    <div class="flex items-center gap-1.5 shrink-0">
+      <!-- Save Status Pill & Explicit Save Button -->
+      <div id="header-save-controls" class="hidden items-center gap-1.5">
+        <div id="save-status-pill" class="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-950 border border-zinc-800 text-[11px] text-zinc-400">
+          <i data-lucide="check-circle-2" class="w-3.5 h-3.5 text-emerald-500"></i>
+          <span id="save-status-text">Saved</span>
+        </div>
+        <button id="btn-explicit-save" title="Save now (Ctrl+S / Cmd+S)" class="px-2.5 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 border border-zinc-700/80 text-xs font-medium text-zinc-200 flex items-center gap-1.5 transition">
+          <i data-lucide="save" class="w-3.5 h-3.5 text-emerald-400"></i>
+          <span class="hidden sm:inline">Save</span>
+        </button>
+      </div>
+
+      <!-- Active Document Export Actions -->
+      <div id="header-doc-exports" class="hidden items-center gap-1.5">
+        <button id="btn-copy-md" title="Copy Markdown" class="px-2.5 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 border border-zinc-700/80 text-xs font-medium text-zinc-200 flex items-center gap-1.5 transition">
+          <i data-lucide="copy" class="w-3.5 h-3.5 text-cyan-400"></i>
+          <span class="hidden md:inline">Copy MD</span>
+        </button>
+
+        <button id="btn-download-md" title="Download .md" class="p-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 border border-zinc-700/80 text-xs font-medium text-zinc-200 flex items-center gap-1.5 transition">
+          <i data-lucide="download" class="w-3.5 h-3.5 text-indigo-400"></i>
+          <span class="hidden lg:inline">.md</span>
+        </button>
+
+        <button id="btn-print-pdf" title="Print / Save PDF" class="px-2.5 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 border border-zinc-700/80 text-xs font-medium text-zinc-200 flex items-center gap-1.5 transition">
+          <i data-lucide="printer" class="w-3.5 h-3.5 text-amber-400"></i>
+          <span class="hidden sm:inline">PDF</span>
+        </button>
+      </div>
+
+      <!-- Workspace Backup Dropdown -->
+      <div class="relative">
+        <button id="btn-workspace-menu" title="Workspace Backup & Import" class="p-2 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 border border-zinc-700/80 text-zinc-300 transition">
+          <i data-lucide="database" class="w-3.5 h-3.5"></i>
+        </button>
+        <div id="workspace-dropdown" class="hidden absolute right-0 mt-1.5 w-48 rounded-xl bg-surface-800 border border-zinc-700/90 shadow-2xl py-1.5 z-50">
+          <div class="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">Workspace Library</div>
+          <button id="btn-export-all-json" class="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-700/60 flex items-center gap-2 transition">
+            <i data-lucide="upload" class="w-3.5 h-3.5 text-indigo-400"></i>
+            Export All (.json)
+          </button>
+          <button id="btn-export-all-pdf" class="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-700/60 flex items-center gap-2 transition">
+            <i data-lucide="printer" class="w-3.5 h-3.5 text-amber-400"></i>
+            Export All (PDF)
+          </button>
+          <button id="btn-import-json-menu" class="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-700/60 flex items-center gap-2 transition">
+            <i data-lucide="folder-down" class="w-3.5 h-3.5 text-cyan-400"></i>
+            Import Backup (.json)
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ========================================================= -->
+  <!-- MAIN BODY (SIDEBAR + WORKSPACE)                           -->
+  <!-- ========================================================= -->
+  <div id="app-shell" class="flex-1 flex min-h-0 relative overflow-hidden">
+
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="no-print hidden fixed inset-0 bg-black/65 backdrop-blur-xs z-30 lg:hidden"></div>
+
+    <!-- ======================================================= -->
+    <!-- LEFT SIDEBAR (DOCUMENTS & OUTLINE TABS)                 -->
+    <!-- ======================================================= -->
+    <aside id="sidebar" class="no-print w-72 sm:w-80 shrink-0 border-r border-zinc-800/90 bg-surface-900 flex flex-col z-40 fixed lg:static inset-y-14 lg:inset-y-0 left-0 transform -translate-x-full lg:translate-x-0 transition-transform duration-200 ease-out">
+
+      <!-- Prominent Sidebar "+ New TDD" CTA -->
+      <div class="p-3 border-b border-zinc-800/90 bg-surface-950/40">
+        <button id="btn-sidebar-new-tdd" class="w-full py-2 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 shadow-sm shadow-indigo-500/20 transition">
+          <i data-lucide="file-plus-2" class="w-3.5 h-3.5"></i>
+          <span>+ New TDD</span>
+        </button>
+      </div>
+
+      <!-- Sidebar Tabs: Documents | Outline -->
+      <div class="grid grid-cols-2 p-1.5 gap-1 border-b border-zinc-800/90 bg-surface-950/60">
+        <button data-sidebar-tab="documents" class="sidebar-tab-btn py-1.5 px-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="files" class="w-3.5 h-3.5"></i>
+          <span>Documents</span>
+          <span id="tab-doc-count" class="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-zinc-800 text-zinc-300">0</span>
+        </button>
+        <button data-sidebar-tab="outline" class="sidebar-tab-btn py-1.5 px-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition">
+          <i data-lucide="list-tree" class="w-3.5 h-3.5"></i>
+          <span>Outline</span>
+          <span id="tab-uniformity-pct" class="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-zinc-800 text-cyan-300">0%</span>
+        </button>
+      </div>
+
+      <!-- TAB PANEL 1: DOCUMENTS LIBRARY -->
+      <div id="panel-documents" class="flex-1 flex flex-col min-h-0">
+        <!-- Search Filter -->
+        <div class="p-3 border-b border-zinc-800/70">
+          <div class="relative">
+            <i data-lucide="search" class="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+            <input
+              id="doc-search-input"
+              type="text"
+              placeholder="Search title, ID, project..."
+              class="w-full rounded-lg bg-surface-950 border border-zinc-800 pl-8 pr-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500/60 transition"
+            />
+          </div>
+        </div>
+
+        <!-- Saved Documents List -->
+        <div id="doc-list" class="flex-1 overflow-y-auto p-2.5 space-y-1.5">
+          <!-- Populated dynamically -->
+        </div>
+
+        <!-- Sidebar Footer: Workspace Backup / Import -->
+        <div class="p-2.5 border-t border-zinc-800/90 bg-surface-950/50 grid grid-cols-3 gap-1.5">
+          <button id="btn-sidebar-export-all" title="Export all documents as JSON" class="py-1.5 px-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700/80 border border-zinc-700/70 text-[11px] font-medium text-zinc-300 flex items-center justify-center gap-1 transition">
+            <i data-lucide="upload" class="w-3 h-3 text-indigo-400 shrink-0"></i>
+            <span class="truncate">All JSON</span>
+          </button>
+          <button id="btn-sidebar-export-all-pdf" title="Export all documents as combined PDF" class="py-1.5 px-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700/80 border border-zinc-700/70 text-[11px] font-medium text-zinc-300 flex items-center justify-center gap-1 transition">
+            <i data-lucide="printer" class="w-3 h-3 text-amber-400 shrink-0"></i>
+            <span class="truncate">All PDF</span>
+          </button>
+          <button id="btn-sidebar-import" title="Import JSON backup" class="py-1.5 px-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700/80 border border-zinc-700/70 text-[11px] font-medium text-zinc-300 flex items-center justify-center gap-1 transition">
+            <i data-lucide="folder-down" class="w-3 h-3 text-cyan-400 shrink-0"></i>
+            <span class="truncate">Import</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- TAB PANEL 2: ACTIVE TDD OUTLINE -->
+      <div id="panel-outline" class="hidden flex-1 flex-col min-h-0">
+        <!-- Uniformity Score Card -->
+        <div class="p-3.5 border-b border-zinc-800/80 bg-surface-950/40">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+              <i data-lucide="shield-check" class="w-3.5 h-3.5 text-indigo-400"></i>
+              Uniformity Score
+            </span>
+            <span id="uniformity-percent" class="font-mono text-xs font-semibold text-cyan-400">0%</span>
+          </div>
+          <div class="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+            <div id="uniformity-bar" class="h-full bg-gradient-to-r from-indigo-500 to-cyan-400 rounded-full transition-all duration-300" style="width: 0%"></div>
+          </div>
+          <div id="uniformity-detail" class="text-[11px] text-zinc-500 mt-1.5 flex justify-between">
+            <span>No active document</span>
+          </div>
+        </div>
+
+        <!-- Outline Section List -->
+        <div class="flex-1 overflow-y-auto p-3">
+          <div id="section-outline-list" class="space-y-1">
+            <!-- Populated dynamically -->
+          </div>
+          <button id="btn-add-section" class="mt-3 w-full py-2 px-3 rounded-lg border border-dashed border-zinc-700 hover:border-indigo-500/60 hover:bg-indigo-500/5 text-xs font-medium text-zinc-400 hover:text-indigo-300 flex items-center justify-center gap-1.5 transition">
+            <i data-lucide="plus-circle" class="w-3.5 h-3.5"></i>
+            + Add Section
+          </button>
+        </div>
+      </div>
+
+    </aside>
+
+    <!-- ======================================================= -->
+    <!-- MAIN WORKSPACE CONTAINER                                -->
+    <!-- ======================================================= -->
+    <main id="workspace-main" class="flex-1 flex min-w-0 min-h-0 overflow-hidden bg-surface-950">
+
+      <!-- ===================================================== -->
+      <!-- EMPTY STATE SCREEN (Shown when library has 0 TDDs)    -->
+      <!-- ===================================================== -->
+      <section id="empty-state-view" class="hidden flex-1 h-full overflow-y-auto p-6 sm:p-10">
+        <div class="max-w-4xl mx-auto py-6 sm:py-10">
+          <!-- Hero -->
+          <div class="text-center max-w-xl mx-auto mb-10">
+            <div class="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-indigo-500/20 to-cyan-500/20 border border-indigo-500/30 flex items-center justify-center mb-5 shadow-lg shadow-indigo-500/10">
+              <i data-lucide="anvil" class="w-7 h-7 text-indigo-400"></i>
+            </div>
+            <h1 class="text-2xl sm:text-3xl font-bold tracking-tight text-zinc-50 mb-3">
+              Forge Uniform Technical Design Documents
+            </h1>
+            <p class="text-sm text-zinc-400 leading-relaxed mb-6">
+              Your workspace is clean and ready. Create your first TDD from a standardized engineering blueprint, or restore an existing library backup.
+            </p>
+            <div class="flex flex-wrap items-center justify-center gap-3">
+              <button id="btn-empty-new-tdd" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold text-white flex items-center gap-2 shadow-lg shadow-indigo-600/25 transition">
+                <i data-lucide="plus" class="w-4 h-4"></i>
+                <span>+ New TDD</span>
+              </button>
+              <button id="btn-empty-import-json" class="px-4 py-2.5 rounded-xl bg-surface-800 hover:bg-surface-700 border border-zinc-700/90 text-sm font-medium text-zinc-200 flex items-center gap-2 transition">
+                <i data-lucide="folder-down" class="w-4 h-4 text-cyan-400"></i>
+                <span>Import Backup (.json)</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Quick-Start Template Cards -->
+          <div>
+            <div class="flex items-center justify-between mb-3 px-1">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Quick-Start Blueprints</h2>
+              <span class="text-xs text-zinc-500">Click any blueprint to start a new TDD</span>
+            </div>
+            <div id="empty-template-grid" class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              <!-- Populated dynamically from TEMPLATES -->
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================================================== -->
+      <!-- ACTIVE DOCUMENT WORKSPACE (EDITOR + LIVE PREVIEW)     -->
+      <!-- ===================================================== -->
+      <div id="active-workspace" class="hidden flex-1 flex min-w-0 min-h-0 overflow-hidden">
+
+        <!-- STRUCTURED EDITOR PANE -->
+        <section id="editor-pane" class="flex-1 h-full overflow-y-auto border-r border-zinc-800/80 bg-surface-950 p-4 sm:p-6">
+          <div class="max-w-3xl mx-auto space-y-5 pb-20">
+
+            <!-- Structured Metadata Card -->
+            <div class="rounded-xl border border-zinc-800/90 bg-surface-900 overflow-hidden shadow-sm">
+              <div class="px-4 py-3 border-b border-zinc-800/80 bg-surface-850/70 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <i data-lucide="file-badge" class="w-4 h-4 text-indigo-400"></i>
+                  <h3 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">Document Metadata</h3>
+                </div>
+                <span id="meta-last-updated" class="text-[11px] font-mono text-zinc-500">Updated: --</span>
+              </div>
+
+              <div class="p-4 space-y-3.5">
+                <!-- Title + Doc ID -->
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div class="sm:col-span-3">
+                    <label class="block text-[11px] font-medium text-zinc-400 mb-1">Document Title</label>
+                    <input id="meta-title" type="text" placeholder="Enter Technical Design Document title..." class="w-full rounded-lg bg-surface-950 border border-zinc-800 px-3 py-2 text-sm font-semibold text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-indigo-500/70 transition" />
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-medium text-zinc-400 mb-1">Doc ID</label>
+                    <input id="meta-doc-code" type="text" placeholder="TDD-001" class="w-full font-mono rounded-lg bg-surface-950 border border-zinc-800 px-3 py-2 text-sm font-semibold text-cyan-300 placeholder-zinc-600 focus:outline-none focus:border-cyan-500/70 transition" />
+                  </div>
+                </div>
+
+                <!-- Status, Version, Author, Project/Tag -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label class="block text-[11px] font-medium text-zinc-400 mb-1">Status</label>
+                    <select id="meta-status" class="w-full rounded-lg bg-surface-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500/70 transition">
+                      <option value="Draft">Draft</option>
+                      <option value="In Review">In Review</option>
+                      <option value="Approved">Approved</option>
+                      <option value="Deprecated">Deprecated</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-medium text-zinc-400 mb-1">Version</label>
+                    <input id="meta-version" type="text" placeholder="v1.0" class="w-full font-mono rounded-lg bg-surface-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-indigo-500/70 transition" />
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-medium text-zinc-400 mb-1">Author</label>
+                    <input id="meta-author" type="text" placeholder="Author name" class="w-full rounded-lg bg-surface-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-indigo-500/70 transition" />
+                  </div>
+                  <div>
+                    <label class="block text-[11px] font-medium text-zinc-400 mb-1">Project / Module</label>
+                    <input id="meta-project" type="text" placeholder="e.g., Core API" class="w-full rounded-lg bg-surface-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-indigo-500/70 transition" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Section Editor Cards Container -->
+            <div id="editor-sections-container" class="space-y-4">
+              <!-- Populated dynamically -->
+            </div>
+
+          </div>
+        </section>
+
+        <!-- LIVE PREVIEW PANE -->
+        <section id="preview-pane" class="flex-1 h-full overflow-y-auto bg-[#0b0c10] p-4 sm:p-8">
+          <article id="preview-document" class="max-w-3xl mx-auto rounded-2xl border border-zinc-800/80 bg-surface-900/95 p-6 sm:p-10 shadow-2xl mb-16">
+            <!-- Rendered TDD Preview goes here -->
+          </article>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- MODAL: CREATE NEW TDD                                     -->
+  <!-- ========================================================= -->
+  <div id="new-tdd-modal" class="no-print hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
+    <div class="w-full max-w-2xl max-h-[92vh] flex flex-col rounded-2xl border border-zinc-800 bg-surface-900 shadow-2xl overflow-hidden">
+      <!-- Modal Header -->
+      <div class="px-5 py-4 border-b border-zinc-800 flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center">
+            <i data-lucide="file-plus-2" class="w-4 h-4 text-indigo-400"></i>
+          </div>
+          <div>
+            <h2 class="text-sm font-semibold text-zinc-100">Create New Technical Design Document</h2>
+            <p class="text-xs text-zinc-400">Configure metadata and choose a uniform blueprint.</p>
+          </div>
+        </div>
+        <button id="close-new-tdd-modal" class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+
+      <!-- Modal Body -->
+      <div class="p-5 space-y-4 overflow-y-auto">
+        <!-- Title & Doc ID -->
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div class="sm:col-span-3">
+            <label class="block text-xs font-medium text-zinc-300 mb-1.5">
+              Document Title <span class="text-rose-400">*</span>
+            </label>
+            <input
+              id="new-tdd-title"
+              type="text"
+              placeholder="e.g., Distributed Rate Limiter Service"
+              class="w-full rounded-lg bg-surface-950 border border-zinc-700/90 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 transition"
+            />
+            <p id="new-tdd-title-error" class="hidden text-[11px] text-rose-400 mt-1">Please enter a document title.</p>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-zinc-300 mb-1.5">Document ID</label>
+            <input
+              id="new-tdd-code"
+              type="text"
+              placeholder="TDD-001"
+              class="w-full font-mono rounded-lg bg-surface-950 border border-zinc-700/90 px-3 py-2 text-sm text-cyan-300 placeholder-zinc-500 focus:outline-none focus:border-cyan-500 transition"
+            />
+          </div>
+        </div>
+
+        <!-- Author & Project/Module -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-medium text-zinc-300 mb-1.5">Author</label>
+            <input
+              id="new-tdd-author"
+              type="text"
+              placeholder="e.g., Jane Doe"
+              class="w-full rounded-lg bg-surface-950 border border-zinc-700/90 px-3.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 transition"
+            />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-zinc-300 mb-1.5">Project / Module Tag</label>
+            <input
+              id="new-tdd-project"
+              type="text"
+              placeholder="e.g., Payments, Combat System, Auth"
+              class="w-full rounded-lg bg-surface-950 border border-zinc-700/90 px-3.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 transition"
+            />
+          </div>
+        </div>
+
+        <!-- Blueprint Template Selector -->
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-2">Blueprint Template</label>
+          <div id="modal-template-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+      </div>
+
+      <!-- Modal Footer -->
+      <div class="px-5 py-3.5 border-t border-zinc-800 bg-surface-950/60 flex justify-end gap-2 shrink-0">
+        <button id="cancel-new-tdd-modal" class="px-3.5 py-2 rounded-lg text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition">Cancel</button>
+        <button id="confirm-create-tdd" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white shadow-sm shadow-indigo-500/20 transition flex items-center gap-1.5">
+          <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+          Create TDD
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- MODAL: ADD CUSTOM SECTION                                 -->
+  <!-- ========================================================= -->
+  <div id="section-modal" class="no-print hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
+    <div class="w-full max-w-md rounded-2xl border border-zinc-800 bg-surface-900 shadow-2xl overflow-hidden">
+      <div class="px-5 py-4 border-b border-zinc-800 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-zinc-100">Add Custom Section</h2>
+        <button id="close-section-modal" class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <div class="p-5 space-y-3.5">
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Section Title <span class="text-rose-400">*</span></label>
+          <input id="custom-section-title" type="text" placeholder="e.g., Capacity Planning & Cost Model" class="w-full rounded-lg bg-surface-950 border border-zinc-700 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Guiding Prompt (Optional)</label>
+          <input id="custom-section-hint" type="text" placeholder="e.g., Estimate infrastructure spend and scaling thresholds." class="w-full rounded-lg bg-surface-950 border border-zinc-700 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500" />
+        </div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-zinc-800 bg-surface-950/60 flex justify-end gap-2">
+        <button id="cancel-section-modal" class="px-3.5 py-2 rounded-lg text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition">Cancel</button>
+        <button id="confirm-add-section" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition">Add Section</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- MODAL: CONFIRMATION DIALOG (Replaces window.confirm)      -->
+  <!-- ========================================================= -->
+  <div id="confirm-modal" class="no-print hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
+    <div class="w-full max-w-sm rounded-2xl border border-zinc-800 bg-surface-900 shadow-2xl overflow-hidden">
+      <div class="p-5">
+        <div class="flex items-start gap-3">
+          <div class="w-9 h-9 rounded-full bg-rose-500/15 border border-rose-500/30 flex items-center justify-center shrink-0">
+            <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-400"></i>
+          </div>
+          <div>
+            <h3 id="confirm-modal-title" class="text-sm font-semibold text-zinc-100">Confirm Action</h3>
+            <p id="confirm-modal-message" class="text-xs text-zinc-400 mt-1 leading-relaxed"></p>
+          </div>
+        </div>
+      </div>
+      <div class="px-5 py-3 border-t border-zinc-800 bg-surface-950/60 flex justify-end gap-2">
+        <button id="confirm-modal-cancel" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition">Cancel</button>
+        <button id="confirm-modal-ok" class="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- TOAST NOTIFICATIONS CONTAINER                             -->
+  <!-- ========================================================= -->
+  <div id="toast-container" class="no-print fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- ========================================================= -->
+  <!-- APPLICATION LOGIC                                         -->
+  <!-- ========================================================= -->
+  <script>
+    (function () {
+      'use strict';
+
+      /* ---------------------------------------------------------
+         1. STORAGE KEYS & UNIFORM BLUEPRINT TEMPLATES
+         (Zero hardcoded example TDDs — clean prompts only)
+      --------------------------------------------------------- */
+      const STORAGE_DOCS_KEY = 'tdd_forge_library_v2';
+      const STORAGE_ACTIVE_KEY = 'tdd_forge_active_id_v2';
+
+      const TEMPLATES = {
+        standard: {
+          id: 'standard',
+          name: 'Standard Software TDD',
+          badge: '7 Sections',
+          icon: 'layers',
+          description: 'Full-stack blueprint for web, desktop, and product engineering features.',
+          sections: [
+            {
+              title: 'Overview & Goals',
+              hint: 'Summarize the problem statement, proposed solution, and measurable success criteria.',
+              placeholder: 'Describe the core objective and key outcomes this design achieves...',
+            },
+            {
+              title: 'Non-Goals',
+              hint: 'Explicitly state what is out of scope to prevent scope creep during implementation.',
+              placeholder: '- List features, integrations, or edge cases intentionally excluded from this phase...',
+            },
+            {
+              title: 'Architecture & Components',
+              hint: 'Define major modules, responsibilities, and data flow. Use the Mermaid buttons to add diagrams.',
+              placeholder: 'Outline system components, boundaries, and interactions...',
+            },
+            {
+              title: 'Data Models & APIs',
+              hint: 'Specify database schemas, domain types, REST/GraphQL/RPC contracts, and payloads.',
+              placeholder: 'Document tables, interfaces, endpoints, and request/response structures...',
+            },
+            {
+              title: 'Failure Modes & Edge Cases',
+              hint: 'Detail retry policies, partial failures, race conditions, and graceful degradation.',
+              placeholder: 'Identify potential failure scenarios and how the system recovers...',
+            },
+            {
+              title: 'Security & Performance',
+              hint: 'Cover auth/authz, input validation, rate limits, latency targets, and caching.',
+              placeholder: 'Specify threat mitigations, privacy requirements, and performance budgets...',
+            },
+            {
+              title: 'Testing & Rollout Plan',
+              hint: 'Outline unit/integration/load tests, feature flags, phased rollout, and rollback triggers.',
+              placeholder: '- [ ] Unit & integration tests\n- [ ] Staging verification\n- [ ] Phased rollout & monitoring',
+            },
+          ],
+        },
+        game: {
+          id: 'game',
+          name: 'Game & Engine System TDD',
+          badge: '7 Sections',
+          icon: 'gamepad-2',
+          description: 'Engineered for gameplay systems, replication, memory budgets, and frame targets.',
+          sections: [
+            {
+              title: 'Executive Summary & Pillars',
+              hint: 'Summarize the gameplay/engine feature and the core design pillars it must uphold.',
+              placeholder: 'Define the player experience, technical pillars, and target platforms...',
+            },
+            {
+              title: 'System Architecture & Ownership',
+              hint: 'Detail ECS/Actor hierarchy, tick group dependencies, and subsystem boundaries.',
+              placeholder: 'Describe runtime ownership, lifecycle hooks, and module dependencies...',
+            },
+            {
+              title: 'Data Structures & Memory Budget',
+              hint: 'Document runtime memory layouts, pooling strategies, and platform memory ceilings.',
+              placeholder: 'Specify struct layouts, cache locality considerations, and peak memory budgets...',
+            },
+            {
+              title: 'Networking & Replication',
+              hint: 'Specify server authority, client prediction, reconciliation, and bandwidth budgets.',
+              placeholder: 'Detail replicated properties, RPC reliability, and latency compensation...',
+            },
+            {
+              title: 'Performance & Profiling Targets',
+              hint: 'State frame-time budgets (ms) on game/render threads, draw calls, and profiling plans.',
+              placeholder: 'Define target ms budgets per thread and worst-case stress test scenarios...',
+            },
+            {
+              title: 'Tooling & Pipeline Integration',
+              hint: 'Describe editor workflows, DataAssets/ScriptableObjects, validation, and build steps.',
+              placeholder: 'Document authoring tools, asset import rules, and designer workflows...',
+            },
+            {
+              title: 'Edge Cases & Risks',
+              hint: 'Address desyncs, hot-join, physics tunneling, save-game compatibility, and open risks.',
+              placeholder: 'List technical risks, edge cases, and planned mitigations...',
+            },
+          ],
+        },
+        backend: {
+          id: 'backend',
+          name: 'Backend / Distributed Service TDD',
+          badge: '7 Sections',
+          icon: 'server',
+          description: 'Structured for microservices, event pipelines, storage engines, and high-SLA APIs.',
+          sections: [
+            {
+              title: 'Context & Problem Statement',
+              hint: 'Explain the operational or product bottleneck driving this service design and SLA targets.',
+              placeholder: 'Summarize current limitations, target SLOs/SLAs, and key requirements...',
+            },
+            {
+              title: 'System Architecture',
+              hint: 'Map upstream/downstream dependencies, queues, load balancers, and regional topology.',
+              placeholder: 'Describe service topology and insert a Mermaid flowchart or sequence diagram...',
+            },
+            {
+              title: 'API Contracts & Schemas',
+              hint: 'Define HTTP/gRPC endpoints, message schemas, idempotency keys, and versioning rules.',
+              placeholder: 'Specify wire protocols, status codes, and backward-compatibility guarantees...',
+            },
+            {
+              title: 'Storage & Caching Strategy',
+              hint: 'Detail partitioning/sharding keys, indexes, TTLs, consistency models, and cache invalidation.',
+              placeholder: 'Document primary data stores, access patterns, and caching layers...',
+            },
+            {
+              title: 'Scalability & Fault Tolerance',
+              hint: 'Cover horizontal scaling, backpressure, circuit breakers, DLQs, and disaster recovery.',
+              placeholder: 'Explain throughput ceilings, failover behavior, and RTO/RPO targets...',
+            },
+            {
+              title: 'Observability & Alerting',
+              hint: 'List golden-signal metrics, structured logs, trace spans, dashboards, and paging thresholds.',
+              placeholder: 'Define key SLIs, dashboards, and actionable runbook alerts...',
+            },
+            {
+              title: 'Deployment & Migration Plan',
+              hint: 'Describe zero-downtime schema migrations, canary rollouts, shadow traffic, and rollbacks.',
+              placeholder: '- [ ] Backward-compatible schema migration\n- [ ] Canary deployment\n- [ ] Rollback verification',
+            },
+          ],
+        },
+        blank: {
+          id: 'blank',
+          name: 'Blank Uniform TDD',
+          badge: '3 Sections',
+          icon: 'file-text',
+          description: 'Lightweight, minimal structure for quick RFCs, spikes, and focused technical specs.',
+          sections: [
+            {
+              title: 'Overview',
+              hint: 'State the goal, background context, and high-level approach.',
+              placeholder: 'Summarize what you are building and why...',
+            },
+            {
+              title: 'Detailed Design',
+              hint: 'Document architecture, interfaces, data flow, and key implementation choices.',
+              placeholder: 'Write the technical specification, diagrams, and code contracts...',
+            },
+            {
+              title: 'Risks & Open Questions',
+              hint: 'Capture trade-offs, dependencies, and decisions still awaiting review.',
+              placeholder: 'List open questions, trade-offs, and mitigation steps...',
+            },
+          ],
+        },
+      };
+
+      /* Quick-Insert Markdown & Mermaid Snippets */
+      const SNIPPETS = {
+        code: '\n```typescript\n// Define interface or implementation snippet\ninterface ExampleContract {\n  id: string;\n  timestamp: string;\n}\n```\n',
+        table: '\n| Component | Responsibility | Target / Constraint |\n| :--- | :--- | :--- |\n| Service A | Core processing | < 50ms p99 |\n| Store B | Persistent state | 99.95% availability |\n',
+        flowchart: '\n```mermaid\ngraph LR\n  Client[Client] -->|Request| Gateway[API Gateway]\n  Gateway --> Service[Core Service]\n  Service --> Cache[(Cache)]\n  Service --> DB[(Primary Store)]\n```\n',
+        sequence: '\n```mermaid\nsequenceDiagram\n  participant Client\n  participant API\n  participant Store\n  Client->>API: POST /v1/resource\n  API->>Store: Write record\n  Store-->>API: Ack\n  API-->>Client: 201 Created\n```\n',
+        callout: '\n> **Note:** Document critical invariants, assumptions, or compatibility warnings here.\n',
+        checklist: '\n- [ ] Finalize API & schema contracts\n- [ ] Implement unit and integration tests\n- [ ] Configure telemetry and alerts\n- [ ] Complete design review sign-off\n',
+      };
+
+      /* ---------------------------------------------------------
+         2. UTILITY HELPERS
+      --------------------------------------------------------- */
+      function generateId(prefix = 'id') {
+        return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      }
+
+      function generateNextDocCode(docs) {
+        let maxNum = 0;
+        (docs || []).forEach((d) => {
+          const match = String(d.docCode || '').match(/(\d+)$/);
+          if (match) {
+            const n = parseInt(match[1], 10);
+            if (n > maxNum) maxNum = n;
+          }
+        });
+        return `TDD-${String(maxNum + 1).padStart(3, '0')}`;
+      }
+
+      function formatDateShort(isoString) {
+        try {
+          const d = new Date(isoString);
+          return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+        } catch {
+          return '--';
+        }
+      }
+
+      function formatTimeShort(isoString) {
+        try {
+          const d = new Date(isoString);
+          return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+        } catch {
+          return '';
+        }
+      }
+
+      function slugify(text) {
+        return (text || 'document')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/(^-|-$)/g, '');
+      }
+
+      function escapeHtml(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      /* ---------------------------------------------------------
+         3. APPLICATION STATE
+      --------------------------------------------------------- */
+      const state = {
+        docs: [],
+        activeDocId: null,
+        sidebarTab: 'documents', // 'documents' | 'outline'
+        searchQuery: '',
+        viewMode: window.innerWidth >= 1024 ? 'split' : 'editor',
+        sidebarOpen: window.innerWidth >= 1024,
+        selectedTemplateId: 'standard',
+        confirmCallback: null,
+        lastSavedAt: null,
+      };
+
+      /* ---------------------------------------------------------
+         4. PERSISTENCE (Debounced Auto-Save + Explicit Save)
+      --------------------------------------------------------- */
+      function loadState() {
+        try {
+          const rawDocs = localStorage.getItem(STORAGE_DOCS_KEY);
+          const rawActive = localStorage.getItem(STORAGE_ACTIVE_KEY);
+          if (rawDocs) {
+            const parsed = JSON.parse(rawDocs);
+            if (Array.isArray(parsed)) {
+              state.docs = parsed;
+              if (state.docs.length > 0) {
+                state.activeDocId = state.docs.some((d) => d.id === rawActive)
+                  ? rawActive
+                  : state.docs[0].id;
+              } else {
+                state.activeDocId = null;
+              }
+              return;
+            }
+          }
+        } catch (err) {
+          console.warn('Could not load saved TDD library:', err);
+        }
+        // Clean empty state on first visit — no hardcoded sample TDD
+        state.docs = [];
+        state.activeDocId = null;
+      }
+
+      let debounceSaveTimer = null;
+
+      function setSavePillState(mode, timestampIso) {
+        const pill = document.getElementById('save-status-pill');
+        if (!pill) return;
+        if (mode === 'saving') {
+          pill.innerHTML = `<i data-lucide="loader-2" class="w-3.5 h-3.5 text-indigo-400 animate-spin"></i><span id="save-status-text" class="text-zinc-300">Saving...</span>`;
+        } else {
+          const timeStr = timestampIso ? ` ${formatTimeShort(timestampIso)}` : '';
+          pill.innerHTML = `<i data-lucide="check-circle-2" class="w-3.5 h-3.5 text-emerald-500"></i><span id="save-status-text">Saved${escapeHtml(timeStr)}</span>`;
+        }
+        lucide.createIcons({ nodes: [pill] });
+      }
+
+      function persistNow(showToastMsg = false) {
+        clearTimeout(debounceSaveTimer);
+        try {
+          localStorage.setItem(STORAGE_DOCS_KEY, JSON.stringify(state.docs));
+          localStorage.setItem(STORAGE_ACTIVE_KEY, state.activeDocId || '');
+          state.lastSavedAt = new Date().toISOString();
+          setSavePillState('saved', state.lastSavedAt);
+          if (showToastMsg) {
+            showToast('Document saved to browser storage', 'success');
+          }
+        } catch (err) {
+          console.error('Failed to save to localStorage:', err);
+          showToast('Storage quota exceeded. Please export a JSON backup.', 'error');
+        }
+      }
+
+      function scheduleAutoSave() {
+        setSavePillState('saving');
+        clearTimeout(debounceSaveTimer);
+        debounceSaveTimer = setTimeout(() => {
+          persistNow(false);
+        }, 420);
+      }
+
+      function getActiveDoc() {
+        if (!state.activeDocId) return null;
+        return state.docs.find((d) => d.id === state.activeDocId) || null;
+      }
+
+      function touchActiveDoc() {
+        const doc = getActiveDoc();
+        if (!doc) return;
+        doc.metadata.updatedAt = new Date().toISOString();
+        const el = document.getElementById('meta-last-updated');
+        if (el) {
+          el.textContent = `Updated: ${formatDateShort(doc.metadata.updatedAt)} at ${formatTimeShort(doc.metadata.updatedAt)}`;
+        }
+      }
+
+      /* ---------------------------------------------------------
+         5. TOAST NOTIFICATIONS
+      --------------------------------------------------------- */
+      function showToast(message, type = 'success') {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+
+        const styles = {
+          success: 'border-emerald-500/40 bg-surface-800 text-emerald-400',
+          info: 'border-indigo-500/40 bg-surface-800 text-indigo-400',
+          error: 'border-rose-500/40 bg-surface-800 text-rose-400',
+        };
+        const icons = {
+          success: 'check-circle-2',
+          info: 'info',
+          error: 'alert-circle',
+        };
+
+        const toast = document.createElement('div');
+        toast.className = `pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-2xl text-xs font-medium transition-all duration-200 translate-y-2 opacity-0 ${styles[type] || styles.info}`;
+        toast.innerHTML = `
+          <i data-lucide="${icons[type] || 'info'}" class="w-4 h-4 shrink-0"></i>
+          <span class="text-zinc-100">${escapeHtml(message)}</span>
+        `;
+
+        container.appendChild(toast);
+        lucide.createIcons({ nodes: [toast] });
+
+        requestAnimationFrame(() => {
+          toast.classList.remove('translate-y-2', 'opacity-0');
+        });
+
+        setTimeout(() => {
+          toast.classList.add('translate-y-2', 'opacity-0');
+          setTimeout(() => toast.remove(), 220);
+        }, 2800);
+      }
+
+      /* ---------------------------------------------------------
+         6. MARKED.JS & MERMAID.JS CONFIGURATION
+      --------------------------------------------------------- */
+      const MERMAID_DARK_CONFIG = {
+        startOnLoad: false,
+        theme: 'dark',
+        securityLevel: 'loose',
+        fontFamily: 'Inter, sans-serif',
+        flowchart: { htmlLabels: false, useMaxWidth: true },
+        sequence: { useMaxWidth: true },
+        themeVariables: {
+          darkMode: true,
+          background: '#0c0d12',
+          primaryColor: '#312e81',
+          primaryTextColor: '#f4f4f5',
+          primaryBorderColor: '#6366f1',
+          lineColor: '#94a3b8',
+          secondaryColor: '#1e293b',
+          tertiaryColor: '#18181f',
+          clusterBkg: '#14151b',
+          clusterBorder: '#3f4456',
+        },
+      };
+
+      const MERMAID_PRINT_CONFIG = {
+        startOnLoad: false,
+        theme: 'base',
+        securityLevel: 'loose',
+        fontFamily: 'Inter, sans-serif',
+        flowchart: { htmlLabels: false, useMaxWidth: true },
+        sequence: { useMaxWidth: true },
+        themeVariables: {
+          darkMode: false,
+          background: '#ffffff',
+          primaryColor: '#eef2ff',
+          primaryTextColor: '#0f172a',
+          primaryBorderColor: '#4f46e5',
+          lineColor: '#475569',
+          secondaryColor: '#f1f5f9',
+          secondaryTextColor: '#0f172a',
+          secondaryBorderColor: '#94a3b8',
+          tertiaryColor: '#f8fafc',
+          tertiaryTextColor: '#0f172a',
+          tertiaryBorderColor: '#cbd5e1',
+          clusterBkg: '#f8fafc',
+          clusterBorder: '#94a3b8',
+          actorBkg: '#eef2ff',
+          actorBorder: '#4f46e5',
+          actorTextColor: '#0f172a',
+          actorLineColor: '#64748b',
+          signalColor: '#1e293b',
+          signalTextColor: '#0f172a',
+          noteBkgColor: '#fef9c3',
+          noteBorderColor: '#eab308',
+          noteTextColor: '#1e293b',
+          labelBoxBkgColor: '#f1f5f9',
+          labelBoxBorderColor: '#94a3b8',
+          labelTextColor: '#0f172a',
+        },
+      };
+
+      let activeMermaidMode = null;
+
+      function configureMermaid(mode = 'screen') {
+        const targetMode = mode === 'print' ? 'print' : 'screen';
+        if (activeMermaidMode === targetMode) return;
+        const baseCfg = targetMode === 'print' ? MERMAID_PRINT_CONFIG : MERMAID_DARK_CONFIG;
+        mermaid.initialize(JSON.parse(JSON.stringify(baseCfg)));
+        activeMermaidMode = targetMode;
+      }
+
+      configureMermaid('screen');
+
+      const markedRenderer = new marked.Renderer();
+      markedRenderer.code = function (codeOrToken, infostring) {
+        let code = '';
+        let lang = '';
+        if (typeof codeOrToken === 'object' && codeOrToken !== null) {
+          code = codeOrToken.text || '';
+          lang = (codeOrToken.lang || '').trim().toLowerCase();
+        } else {
+          code = String(codeOrToken || '');
+          lang = String(infostring || '').trim().toLowerCase();
+        }
+
+        if (lang === 'mermaid') {
+          const encoded = encodeURIComponent(code);
+          return `<div class="mermaid-wrapper" data-mermaid="${encoded}"><div class="text-xs text-zinc-500 font-mono">Rendering diagram...</div></div>`;
+        }
+
+        const safeCode = escapeHtml(code);
+        const langBadge = lang
+          ? `<div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5 select-none">${escapeHtml(lang)}</div>`
+          : '';
+        return `<pre>${langBadge}<code class="language-${escapeHtml(lang || 'plaintext')}">${safeCode}</code></pre>`;
+      };
+
+      marked.setOptions({
+        gfm: true,
+        breaks: true,
+        renderer: markedRenderer,
+      });
+
+      let mermaidTimer = null;
+      let mermaidRunId = 0;
+
+      function scheduleMermaidRender() {
+        clearTimeout(mermaidTimer);
+        mermaidTimer = setTimeout(() => {
+          renderMermaidDiagrams('screen');
+        }, 260);
+      }
+
+      function normalizeMermaidSvg(containerEl, mode) {
+        const svgEl = containerEl.querySelector('svg');
+        if (!svgEl) return;
+
+        let vbW = 0;
+        let vbH = 0;
+        const vbAttr = svgEl.getAttribute('viewBox');
+        if (vbAttr) {
+          const parts = vbAttr.trim().split(/[\s,]+/).map(Number);
+          if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+            vbW = parts[2];
+            vbH = parts[3];
+          }
+        }
+        if (!vbW || !vbH) {
+          const rect = svgEl.getBoundingClientRect();
+          vbW = parseFloat(svgEl.getAttribute('width')) || rect.width || 800;
+          vbH = parseFloat(svgEl.getAttribute('height')) || rect.height || 400;
+          svgEl.setAttribute('viewBox', `0 0 ${vbW} ${vbH}`);
+        }
+
+        svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+
+        if (mode === 'print') {
+          const maxW = 680;
+          const maxH = 780;
+          const scale = Math.min(1, maxW / vbW, maxH / vbH);
+          const targetW = Math.max(120, Math.round(vbW * scale));
+          const targetH = Math.max(60, Math.round(vbH * scale));
+          svgEl.setAttribute('width', String(targetW));
+          svgEl.setAttribute('height', String(targetH));
+          svgEl.style.width = `${targetW}px`;
+          svgEl.style.maxWidth = '100%';
+          svgEl.style.height = 'auto';
+        } else {
+          svgEl.style.maxWidth = '100%';
+          svgEl.style.height = 'auto';
+        }
+      }
+
+      async function renderMermaidDiagrams(mode = 'screen') {
+        const runId = ++mermaidRunId;
+        configureMermaid(mode);
+
+        const containers = document.querySelectorAll('#preview-document .mermaid-wrapper[data-mermaid]');
+        let idx = 0;
+
+        for (const el of containers) {
+          if (runId !== mermaidRunId) return;
+          const rawCode = decodeURIComponent(el.getAttribute('data-mermaid') || '').trim();
+          if (!rawCode) {
+            el.innerHTML = `<div class="text-xs text-zinc-500 font-mono">Empty Mermaid block</div>`;
+            continue;
+          }
+
+          const uniqueId = `mmd_${mode}_${runId}_${idx++}`;
+          try {
+            const { svg } = await mermaid.render(uniqueId, rawCode);
+            if (runId === mermaidRunId) {
+              el.innerHTML = svg;
+              normalizeMermaidSvg(el, mode);
+            }
+          } catch (err) {
+            const stray = document.getElementById('d' + uniqueId);
+            if (stray) stray.remove();
+
+            if (runId === mermaidRunId) {
+              el.innerHTML = `
+                <div class="w-full text-left rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 font-mono">
+                  <div class="font-semibold mb-1">Mermaid diagram syntax error</div>
+                  <div class="text-amber-300/80 text-[11px] truncate">${escapeHtml(err.message || 'Check Mermaid syntax')}</div>
+                </div>
+              `;
+            }
+          }
+        }
+      }
+
+      /* ---------------------------------------------------------
+         7. STATUS BADGE HELPER
+      --------------------------------------------------------- */
+      function getStatusBadgeClasses(status) {
+        switch (status) {
+          case 'Approved':
+            return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+          case 'In Review':
+            return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+          case 'Deprecated':
+            return 'bg-rose-500/15 text-rose-300 border-rose-500/30';
+          case 'Draft':
+          default:
+            return 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30';
+        }
+      }
+
+      /* ---------------------------------------------------------
+         8. RENDERING: EMPTY STATE BLUEPRINTS
+      --------------------------------------------------------- */
+      function renderEmptyStateTemplates() {
+        const grid = document.getElementById('empty-template-grid');
+        if (!grid) return;
+
+        grid.innerHTML = Object.values(TEMPLATES)
+          .map((t) => {
+            const sectionNames = t.sections.slice(0, 4).map((s) => s.title).join(' • ');
+            return `
+              <button type="button" data-quick-template="${t.id}" class="group text-left p-4 rounded-xl border border-zinc-800/90 bg-surface-900 hover:bg-surface-850 hover:border-indigo-500/50 transition shadow-sm flex flex-col justify-between gap-3">
+                <div class="flex items-start gap-3">
+                  <div class="w-10 h-10 rounded-xl bg-zinc-800/90 group-hover:bg-indigo-600/20 group-hover:text-indigo-300 text-zinc-300 border border-zinc-700/70 group-hover:border-indigo-500/40 flex items-center justify-center shrink-0 transition">
+                    <i data-lucide="${t.icon}" class="w-5 h-5"></i>
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-sm font-semibold text-zinc-100 group-hover:text-white">${escapeHtml(t.name)}</span>
+                      <span class="font-mono text-[10px] px-2 py-0.5 rounded bg-zinc-800 text-cyan-300 border border-zinc-700/80 shrink-0">${escapeHtml(t.badge)}</span>
+                    </div>
+                    <p class="text-xs text-zinc-400 mt-1 leading-relaxed">${escapeHtml(t.description)}</p>
+                  </div>
+                </div>
+                <div class="pt-2.5 border-t border-zinc-800/70 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                  <span class="truncate">${escapeHtml(sectionNames)}${t.sections.length > 4 ? ' ...' : ''}</span>
+                  <span class="text-indigo-400 font-medium shrink-0 group-hover:translate-x-0.5 transition">Use &rarr;</span>
+                </div>
+              </button>
+            `;
+          })
+          .join('');
+
+        lucide.createIcons({ nodes: [grid] });
+      }
+
+      /* ---------------------------------------------------------
+         9. RENDERING: SIDEBAR TABS, DOCUMENTS LIST & OUTLINE
+      --------------------------------------------------------- */
+      function applySidebarTab() {
+        const panelDocs = document.getElementById('panel-documents');
+        const panelOutline = document.getElementById('panel-outline');
+
+        if (state.sidebarTab === 'outline') {
+          panelDocs.classList.add('hidden');
+          panelDocs.classList.remove('flex');
+          panelOutline.classList.remove('hidden');
+          panelOutline.classList.add('flex');
+        } else {
+          panelOutline.classList.add('hidden');
+          panelOutline.classList.remove('flex');
+          panelDocs.classList.remove('hidden');
+          panelDocs.classList.add('flex');
+        }
+
+        document.querySelectorAll('.sidebar-tab-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-sidebar-tab') === state.sidebarTab;
+          btn.classList.toggle('bg-surface-800', active);
+          btn.classList.toggle('text-zinc-100', active);
+          btn.classList.toggle('shadow-xs', active);
+          btn.classList.toggle('text-zinc-400', !active);
+          btn.classList.toggle('hover:text-zinc-200', !active);
+        });
+      }
+
+      function renderDocList() {
+        const container = document.getElementById('doc-list');
+        const countBadge = document.getElementById('tab-doc-count');
+        if (!container) return;
+
+        if (countBadge) countBadge.textContent = String(state.docs.length);
+
+        const q = (state.searchQuery || '').trim().toLowerCase();
+        const filtered = state.docs.filter((doc) => {
+          if (!q) return true;
+          return (
+            (doc.title || '').toLowerCase().includes(q) ||
+            (doc.docCode || '').toLowerCase().includes(q) ||
+            (doc.metadata.project || '').toLowerCase().includes(q) ||
+            (doc.metadata.status || '').toLowerCase().includes(q)
+          );
+        });
+
+        if (state.docs.length === 0) {
+          container.innerHTML = `
+            <div class="text-center py-10 px-4">
+              <div class="w-10 h-10 mx-auto rounded-xl bg-zinc-800/70 border border-zinc-700/60 flex items-center justify-center mb-3">
+                <i data-lucide="folder-open" class="w-5 h-5 text-zinc-500"></i>
+              </div>
+              <p class="text-xs font-medium text-zinc-300">No TDDs saved yet</p>
+              <p class="text-[11px] text-zinc-500 mt-1">Click "+ New TDD" above to create your first document.</p>
+            </div>
+          `;
+          lucide.createIcons({ nodes: [container] });
+          return;
+        }
+
+        if (filtered.length === 0) {
+          container.innerHTML = `
+            <div class="text-center py-8 px-3 text-xs text-zinc-500">
+              No documents match "${escapeHtml(state.searchQuery)}".
+            </div>
+          `;
+          return;
+        }
+
+        container.innerHTML = filtered
+          .map((doc) => {
+            const isActive = doc.id === state.activeDocId;
+            return `
+              <div data-select-doc="${doc.id}" class="group rounded-xl p-2.5 cursor-pointer border transition ${
+                isActive
+                  ? 'bg-indigo-500/12 border-indigo-500/40 shadow-xs'
+                  : 'bg-surface-950/40 border-zinc-800/70 hover:bg-zinc-800/50 hover:border-zinc-700/80'
+              }">
+                <div class="flex items-center justify-between gap-1.5 mb-1">
+                  <span class="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300 border border-zinc-700/80">
+                    ${escapeHtml(doc.docCode || 'TDD')}
+                  </span>
+                  <span class="text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${getStatusBadgeClasses(doc.metadata.status)}">
+                    ${escapeHtml(doc.metadata.status || 'Draft')}
+                  </span>
+                </div>
+
+                <div class="text-xs font-semibold ${isActive ? 'text-white' : 'text-zinc-200'} truncate">
+                  ${escapeHtml(doc.title || 'Untitled TDD')}
+                </div>
+
+                <div class="flex items-center justify-between gap-2 mt-1.5 text-[10px] text-zinc-500">
+                  <span class="truncate">${escapeHtml(doc.metadata.project || doc.templateName || 'General')}</span>
+                  <span class="font-mono shrink-0">${escapeHtml(formatDateShort(doc.metadata.updatedAt))}</span>
+                </div>
+
+                <!-- Per-Document Action Row -->
+                <div class="mt-2 pt-1.5 border-t border-zinc-800/70 flex items-center justify-end gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition">
+                  <button data-doc-action="duplicate" data-doc-id="${doc.id}" title="Duplicate TDD" class="p-1 rounded hover:bg-zinc-700/80 text-zinc-400 hover:text-cyan-300 transition">
+                    <i data-lucide="copy-plus" class="w-3.5 h-3.5"></i>
+                  </button>
+                  <button data-doc-action="export-md" data-doc-id="${doc.id}" title="Export as .md" class="p-1 rounded hover:bg-zinc-700/80 text-zinc-400 hover:text-indigo-300 transition">
+                    <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+                  </button>
+                  <button data-doc-action="export-json" data-doc-id="${doc.id}" title="Export as .json" class="p-1 rounded hover:bg-zinc-700/80 text-zinc-400 hover:text-emerald-300 transition">
+                    <i data-lucide="file-json" class="w-3.5 h-3.5"></i>
+                  </button>
+                  <button data-doc-action="delete" data-doc-id="${doc.id}" title="Delete TDD" class="p-1 rounded hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 transition">
+                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                  </button>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        lucide.createIcons({ nodes: [container] });
+      }
+
+      function renderUniformityScore() {
+        const doc = getActiveDoc();
+        const pctEl = document.getElementById('uniformity-percent');
+        const tabPctEl = document.getElementById('tab-uniformity-pct');
+        const barEl = document.getElementById('uniformity-bar');
+        const detailEl = document.getElementById('uniformity-detail');
+
+        if (!doc) {
+          if (pctEl) pctEl.textContent = '0%';
+          if (tabPctEl) tabPctEl.textContent = '--';
+          if (barEl) barEl.style.width = '0%';
+          if (detailEl) detailEl.innerHTML = `<span>No active document</span>`;
+          return;
+        }
+
+        const visibleSections = doc.sections.filter((s) => s.visible);
+        const total = visibleSections.length;
+        const filled = visibleSections.filter((s) => (s.content || '').trim().length >= 10).length;
+        const pct = total === 0 ? 0 : Math.round((filled / total) * 100);
+
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        if (tabPctEl) tabPctEl.textContent = `${pct}%`;
+        if (barEl) barEl.style.width = `${pct}%`;
+
+        let label = 'Drafting';
+        if (pct === 100 && total > 0) label = 'Uniform & Complete';
+        else if (pct >= 70) label = 'Nearly Complete';
+        else if (pct >= 30) label = 'In Progress';
+
+        if (detailEl) {
+          detailEl.innerHTML = `
+            <span>${filled} of ${total} sections filled</span>
+            <span class="${pct === 100 ? 'text-emerald-400 font-medium' : 'text-zinc-400'}">${label}</span>
+          `;
+        }
+      }
+
+      function renderSectionOutline() {
+        const doc = getActiveDoc();
+        const container = document.getElementById('section-outline-list');
+        const addBtn = document.getElementById('btn-add-section');
+        if (!container) return;
+
+        if (!doc) {
+          container.innerHTML = `<div class="text-center py-8 text-xs text-zinc-500">Select or create a TDD to view its outline.</div>`;
+          if (addBtn) addBtn.classList.add('hidden');
+          return;
+        }
+
+        if (addBtn) addBtn.classList.remove('hidden');
+
+        let visibleCounter = 0;
+        container.innerHTML = doc.sections
+          .map((sec, index) => {
+            const isFilled = (sec.content || '').trim().length >= 10;
+            const numLabel = sec.visible ? `${++visibleCounter}.` : '—';
+            const dotClass = !sec.visible
+              ? 'bg-zinc-700'
+              : isFilled
+              ? 'bg-emerald-400'
+              : 'bg-zinc-600 ring-1 ring-zinc-500/50';
+
+            return `
+              <div class="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg hover:bg-zinc-800/60 transition ${sec.visible ? '' : 'opacity-50'}">
+                <button data-jump-section="${sec.id}" class="flex items-center gap-2 min-w-0 flex-1 text-left">
+                  <span class="w-2 h-2 rounded-full shrink-0 ${dotClass}" title="${isFilled ? 'Populated' : 'Empty'}"></span>
+                  <span class="font-mono text-[10px] text-zinc-500 w-4 shrink-0">${numLabel}</span>
+                  <span class="text-xs text-zinc-300 group-hover:text-zinc-100 truncate">${escapeHtml(sec.title)}</span>
+                </button>
+                <div class="flex items-center gap-0.5 shrink-0 opacity-75 group-hover:opacity-100">
+                  <button data-move-up="${index}" ${index === 0 ? 'disabled' : ''} title="Move Up" class="p-1 rounded hover:bg-zinc-700/80 text-zinc-400 hover:text-zinc-100 disabled:opacity-25 disabled:pointer-events-none transition">
+                    <i data-lucide="chevron-up" class="w-3 h-3"></i>
+                  </button>
+                  <button data-move-down="${index}" ${index === doc.sections.length - 1 ? 'disabled' : ''} title="Move Down" class="p-1 rounded hover:bg-zinc-700/80 text-zinc-400 hover:text-zinc-100 disabled:opacity-25 disabled:pointer-events-none transition">
+                    <i data-lucide="chevron-down" class="w-3 h-3"></i>
+                  </button>
+                  <button data-toggle-vis="${sec.id}" title="${sec.visible ? 'Hide Section' : 'Show Section'}" class="p-1 rounded hover:bg-zinc-700/80 text-zinc-400 hover:text-indigo-300 transition">
+                    <i data-lucide="${sec.visible ? 'eye' : 'eye-off'}" class="w-3 h-3"></i>
+                  </button>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        lucide.createIcons({ nodes: [container] });
+      }
+
+      /* ---------------------------------------------------------
+         10. RENDERING: HEADER & METADATA SYNC
+      --------------------------------------------------------- */
+      function syncHeaderAndMetadata() {
+        const doc = getActiveDoc();
+        const activeInfo = document.getElementById('header-active-doc-info');
+        const viewSwitcher = document.getElementById('header-view-switcher');
+        const saveControls = document.getElementById('header-save-controls');
+        const docExports = document.getElementById('header-doc-exports');
+
+        if (!doc) {
+          activeInfo.classList.add('hidden');
+          activeInfo.classList.remove('md:flex');
+          viewSwitcher.classList.add('hidden');
+          viewSwitcher.classList.remove('flex');
+          saveControls.classList.add('hidden');
+          saveControls.classList.remove('flex');
+          docExports.classList.add('hidden');
+          docExports.classList.remove('flex');
+          return;
+        }
+
+        activeInfo.classList.remove('hidden');
+        activeInfo.classList.add('md:flex');
+        viewSwitcher.classList.remove('hidden');
+        viewSwitcher.classList.add('flex');
+        saveControls.classList.remove('hidden');
+        saveControls.classList.add('flex');
+        docExports.classList.remove('hidden');
+        docExports.classList.add('flex');
+
+        document.getElementById('header-doc-code').textContent = doc.docCode || 'TDD';
+        document.getElementById('header-doc-title').textContent = doc.title || 'Untitled TDD';
+
+        document.getElementById('meta-title').value = doc.title || '';
+        document.getElementById('meta-doc-code').value = doc.docCode || '';
+        document.getElementById('meta-status').value = doc.metadata.status || 'Draft';
+        document.getElementById('meta-version').value = doc.metadata.version || 'v1.0';
+        document.getElementById('meta-author').value = doc.metadata.author || '';
+        document.getElementById('meta-project').value = doc.metadata.project || '';
+        document.getElementById('meta-last-updated').textContent =
+          `Updated: ${formatDateShort(doc.metadata.updatedAt)} at ${formatTimeShort(doc.metadata.updatedAt)}`;
+      }
+
+      /* ---------------------------------------------------------
+         11. RENDERING: EDITOR SECTION CARDS
+      --------------------------------------------------------- */
+      function renderEditorSections() {
+        const doc = getActiveDoc();
+        const container = document.getElementById('editor-sections-container');
+        if (!doc || !container) return;
+
+        let visibleIndex = 0;
+        container.innerHTML = doc.sections
+          .map((sec) => {
+            const numBadge = sec.visible
+              ? `<span class="font-mono text-xs font-semibold px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">${String(++visibleIndex).padStart(2, '0')}</span>`
+              : `<span class="font-mono text-[11px] font-medium px-2 py-0.5 rounded-md bg-zinc-800 text-zinc-500 border border-zinc-700">Hidden</span>`;
+
+            return `
+              <div id="editor-sec-${sec.id}" class="rounded-xl border ${
+                sec.visible ? 'border-zinc-800/90 bg-surface-900' : 'border-zinc-800/50 bg-surface-900/50 opacity-65'
+              } overflow-hidden shadow-sm transition-all">
+                <!-- Card Header -->
+                <div class="px-4 py-3 border-b border-zinc-800/80 bg-surface-850/60 flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                    ${numBadge}
+                    <input
+                      type="text"
+                      data-sec-title="${sec.id}"
+                      value="${escapeHtml(sec.title)}"
+                      class="bg-transparent text-sm font-semibold text-zinc-100 focus:outline-none focus:bg-zinc-800/80 px-1.5 py-0.5 rounded border border-transparent focus:border-indigo-500/50 min-w-0 flex-1"
+                    />
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button data-toggle-vis="${sec.id}" title="${sec.visible ? 'Hide from Preview & Export' : 'Show in Preview & Export'}" class="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition">
+                      <i data-lucide="${sec.visible ? 'eye' : 'eye-off'}" class="w-3.5 h-3.5"></i>
+                    </button>
+                    ${
+                      sec.isCustom
+                        ? `<button data-delete-sec="${sec.id}" title="Remove Custom Section" class="p-1.5 rounded-md text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>`
+                        : ''
+                    }
+                  </div>
+                </div>
+
+                <!-- Guiding Hint + Quick-Insert Toolbar -->
+                <div class="px-4 py-2 border-b border-zinc-800/60 bg-surface-950/35 flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-[11px] text-zinc-400 leading-snug flex items-center gap-1.5">
+                    <i data-lucide="lightbulb" class="w-3 h-3 text-amber-400/80 shrink-0"></i>
+                    <span>${escapeHtml(sec.hint || 'Write clear, uniform Markdown documentation for this section.')}</span>
+                  </p>
+                  <div class="flex flex-wrap items-center gap-1 shrink-0">
+                    <button data-insert-snippet="code" data-target-sec="${sec.id}" title="Insert Code Block" class="px-2 py-1 rounded bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300 flex items-center gap-1 transition">
+                      <i data-lucide="code-2" class="w-3 h-3 text-cyan-400"></i>
+                      <span class="hidden sm:inline">Code</span>
+                    </button>
+                    <button data-insert-snippet="table" data-target-sec="${sec.id}" title="Insert Markdown Table" class="px-2 py-1 rounded bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300 flex items-center gap-1 transition">
+                      <i data-lucide="table" class="w-3 h-3 text-indigo-400"></i>
+                      <span class="hidden sm:inline">Table</span>
+                    </button>
+                    <button data-insert-snippet="flowchart" data-target-sec="${sec.id}" title="Insert Mermaid Flowchart" class="px-2 py-1 rounded bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300 flex items-center gap-1 transition">
+                      <i data-lucide="git-fork" class="w-3 h-3 text-emerald-400"></i>
+                      <span class="hidden md:inline">Flow</span>
+                    </button>
+                    <button data-insert-snippet="sequence" data-target-sec="${sec.id}" title="Insert Mermaid Sequence Diagram" class="px-2 py-1 rounded bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300 flex items-center gap-1 transition">
+                      <i data-lucide="arrow-left-right" class="w-3 h-3 text-teal-400"></i>
+                      <span class="hidden md:inline">Seq</span>
+                    </button>
+                    <button data-insert-snippet="callout" data-target-sec="${sec.id}" title="Insert Callout / Note" class="px-2 py-1 rounded bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300 flex items-center gap-1 transition">
+                      <i data-lucide="alert-octagon" class="w-3 h-3 text-amber-400"></i>
+                    </button>
+                    <button data-insert-snippet="checklist" data-target-sec="${sec.id}" title="Insert Checklist" class="px-2 py-1 rounded bg-zinc-800/90 hover:bg-zinc-700 text-[11px] font-mono text-zinc-300 flex items-center gap-1 transition">
+                      <i data-lucide="check-square" class="w-3 h-3 text-violet-400"></i>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Markdown Textarea -->
+                <div class="p-3">
+                  <textarea
+                    id="textarea-${sec.id}"
+                    data-sec-content="${sec.id}"
+                    rows="5"
+                    placeholder="${escapeHtml(sec.placeholder || 'Write Markdown here... Supports tables, code fences, checklists, and ```mermaid diagrams.')}"
+                    class="w-full rounded-lg bg-surface-950 border border-zinc-800/90 p-3 font-mono text-xs sm:text-[13px] leading-relaxed text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-indigo-500/60 resize-y transition"
+                  >${escapeHtml(sec.content || '')}</textarea>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        lucide.createIcons({ nodes: [container] });
+      }
+
+      /* ---------------------------------------------------------
+         12. RENDERING: LIVE PREVIEW PANE
+      --------------------------------------------------------- */
+      function buildDocPreviewHtml(doc, idPrefix = '') {
+        const visibleSections = doc.sections.filter((s) => s.visible);
+
+        const tocHtml = visibleSections.length
+          ? `
+            <nav class="print-card rounded-xl border border-zinc-800/90 bg-surface-950/60 p-4 mb-8">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 print-muted mb-2.5">Table of Contents</div>
+              <ol class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-xs">
+                ${visibleSections
+                  .map((sec, i) => {
+                    const anchor = `${idPrefix}preview-sec-${sec.id}`;
+                    const hasContent = (sec.content || '').trim().length > 0;
+                    return `
+                      <li>
+                        <a href="#${anchor}" class="flex items-center gap-2 text-zinc-300 hover:text-cyan-400 transition py-0.5">
+                          <span class="font-mono text-[11px] text-indigo-400">${String(i + 1).padStart(2, '0')}</span>
+                          <span class="truncate">${escapeHtml(sec.title)}</span>
+                          ${hasContent ? '' : '<span class="text-[10px] text-zinc-600 italic">(empty)</span>'}
+                        </a>
+                      </li>
+                    `;
+                  })
+                  .join('')}
+              </ol>
+            </nav>
+          `
+          : '';
+
+        const sectionsHtml = visibleSections
+          .map((sec, i) => {
+            const raw = (sec.content || '').trim();
+            const parsedBody = raw
+              ? marked.parse(raw)
+              : `<p class="text-xs italic text-zinc-500">Section pending content.</p>`;
+
+            return `
+              <section id="${idPrefix}preview-sec-${sec.id}" class="preview-section mb-8 scroll-mt-6">
+                <div class="print-heading flex items-baseline gap-2.5 pb-2 mb-4 border-b border-zinc-800/90">
+                  <span class="font-mono text-sm font-semibold text-indigo-400">${i + 1}.</span>
+                  <h2 class="text-lg sm:text-xl font-bold text-zinc-100 tracking-tight">${escapeHtml(sec.title)}</h2>
+                </div>
+                <div class="tdd-prose">${parsedBody}</div>
+              </section>
+            `;
+          })
+          .join('');
+
+        return `
+          <header class="mb-8">
+            <div class="flex flex-wrap items-center gap-2 mb-3">
+              <span class="print-badge inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-mono font-semibold bg-zinc-800 text-cyan-300 border border-zinc-700">
+                ${escapeHtml(doc.docCode || 'TDD')}
+              </span>
+              <span class="print-badge inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${getStatusBadgeClasses(doc.metadata.status)}">
+                ${escapeHtml(doc.metadata.status || 'Draft')}
+              </span>
+              <span class="print-badge inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono bg-zinc-800/80 text-zinc-300 border border-zinc-700/70">
+                ${escapeHtml(doc.metadata.version || 'v1.0')}
+              </span>
+              <span class="print-muted text-[11px] font-mono text-zinc-500">
+                ${escapeHtml(doc.templateName || 'Technical Design Document')}
+              </span>
+            </div>
+
+            <h1 class="print-heading text-2xl sm:text-3xl font-bold tracking-tight text-zinc-50 mb-5">
+              ${escapeHtml(doc.title || 'Untitled Technical Design Document')}
+            </h1>
+
+            <div class="print-card grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl border border-zinc-800/90 bg-surface-950/70 p-4 text-xs">
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Project / Module</div>
+                <div class="font-medium text-zinc-200 print-heading truncate">${escapeHtml(doc.metadata.project || '—')}</div>
+              </div>
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Author</div>
+                <div class="font-medium text-zinc-200 print-heading truncate">${escapeHtml(doc.metadata.author || '—')}</div>
+              </div>
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Version</div>
+                <div class="font-mono font-medium text-zinc-200 print-heading">${escapeHtml(doc.metadata.version || 'v1.0')}</div>
+              </div>
+              <div>
+                <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Last Updated</div>
+                <div class="font-mono font-medium text-zinc-200 print-heading">${escapeHtml(formatDateShort(doc.metadata.updatedAt))}</div>
+              </div>
+            </div>
+          </header>
+
+          ${tocHtml}
+
+          <div class="space-y-2">
+            ${sectionsHtml}
+          </div>
+        `;
+      }
+
+      function wrapPreviewTables(container) {
+        if (!container) return;
+        container.querySelectorAll('.tdd-prose table').forEach((tbl) => {
+          if (!tbl.parentElement || !tbl.parentElement.classList.contains('table-scroll-wrap')) {
+            const wrap = document.createElement('div');
+            wrap.className = 'table-scroll-wrap';
+            tbl.parentNode.insertBefore(wrap, tbl);
+            wrap.appendChild(tbl);
+          }
+        });
+      }
+
+      function renderPreview(autoScheduleMermaid = true) {
+        const doc = getActiveDoc();
+        const container = document.getElementById('preview-document');
+        if (!doc || !container) return;
+
+        container.innerHTML = buildDocPreviewHtml(doc, '');
+        wrapPreviewTables(container);
+
+        if (autoScheduleMermaid) {
+          scheduleMermaidRender();
+        }
+      }
+
+      /* ---------------------------------------------------------
+         13. FULL WORKSPACE RENDER & VIEW MODE SWITCHING
+      --------------------------------------------------------- */
+      function renderAll() {
+        const doc = getActiveDoc();
+        const emptyView = document.getElementById('empty-state-view');
+        const activeWorkspace = document.getElementById('active-workspace');
+
+        syncHeaderAndMetadata();
+        renderDocList();
+        renderUniformityScore();
+        renderSectionOutline();
+        applySidebarTab();
+
+        if (!doc) {
+          emptyView.classList.remove('hidden');
+          activeWorkspace.classList.add('hidden');
+          renderEmptyStateTemplates();
+        } else {
+          emptyView.classList.add('hidden');
+          activeWorkspace.classList.remove('hidden');
+          renderEditorSections();
+          renderPreview();
+          applyViewMode();
+        }
+      }
+
+      function applyViewMode() {
+        const editorPane = document.getElementById('editor-pane');
+        const previewPane = document.getElementById('preview-pane');
+
+        if (state.viewMode === 'editor') {
+          editorPane.classList.remove('hidden');
+          previewPane.classList.add('hidden');
+        } else if (state.viewMode === 'preview') {
+          editorPane.classList.add('hidden');
+          previewPane.classList.remove('hidden');
+        } else {
+          editorPane.classList.remove('hidden');
+          previewPane.classList.remove('hidden');
+        }
+
+        document.querySelectorAll('.view-mode-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-view') === state.viewMode;
+          btn.classList.toggle('bg-indigo-600', active);
+          btn.classList.toggle('text-white', active);
+          btn.classList.toggle('shadow-sm', active);
+          btn.classList.toggle('text-zinc-400', !active);
+        });
+      }
+
+      function applySidebarState() {
+        const sidebar = document.getElementById('sidebar');
+        const backdrop = document.getElementById('sidebar-backdrop');
+        const isDesktop = window.innerWidth >= 1024;
+
+        if (isDesktop) {
+          backdrop.classList.add('hidden');
+          if (state.sidebarOpen) {
+            sidebar.classList.remove('hidden', '-translate-x-full');
+            sidebar.classList.add('lg:translate-x-0');
+          } else {
+            sidebar.classList.add('hidden');
+          }
+        } else {
+          sidebar.classList.remove('hidden');
+          if (state.sidebarOpen) {
+            sidebar.classList.remove('-translate-x-full');
+            backdrop.classList.remove('hidden');
+          } else {
+            sidebar.classList.add('-translate-x-full');
+            backdrop.classList.add('hidden');
+          }
+        }
+      }
+
+      /* ---------------------------------------------------------
+         14. MARKDOWN GENERATION, EXPORT & SMART JSON IMPORT
+      --------------------------------------------------------- */
+      function generateMarkdown(doc) {
+        const visibleSections = doc.sections.filter((s) => s.visible);
+        const lines = [];
+
+        lines.push(`# ${doc.docCode ? `[${doc.docCode}] ` : ''}${doc.title || 'Untitled Technical Design Document'}`);
+        lines.push('');
+        lines.push('| Field | Value |');
+        lines.push('| :--- | :--- |');
+        lines.push(`| **Document ID** | \`${doc.docCode || '—'}\` |`);
+        lines.push(`| **Status** | ${doc.metadata.status || 'Draft'} |`);
+        lines.push(`| **Version** | ${doc.metadata.version || 'v1.0'} |`);
+        lines.push(`| **Author** | ${doc.metadata.author || '—'} |`);
+        lines.push(`| **Project / Module** | ${doc.metadata.project || '—'} |`);
+        lines.push(`| **Last Updated** | ${formatDateShort(doc.metadata.updatedAt)} |`);
+        lines.push('');
+
+        if (visibleSections.length) {
+          lines.push('## Table of Contents');
+          visibleSections.forEach((sec, i) => {
+            lines.push(`${i + 1}. [${sec.title}](#${slugify(`${i + 1}-${sec.title}`)})`);
+          });
+          lines.push('');
+        }
+
+        visibleSections.forEach((sec, i) => {
+          lines.push(`## ${i + 1}. ${sec.title}`);
+          lines.push('');
+          lines.push((sec.content || '_TBD_').trim());
+          lines.push('');
+        });
+
+        return lines.join('\n').trim() + '\n';
+      }
+
+      function copyToClipboard(text) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) {
+            showToast('Markdown copied to clipboard', 'success');
+          } else {
+            showToast('Unable to copy to clipboard', 'error');
+          }
+        } catch {
+          showToast('Clipboard copy failed', 'error');
+        }
+      }
+
+      function downloadFile(filename, content, mimeType) {
+        const blob = new Blob([content], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
+
+      function exportDocAsMarkdown(doc) {
+        if (!doc) return;
+        const prefix = doc.docCode ? `${slugify(doc.docCode)}-` : '';
+        const filename = `${prefix}${slugify(doc.title || 'tdd')}.md`;
+        downloadFile(filename, generateMarkdown(doc), 'text/markdown;charset=utf-8');
+        showToast(`Exported ${filename}`, 'success');
+      }
+
+      function exportDocAsJson(doc) {
+        if (!doc) return;
+        const prefix = doc.docCode ? `${slugify(doc.docCode)}-` : '';
+        const filename = `${prefix}${slugify(doc.title || 'tdd')}.json`;
+        const payload = JSON.stringify(
+          { app: 'TDD Forge', version: 2, type: 'single', exportedAt: new Date().toISOString(), doc },
+          null,
+          2
+        );
+        downloadFile(filename, payload, 'application/json');
+        showToast(`Exported ${filename}`, 'success');
+      }
+
+      function exportWorkspaceJson() {
+        if (state.docs.length === 0) {
+          showToast('No documents to export yet', 'info');
+          return;
+        }
+        const payload = JSON.stringify(
+          { app: 'TDD Forge', version: 2, type: 'workspace', exportedAt: new Date().toISOString(), docs: state.docs },
+          null,
+          2
+        );
+        const filename = `tdd-forge-workspace-${new Date().toISOString().slice(0, 10)}.json`;
+        downloadFile(filename, payload, 'application/json');
+        showToast(`Exported ${state.docs.length} TDD(s) to JSON`, 'success');
+      }
+
+      function normalizeImportedDoc(raw) {
+        if (!raw || typeof raw !== 'object' || !Array.isArray(raw.sections)) return null;
+        const now = new Date().toISOString();
+        return {
+          id: raw.id || generateId('doc'),
+          docCode: raw.docCode || generateNextDocCode(state.docs),
+          title: String(raw.title || 'Imported TDD'),
+          templateId: raw.templateId || 'standard',
+          templateName: raw.templateName || 'Technical Design Document',
+          metadata: {
+            author: raw.metadata?.author || '',
+            project: raw.metadata?.project || '',
+            version: raw.metadata?.version || 'v1.0',
+            status: raw.metadata?.status || 'Draft',
+            createdAt: raw.metadata?.createdAt || now,
+            updatedAt: raw.metadata?.updatedAt || now,
+          },
+          sections: raw.sections.map((s) => ({
+            id: s.id || generateId('sec'),
+            title: String(s.title || 'Untitled Section'),
+            hint: s.hint || '',
+            placeholder: s.placeholder || '',
+            content: String(s.content || ''),
+            visible: s.visible !== false,
+            isCustom: Boolean(s.isCustom),
+          })),
+        };
+      }
+
+      /* ---------------------------------------------------------
+         15. MODALS: CREATE NEW TDD, CUSTOM SECTION, CONFIRM
+      --------------------------------------------------------- */
+      function openNewTddModal(preselectTemplateId = 'standard') {
+        state.selectedTemplateId = TEMPLATES[preselectTemplateId] ? preselectTemplateId : 'standard';
+
+        const titleInput = document.getElementById('new-tdd-title');
+        const codeInput = document.getElementById('new-tdd-code');
+        const authorInput = document.getElementById('new-tdd-author');
+        const projectInput = document.getElementById('new-tdd-project');
+        const errorEl = document.getElementById('new-tdd-title-error');
+
+        titleInput.value = '';
+        codeInput.value = generateNextDocCode(state.docs);
+        // Carry over last used author for convenience if available
+        const active = getActiveDoc();
+        authorInput.value = active?.metadata?.author || '';
+        projectInput.value = '';
+        errorEl.classList.add('hidden');
+        titleInput.classList.remove('border-rose-500');
+
+        renderModalTemplateChoices();
+        document.getElementById('new-tdd-modal').classList.remove('hidden');
+        setTimeout(() => titleInput.focus(), 50);
+      }
+
+      function renderModalTemplateChoices() {
+        const grid = document.getElementById('modal-template-grid');
+        if (!grid) return;
+
+        grid.innerHTML = Object.values(TEMPLATES)
+          .map((t) => {
+            const selected = t.id === state.selectedTemplateId;
+            return `
+              <button type="button" data-pick-template="${t.id}" class="text-left p-3 rounded-xl border transition flex items-start gap-2.5 ${
+                selected
+                  ? 'border-indigo-500 bg-indigo-500/12 ring-1 ring-indigo-500/40'
+                  : 'border-zinc-800 bg-surface-950/70 hover:border-zinc-700'
+              }">
+                <div class="w-8 h-8 rounded-lg ${
+                  selected ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-400'
+                } flex items-center justify-center shrink-0">
+                  <i data-lucide="${t.icon}" class="w-4 h-4"></i>
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center justify-between gap-1.5">
+                    <span class="text-xs font-semibold text-zinc-100 truncate">${escapeHtml(t.name)}</span>
+                    <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300 border border-zinc-700 shrink-0">${escapeHtml(t.badge)}</span>
+                  </div>
+                  <p class="text-[11px] text-zinc-400 mt-0.5 leading-snug">${escapeHtml(t.description)}</p>
+                </div>
+              </button>
+            `;
+          })
+          .join('');
+
+        lucide.createIcons({ nodes: [grid] });
+      }
+
+      function closeNewTddModal() {
+        document.getElementById('new-tdd-modal').classList.add('hidden');
+      }
+
+      function submitCreateNewTdd() {
+        const titleInput = document.getElementById('new-tdd-title');
+        const errorEl = document.getElementById('new-tdd-title-error');
+        const title = titleInput.value.trim();
+
+        if (!title) {
+          errorEl.classList.remove('hidden');
+          titleInput.classList.add('border-rose-500');
+          titleInput.focus();
+          return;
+        }
+
+        const tmpl = TEMPLATES[state.selectedTemplateId] || TEMPLATES.standard;
+        const docCode = document.getElementById('new-tdd-code').value.trim() || generateNextDocCode(state.docs);
+        const author = document.getElementById('new-tdd-author').value.trim();
+        const project = document.getElementById('new-tdd-project').value.trim();
+        const now = new Date().toISOString();
+
+        const newDoc = {
+          id: generateId('doc'),
+          docCode,
+          title,
+          templateId: tmpl.id,
+          templateName: tmpl.name,
+          metadata: {
+            author,
+            project,
+            version: 'v1.0',
+            status: 'Draft',
+            createdAt: now,
+            updatedAt: now,
+          },
+          sections: tmpl.sections.map((s) => ({
+            id: generateId('sec'),
+            title: s.title,
+            hint: s.hint,
+            placeholder: s.placeholder,
+            content: '',
+            visible: true,
+            isCustom: false,
+          })),
+        };
+
+        state.docs.unshift(newDoc);
+        state.activeDocId = newDoc.id;
+        persistNow(false);
+        closeNewTddModal();
+        renderAll();
+        showToast(`Created ${newDoc.docCode}: ${newDoc.title}`, 'success');
+      }
+
+      function openConfirmModal(title, message, onConfirm) {
+        document.getElementById('confirm-modal-title').textContent = title;
+        document.getElementById('confirm-modal-message').textContent = message;
+        state.confirmCallback = onConfirm;
+        document.getElementById('confirm-modal').classList.remove('hidden');
+      }
+
+      function closeConfirmModal() {
+        document.getElementById('confirm-modal').classList.add('hidden');
+        state.confirmCallback = null;
+      }
+
+      function openSectionModal() {
+        document.getElementById('custom-section-title').value = '';
+        document.getElementById('custom-section-hint').value = '';
+        document.getElementById('section-modal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('custom-section-title').focus(), 50);
+      }
+
+      function closeSectionModal() {
+        document.getElementById('section-modal').classList.add('hidden');
+      }
+
+      /* ---------------------------------------------------------
+         16. EVENT LISTENERS & KEYBOARD SHORTCUTS
+      --------------------------------------------------------- */
+      function bindEvents() {
+        // Global Ctrl+S / Cmd+S (Save) and Ctrl+P / Cmd+P (Print/PDF) shortcuts
+        document.addEventListener('keydown', (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            if (getActiveDoc()) {
+              touchActiveDoc();
+              persistNow(true);
+              renderDocList();
+              renderPreview();
+            }
+          } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+            if (getActiveDoc()) {
+              e.preventDefault();
+              exportDocAsPdf();
+            }
+          } else if (e.key === 'Escape') {
+            closeNewTddModal();
+            closeSectionModal();
+            closeConfirmModal();
+          }
+        });
+
+        // Sidebar toggle
+        document.getElementById('btn-toggle-sidebar').addEventListener('click', () => {
+          state.sidebarOpen = !state.sidebarOpen;
+          applySidebarState();
+        });
+        document.getElementById('sidebar-backdrop').addEventListener('click', () => {
+          state.sidebarOpen = false;
+          applySidebarState();
+        });
+
+        // All "+ New TDD" triggers (Header, Sidebar, Empty State)
+        document.getElementById('btn-header-new-tdd').addEventListener('click', () => openNewTddModal('standard'));
+        document.getElementById('btn-sidebar-new-tdd').addEventListener('click', () => openNewTddModal('standard'));
+        document.getElementById('btn-empty-new-tdd').addEventListener('click', () => openNewTddModal('standard'));
+
+        // Empty State Quick-Start Template Cards
+        document.getElementById('empty-template-grid').addEventListener('click', (e) => {
+          const card = e.target.closest('[data-quick-template]');
+          if (card) {
+            openNewTddModal(card.getAttribute('data-quick-template'));
+          }
+        });
+
+        // Sidebar Tab Switcher (Documents / Outline)
+        document.querySelectorAll('.sidebar-tab-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.sidebarTab = btn.getAttribute('data-sidebar-tab');
+            applySidebarTab();
+          });
+        });
+
+        // Document Search Input
+        document.getElementById('doc-search-input').addEventListener('input', (e) => {
+          state.searchQuery = e.target.value;
+          renderDocList();
+        });
+
+        // View Mode Switcher
+        document.querySelectorAll('.view-mode-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.viewMode = btn.getAttribute('data-view');
+            applyViewMode();
+            if (state.viewMode !== 'editor') scheduleMermaidRender();
+          });
+        });
+
+        // Explicit Save Button
+        document.getElementById('btn-explicit-save').addEventListener('click', () => {
+          if (!getActiveDoc()) return;
+          touchActiveDoc();
+          persistNow(true);
+          renderDocList();
+          renderPreview();
+        });
+
+        // Structured Metadata Bar Inputs
+        document.getElementById('meta-title').addEventListener('input', (e) => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+          doc.title = e.target.value;
+          document.getElementById('header-doc-title').textContent = doc.title || 'Untitled TDD';
+          touchActiveDoc();
+          scheduleAutoSave();
+          renderDocList();
+          renderPreview();
+        });
+
+        document.getElementById('meta-doc-code').addEventListener('input', (e) => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+          doc.docCode = e.target.value;
+          document.getElementById('header-doc-code').textContent = doc.docCode || 'TDD';
+          touchActiveDoc();
+          scheduleAutoSave();
+          renderDocList();
+          renderPreview();
+        });
+
+        document.getElementById('meta-status').addEventListener('change', (e) => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+          doc.metadata.status = e.target.value;
+          touchActiveDoc();
+          scheduleAutoSave();
+          renderDocList();
+          renderPreview();
+        });
+
+        ['meta-version', 'meta-author', 'meta-project'].forEach((id) => {
+          const key = id.replace('meta-', '');
+          document.getElementById(id).addEventListener('input', (e) => {
+            const doc = getActiveDoc();
+            if (!doc) return;
+            doc.metadata[key] = e.target.value;
+            touchActiveDoc();
+            scheduleAutoSave();
+            renderDocList();
+            renderPreview();
+          });
+        });
+
+        // Documents List: Select, Duplicate, Export MD, Export JSON, Delete
+        document.getElementById('doc-list').addEventListener('click', (e) => {
+          const actionBtn = e.target.closest('[data-doc-action]');
+          if (actionBtn) {
+            e.stopPropagation();
+            const action = actionBtn.getAttribute('data-doc-action');
+            const id = actionBtn.getAttribute('data-doc-id');
+            const target = state.docs.find((d) => d.id === id);
+            if (!target) return;
+
+            if (action === 'duplicate') {
+              const clone = JSON.parse(JSON.stringify(target));
+              const now = new Date().toISOString();
+              clone.id = generateId('doc');
+              clone.docCode = generateNextDocCode(state.docs);
+              clone.title = `${target.title} (Copy)`;
+              clone.metadata.createdAt = now;
+              clone.metadata.updatedAt = now;
+              clone.sections.forEach((s) => (s.id = generateId('sec')));
+              state.docs.unshift(clone);
+              state.activeDocId = clone.id;
+              persistNow(false);
+              renderAll();
+              showToast(`Duplicated as ${clone.docCode}`, 'info');
+            } else if (action === 'export-md') {
+              exportDocAsMarkdown(target);
+            } else if (action === 'export-json') {
+              exportDocAsJson(target);
+            } else if (action === 'delete') {
+              openConfirmModal(
+                'Delete Technical Design Document?',
+                `Permanently delete "${target.docCode}: ${target.title}"? This action cannot be undone.`,
+                () => {
+                  state.docs = state.docs.filter((d) => d.id !== id);
+                  if (state.activeDocId === id) {
+                    state.activeDocId = state.docs.length > 0 ? state.docs[0].id : null;
+                  }
+                  persistNow(false);
+                  renderAll();
+                  showToast(`Deleted "${target.title}"`, 'info');
+                }
+              );
+            }
+            return;
+          }
+
+          const card = e.target.closest('[data-select-doc]');
+          if (card) {
+            state.activeDocId = card.getAttribute('data-select-doc');
+            persistNow(false);
+            renderAll();
+            if (window.innerWidth < 1024) {
+              state.sidebarOpen = false;
+              applySidebarState();
+            }
+          }
+        });
+
+        // Outline Actions: Jump, Reorder, Visibility
+        document.getElementById('section-outline-list').addEventListener('click', (e) => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+
+          const upBtn = e.target.closest('[data-move-up]');
+          if (upBtn) {
+            const idx = Number(upBtn.getAttribute('data-move-up'));
+            if (idx > 0) {
+              [doc.sections[idx - 1], doc.sections[idx]] = [doc.sections[idx], doc.sections[idx - 1]];
+              touchActiveDoc();
+              scheduleAutoSave();
+              renderSectionOutline();
+              renderEditorSections();
+              renderPreview();
+            }
+            return;
+          }
+
+          const downBtn = e.target.closest('[data-move-down]');
+          if (downBtn) {
+            const idx = Number(downBtn.getAttribute('data-move-down'));
+            if (idx < doc.sections.length - 1) {
+              [doc.sections[idx + 1], doc.sections[idx]] = [doc.sections[idx], doc.sections[idx + 1]];
+              touchActiveDoc();
+              scheduleAutoSave();
+              renderSectionOutline();
+              renderEditorSections();
+              renderPreview();
+            }
+            return;
+          }
+
+          const visBtn = e.target.closest('[data-toggle-vis]');
+          if (visBtn) {
+            const secId = visBtn.getAttribute('data-toggle-vis');
+            const sec = doc.sections.find((s) => s.id === secId);
+            if (sec) {
+              sec.visible = !sec.visible;
+              touchActiveDoc();
+              scheduleAutoSave();
+              renderSectionOutline();
+              renderUniformityScore();
+              renderEditorSections();
+              renderPreview();
+            }
+            return;
+          }
+
+          const jumpBtn = e.target.closest('[data-jump-section]');
+          if (jumpBtn) {
+            const secId = jumpBtn.getAttribute('data-jump-section');
+            const editorEl = document.getElementById(`editor-sec-${secId}`);
+            const previewEl = document.getElementById(`preview-sec-${secId}`);
+            if (editorEl && state.viewMode !== 'preview') {
+              editorEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+            if (previewEl && state.viewMode !== 'editor') {
+              previewEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+            if (window.innerWidth < 1024) {
+              state.sidebarOpen = false;
+              applySidebarState();
+            }
+          }
+        });
+
+        // Editor Section Cards: Content, Title, Quick-Insert, Visibility, Delete custom
+        const editorContainer = document.getElementById('editor-sections-container');
+
+        editorContainer.addEventListener('input', (e) => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+
+          const secIdContent = e.target.getAttribute('data-sec-content');
+          if (secIdContent) {
+            const sec = doc.sections.find((s) => s.id === secIdContent);
+            if (sec) {
+              sec.content = e.target.value;
+              touchActiveDoc();
+              scheduleAutoSave();
+              renderSectionOutline();
+              renderUniformityScore();
+              renderPreview();
+            }
+            return;
+          }
+
+          const secIdTitle = e.target.getAttribute('data-sec-title');
+          if (secIdTitle) {
+            const sec = doc.sections.find((s) => s.id === secIdTitle);
+            if (sec) {
+              sec.title = e.target.value;
+              touchActiveDoc();
+              scheduleAutoSave();
+              renderSectionOutline();
+              renderPreview();
+            }
+          }
+        });
+
+        editorContainer.addEventListener('keydown', (e) => {
+          if (e.key === 'Tab' && e.target.matches('textarea[data-sec-content]')) {
+            e.preventDefault();
+            const ta = e.target;
+            const start = ta.selectionStart;
+            const end = ta.selectionEnd;
+            ta.value = ta.value.substring(0, start) + '  ' + ta.value.substring(end);
+            ta.selectionStart = ta.selectionEnd = start + 2;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        });
+
+        editorContainer.addEventListener('click', (e) => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+
+          const snippetBtn = e.target.closest('[data-insert-snippet]');
+          if (snippetBtn) {
+            const type = snippetBtn.getAttribute('data-insert-snippet');
+            const secId = snippetBtn.getAttribute('data-target-sec');
+            const ta = document.getElementById(`textarea-${secId}`);
+            const snippet = SNIPPETS[type];
+            if (ta && snippet) {
+              const start = ta.selectionStart ?? ta.value.length;
+              const end = ta.selectionEnd ?? ta.value.length;
+              ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+              ta.focus();
+              ta.selectionStart = ta.selectionEnd = start + snippet.length;
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            return;
+          }
+
+          const visBtn = e.target.closest('[data-toggle-vis]');
+          if (visBtn) {
+            const secId = visBtn.getAttribute('data-toggle-vis');
+            const sec = doc.sections.find((s) => s.id === secId);
+            if (sec) {
+              sec.visible = !sec.visible;
+              touchActiveDoc();
+              scheduleAutoSave();
+              renderSectionOutline();
+              renderUniformityScore();
+              renderEditorSections();
+              renderPreview();
+            }
+            return;
+          }
+
+          const delSecBtn = e.target.closest('[data-delete-sec]');
+          if (delSecBtn) {
+            const secId = delSecBtn.getAttribute('data-delete-sec');
+            const sec = doc.sections.find((s) => s.id === secId);
+            if (!sec) return;
+            openConfirmModal(
+              'Remove Custom Section?',
+              `Delete "${sec.title}" and its contents from this document?`,
+              () => {
+                doc.sections = doc.sections.filter((s) => s.id !== secId);
+                touchActiveDoc();
+                persistNow(false);
+                renderSectionOutline();
+                renderUniformityScore();
+                renderEditorSections();
+                renderPreview();
+                showToast('Section removed', 'info');
+              }
+            );
+          }
+        });
+
+        // New TDD Modal Events
+        document.getElementById('modal-template-grid').addEventListener('click', (e) => {
+          const btn = e.target.closest('[data-pick-template]');
+          if (!btn) return;
+          state.selectedTemplateId = btn.getAttribute('data-pick-template');
+          renderModalTemplateChoices();
+        });
+
+        document.getElementById('new-tdd-title').addEventListener('input', () => {
+          document.getElementById('new-tdd-title-error').classList.add('hidden');
+          document.getElementById('new-tdd-title').classList.remove('border-rose-500');
+        });
+        document.getElementById('new-tdd-title').addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') submitCreateNewTdd();
+        });
+        document.getElementById('close-new-tdd-modal').addEventListener('click', closeNewTddModal);
+        document.getElementById('cancel-new-tdd-modal').addEventListener('click', closeNewTddModal);
+        document.getElementById('confirm-create-tdd').addEventListener('click', submitCreateNewTdd);
+
+        // Add Custom Section Modal Events
+        document.getElementById('btn-add-section').addEventListener('click', openSectionModal);
+        document.getElementById('close-section-modal').addEventListener('click', closeSectionModal);
+        document.getElementById('cancel-section-modal').addEventListener('click', closeSectionModal);
+        document.getElementById('confirm-add-section').addEventListener('click', () => {
+          const doc = getActiveDoc();
+          if (!doc) return;
+          const title = document.getElementById('custom-section-title').value.trim();
+          const hint = document.getElementById('custom-section-hint').value.trim();
+          if (!title) {
+            showToast('Please enter a section title', 'error');
+            return;
+          }
+          const newSec = {
+            id: generateId('sec'),
+            title,
+            hint: hint || 'Custom project-specific technical documentation section.',
+            placeholder: 'Write Markdown documentation for this section...',
+            content: '',
+            visible: true,
+            isCustom: true,
+          };
+          doc.sections.push(newSec);
+          touchActiveDoc();
+          persistNow(false);
+          closeSectionModal();
+          renderSectionOutline();
+          renderUniformityScore();
+          renderEditorSections();
+          renderPreview();
+          showToast(`Added section "${title}"`, 'success');
+
+          setTimeout(() => {
+            const el = document.getElementById(`editor-sec-${newSec.id}`);
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }, 80);
+        });
+
+        // Confirmation Modal Events
+        document.getElementById('confirm-modal-cancel').addEventListener('click', closeConfirmModal);
+        document.getElementById('confirm-modal-ok').addEventListener('click', () => {
+          if (typeof state.confirmCallback === 'function') {
+            state.confirmCallback();
+          }
+          closeConfirmModal();
+        });
+
+        // Header Export Actions (Active TDD)
+        document.getElementById('btn-copy-md').addEventListener('click', () => {
+          const doc = getActiveDoc();
+          if (doc) copyToClipboard(generateMarkdown(doc));
+        });
+        document.getElementById('btn-download-md').addEventListener('click', () => {
+          exportDocAsMarkdown(getActiveDoc());
+        });
+        let isExportingPdf = false;
+
+        async function waitForPreviewImages() {
+          const imgs = Array.from(document.querySelectorAll('#preview-document img'));
+          if (!imgs.length) return;
+          await Promise.all(
+            imgs.map((img) => {
+              if (img.complete && img.naturalWidth > 0) {
+                return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
+              }
+              return new Promise((resolve) => {
+                const timer = setTimeout(resolve, 4000);
+                const done = () => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                img.addEventListener('load', done, { once: true });
+                img.addEventListener('error', done, { once: true });
+              });
+            })
+          );
+        }
+
+        async function exportDocAsPdf() {
+          const doc = getActiveDoc();
+          if (!doc || isExportingPdf) return;
+          isExportingPdf = true;
+
+          const btn = document.getElementById('btn-print-pdf');
+          const originalBtnHtml = btn ? btn.innerHTML : '';
+          const originalTitle = document.title;
+          const previousViewMode = state.viewMode;
+          const previewPane = document.getElementById('preview-pane');
+          const wasPreviewHidden = previewPane && previewPane.classList.contains('hidden');
+
+          if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = `<i data-lucide="loader-2" class="w-3.5 h-3.5 text-amber-400 animate-spin"></i><span class="hidden sm:inline">Preparing...</span>`;
+            lucide.createIcons({ nodes: [btn] });
+          }
+
+          let restored = false;
+          const restoreAfterPrint = async () => {
+            if (restored) return;
+            restored = true;
+            document.title = originalTitle;
+            await renderMermaidDiagrams('screen');
+            if (wasPreviewHidden) {
+              state.viewMode = previousViewMode;
+              applyViewMode();
+            }
+            if (btn) {
+              btn.disabled = false;
+              btn.innerHTML = originalBtnHtml;
+              lucide.createIcons({ nodes: [btn] });
+            }
+            isExportingPdf = false;
+          };
+
+          try {
+            clearTimeout(mermaidTimer);
+
+            if (wasPreviewHidden && previewPane) {
+              previewPane.classList.remove('hidden');
+            }
+
+            renderPreview(false);
+            await renderMermaidDiagrams('print');
+            await waitForPreviewImages();
+
+            if (document.fonts && document.fonts.ready) {
+              await document.fonts.ready.catch(() => {});
+            }
+
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const cleanName = [doc.docCode, doc.title].filter(Boolean).join(' - ').trim();
+            if (cleanName) document.title = cleanName;
+
+            window.addEventListener('afterprint', () => { restoreAfterPrint(); }, { once: true });
+            window.print();
+
+            setTimeout(() => { restoreAfterPrint(); }, 400);
+          } catch (err) {
+            console.error('PDF export preparation failed:', err);
+            showToast('Could not prepare PDF export', 'error');
+            await restoreAfterPrint();
+          }
+        }
+
+        document.getElementById('btn-print-pdf').addEventListener('click', exportDocAsPdf);
+
+        async function exportAllDocsAsPdf() {
+          if (isExportingPdf) return;
+          if (!state.docs.length) {
+            showToast('No documents in workspace to export', 'error');
+            return;
+          }
+          isExportingPdf = true;
+
+          const menuBtn = document.getElementById('btn-export-all-pdf');
+          const sidebarBtn = document.getElementById('btn-sidebar-export-all-pdf');
+          const singleBtn = document.getElementById('btn-print-pdf');
+          const originalMenuHtml = menuBtn ? menuBtn.innerHTML : '';
+          const originalSidebarHtml = sidebarBtn ? sidebarBtn.innerHTML : '';
+          const originalTitle = document.title;
+          const previousViewMode = state.viewMode;
+          const activeWorkspace = document.getElementById('active-workspace');
+          const emptyView = document.getElementById('empty-state-view');
+          const previewPane = document.getElementById('preview-pane');
+          const previewContainer = document.getElementById('preview-document');
+          const wasWorkspaceHidden = activeWorkspace && activeWorkspace.classList.contains('hidden');
+          const wasEmptyVisible = emptyView && !emptyView.classList.contains('hidden');
+          const wasPreviewHidden = previewPane && previewPane.classList.contains('hidden');
+
+          if (menuBtn) {
+            menuBtn.disabled = true;
+            menuBtn.innerHTML = `<i data-lucide="loader-2" class="w-3.5 h-3.5 text-amber-400 animate-spin"></i>Preparing PDF...`;
+            lucide.createIcons({ nodes: [menuBtn] });
+          }
+          if (sidebarBtn) {
+            sidebarBtn.disabled = true;
+            sidebarBtn.innerHTML = `<i data-lucide="loader-2" class="w-3 h-3 text-amber-400 animate-spin shrink-0"></i><span class="truncate">Building...</span>`;
+            lucide.createIcons({ nodes: [sidebarBtn] });
+          }
+          if (singleBtn) {
+            singleBtn.disabled = true;
+          }
+
+          let restored = false;
+          const restoreAfterPrint = async () => {
+            if (restored) return;
+            restored = true;
+            document.title = originalTitle;
+
+            if (getActiveDoc()) {
+              renderPreview(false);
+              await renderMermaidDiagrams('screen');
+            } else if (previewContainer) {
+              previewContainer.innerHTML = '';
+            }
+
+            if (wasWorkspaceHidden && activeWorkspace) {
+              activeWorkspace.classList.add('hidden');
+            }
+            if (wasEmptyVisible && emptyView) {
+              emptyView.classList.remove('hidden');
+            }
+            if (wasPreviewHidden) {
+              state.viewMode = previousViewMode;
+              applyViewMode();
+            }
+
+            if (menuBtn) {
+              menuBtn.disabled = false;
+              menuBtn.innerHTML = originalMenuHtml;
+              lucide.createIcons({ nodes: [menuBtn] });
+            }
+            if (sidebarBtn) {
+              sidebarBtn.disabled = false;
+              sidebarBtn.innerHTML = originalSidebarHtml;
+              lucide.createIcons({ nodes: [sidebarBtn] });
+            }
+            if (singleBtn) {
+              singleBtn.disabled = false;
+            }
+            isExportingPdf = false;
+          };
+
+          try {
+            clearTimeout(mermaidTimer);
+
+            const sortedDocs = [...state.docs].sort((a, b) => {
+              const codeA = (a.docCode || '').trim();
+              const codeB = (b.docCode || '').trim();
+              if (codeA && !codeB) return -1;
+              if (!codeA && codeB) return 1;
+              const cmp = codeA.localeCompare(codeB, undefined, { numeric: true, sensitivity: 'base' });
+              if (cmp !== 0) return cmp;
+              return (a.title || '').localeCompare(b.title || '', undefined, { numeric: true, sensitivity: 'base' });
+            });
+
+            const authors = Array.from(
+              new Set(
+                sortedDocs
+                  .map((d) => (d.metadata && d.metadata.author ? d.metadata.author.trim() : ''))
+                  .filter(Boolean)
+              )
+            );
+            const authorsDisplay = authors.length ? authors.join(', ') : '—';
+            const exportDate = formatDateShort(new Date().toISOString());
+
+            const indexRowsHtml = sortedDocs
+              .map((doc, idx) => `
+                <tr>
+                  <td class="font-mono font-semibold whitespace-nowrap">
+                    <a href="#print-doc-${idx}">${escapeHtml(doc.docCode || 'TDD')}</a>
+                  </td>
+                  <td class="font-medium">
+                    <a href="#print-doc-${idx}">${escapeHtml(doc.title || 'Untitled Technical Design Document')}</a>
+                  </td>
+                  <td class="font-mono whitespace-nowrap">${escapeHtml((doc.metadata && doc.metadata.version) || 'v1.0')}</td>
+                  <td class="whitespace-nowrap">${escapeHtml((doc.metadata && doc.metadata.status) || 'Draft')}</td>
+                  <td>${escapeHtml((doc.metadata && doc.metadata.project) || '—')}</td>
+                </tr>
+              `)
+              .join('');
+
+            const coverHtml = `
+              <section class="print-suite-cover mb-10">
+                <header class="mb-6">
+                  <div class="flex flex-wrap items-center gap-2 mb-3">
+                    <span class="print-badge inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-mono font-semibold bg-zinc-800 text-cyan-300 border border-zinc-700">
+                      TDD FORGE SUITE
+                    </span>
+                    <span class="print-badge inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      ${sortedDocs.length} ${sortedDocs.length === 1 ? 'Document' : 'Documents'}
+                    </span>
+                    <span class="print-muted text-[11px] font-mono text-zinc-500">
+                      Complete Technical Design Documentation
+                    </span>
+                  </div>
+
+                  <h1 class="print-heading text-2xl sm:text-3xl font-bold tracking-tight text-zinc-50 mb-5">
+                    Technical Design Document Suite
+                  </h1>
+
+                  <div class="print-card grid grid-cols-2 sm:grid-cols-3 gap-3 rounded-xl border border-zinc-800/90 bg-surface-950/70 p-4 text-xs">
+                    <div>
+                      <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Total Documents</div>
+                      <div class="font-mono font-medium text-zinc-200 print-heading">${sortedDocs.length}</div>
+                    </div>
+                    <div>
+                      <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Export Date</div>
+                      <div class="font-mono font-medium text-zinc-200 print-heading">${escapeHtml(exportDate)}</div>
+                    </div>
+                    <div class="col-span-2 sm:col-span-1">
+                      <div class="text-[10px] uppercase tracking-wider text-zinc-500 print-muted mb-0.5">Author(s)</div>
+                      <div class="font-medium text-zinc-200 print-heading truncate">${escapeHtml(authorsDisplay)}</div>
+                    </div>
+                  </div>
+                </header>
+
+                <div class="print-heading flex items-baseline gap-2.5 pb-2 mb-4 border-b border-zinc-800/90">
+                  <h2 class="text-lg font-bold text-zinc-100 tracking-tight">Suite Index</h2>
+                </div>
+
+                <div class="overflow-x-auto">
+                  <table class="w-full text-xs border-collapse">
+                    <thead>
+                      <tr>
+                        <th>Doc ID</th>
+                        <th>Title</th>
+                        <th>Version</th>
+                        <th>Status</th>
+                        <th>Project / Module</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${indexRowsHtml}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            `;
+
+            const docsHtml = sortedDocs
+              .map((doc, idx) => `
+                <div id="print-doc-${idx}" class="print-doc-entry">
+                  ${buildDocPreviewHtml(doc, `doc-${idx}-`)}
+                </div>
+              `)
+              .join('');
+
+            if (wasWorkspaceHidden && activeWorkspace) {
+              activeWorkspace.classList.remove('hidden');
+            }
+            if (wasEmptyVisible && emptyView) {
+              emptyView.classList.add('hidden');
+            }
+            if (wasPreviewHidden && previewPane) {
+              previewPane.classList.remove('hidden');
+            }
+
+            if (previewContainer) {
+              previewContainer.innerHTML = coverHtml + docsHtml;
+              wrapPreviewTables(previewContainer);
+            }
+
+            await renderMermaidDiagrams('print');
+            await waitForPreviewImages();
+
+            if (document.fonts && document.fonts.ready) {
+              await document.fonts.ready.catch(() => {});
+            }
+
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            document.title = `TDD Forge Suite (${sortedDocs.length} Docs)`;
+
+            window.addEventListener('afterprint', () => { restoreAfterPrint(); }, { once: true });
+            window.print();
+
+            setTimeout(() => { restoreAfterPrint(); }, 400);
+          } catch (err) {
+            console.error('Export All PDF preparation failed:', err);
+            showToast('Could not prepare combined PDF export', 'error');
+            await restoreAfterPrint();
+          }
+        }
+
+        // Workspace Dropdown & Import/Export Triggers
+        const wsMenuBtn = document.getElementById('btn-workspace-menu');
+        const wsDropdown = document.getElementById('workspace-dropdown');
+        wsMenuBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          wsDropdown.classList.toggle('hidden');
+        });
+        document.addEventListener('click', () => wsDropdown.classList.add('hidden'));
+
+        document.getElementById('btn-export-all-json').addEventListener('click', exportWorkspaceJson);
+        document.getElementById('btn-sidebar-export-all').addEventListener('click', exportWorkspaceJson);
+        document.getElementById('btn-export-all-pdf').addEventListener('click', exportAllDocsAsPdf);
+        document.getElementById('btn-sidebar-export-all-pdf').addEventListener('click', exportAllDocsAsPdf);
+
+        const triggerImport = () => document.getElementById('json-import-input').click();
+        document.getElementById('btn-import-json-menu').addEventListener('click', triggerImport);
+        document.getElementById('btn-sidebar-import').addEventListener('click', triggerImport);
+        document.getElementById('btn-empty-import-json').addEventListener('click', triggerImport);
+
+        // Smart JSON Import (Supports single-doc or workspace backups, merges cleanly)
+        document.getElementById('json-import-input').addEventListener('change', (e) => {
+          const file = e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            try {
+              const parsed = JSON.parse(ev.target.result);
+              let rawList = [];
+              if (Array.isArray(parsed)) {
+                rawList = parsed;
+              } else if (Array.isArray(parsed.docs)) {
+                rawList = parsed.docs;
+              } else if (parsed.doc && typeof parsed.doc === 'object') {
+                rawList = [parsed.doc];
+              } else if (parsed.title && Array.isArray(parsed.sections)) {
+                rawList = [parsed];
+              }
+
+              const normalized = rawList.map(normalizeImportedDoc).filter(Boolean);
+              if (normalized.length === 0) {
+                throw new Error('No valid TDD documents found in JSON file.');
+              }
+
+              let addedCount = 0;
+              let updatedCount = 0;
+              let lastImportedId = null;
+
+              normalized.forEach((impDoc) => {
+                const existingIdx = state.docs.findIndex((d) => d.id === impDoc.id);
+                if (existingIdx !== -1) {
+                  state.docs[existingIdx] = impDoc;
+                  updatedCount++;
+                } else {
+                  state.docs.unshift(impDoc);
+                  addedCount++;
+                }
+                lastImportedId = impDoc.id;
+              });
+
+              if (lastImportedId) {
+                state.activeDocId = lastImportedId;
+              }
+
+              persistNow(false);
+              renderAll();
+
+              const summary = [
+                addedCount ? `${addedCount} added` : '',
+                updatedCount ? `${updatedCount} updated` : '',
+              ]
+                .filter(Boolean)
+                .join(', ');
+              showToast(`Import complete (${summary})`, 'success');
+            } catch (err) {
+              showToast('Import failed: invalid TDD Forge JSON file', 'error');
+            }
+          };
+          reader.readAsText(file);
+          e.target.value = '';
+        });
+
+        // Responsive Resize
+        window.addEventListener('resize', () => {
+          if (window.innerWidth < 1024 && state.viewMode === 'split') {
+            state.viewMode = 'editor';
+            applyViewMode();
+          }
+          applySidebarState();
+        });
+      }
+
+      /* ---------------------------------------------------------
+         17. INITIALIZE APPLICATION
+      --------------------------------------------------------- */
+      function init() {
+        loadState();
+        lucide.createIcons();
+        bindEvents();
+        applySidebarState();
+        renderAll();
+      }
+
+      document.addEventListener('DOMContentLoaded', init);
+    })();
+  </script>
+</body>
+</html>

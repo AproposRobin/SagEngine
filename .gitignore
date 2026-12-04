@@ -1,0 +1,9 @@
+/target
+/dist
+/.sag_cache
+**/.sag_cache
+**/*.wasm
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

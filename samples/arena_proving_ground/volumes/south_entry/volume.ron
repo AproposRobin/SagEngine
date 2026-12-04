@@ -1,0 +1,17 @@
+InformativeVolume(
+    id: "vol/south_entry",
+    name: "South Entry Vestibule",
+    shape: OrientedBox(center: (0.0, 3.0, 3.0), half_extents: (7.0, 4.0, 7.0), yaw_deg: 0.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.5,
+        max_jump_gap_m: 0.0,
+        max_dynamic_entities: 8,
+        role_tags: ["spawn_staging", "safe_zone", "tutorial_dash"],
+        portals: [
+            PortalDef(name: "courtyard_threshold", pos: (0.0, 0.0, -4.0), facing_deg: 0.0),
+        ],
+    ),
+    locked: false,
+)

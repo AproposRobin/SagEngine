@@ -1,0 +1,25 @@
+CommandBatch(
+    batch_id: 0,
+    actor: ExternalAgent("cli"),
+    reason: "Spawn waist-high flank cover on east corridor of sunken courtyard for tactical player dash staging",
+    verify: VerifySpec(
+        ticks: 120,
+        check_clipping: true,
+    ),
+    ops: [
+        SpawnEntity(
+            name: "FlankCover",
+            role: "cover",
+            slot_id: "slot://env/low_cover",
+            position: (9.0, 0.575, -10.0),
+            volume_id: Some("vol/sunken_courtyard"),
+            physics: Some(PhysicsBody(
+                kind: Static,
+                collider: Box(half_extents: (1.4, 0.575, 0.45)),
+                ccd: false,
+            )),
+            tags: ["cover", "tactical"],
+            persistent: true,
+        ),
+    ],
+)

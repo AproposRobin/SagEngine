@@ -1,0 +1,60 @@
+[package]
+name = "sag-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Unified Sagittarius Engine Phase 1 runner supporting dev windowed Director mode, headless BusDaemon verification, and stripped static shipping builds."
+
+[lib]
+name = "sag_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sag-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "Sagittarius"
+path = "src/gui_main.rs"
+
+[features]
+default = ["dev"]
+dev = ["director", "bus", "wasm-plugins", "render"]
+director = ["dep:sag-director", "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:rfd"]
+bus = ["dep:sag-bus"]
+wasm-plugins = ["dep:sag-plugins"]
+render = ["dep:sag-render", "dep:wgpu", "dep:winit"]
+shipping-static = ["render", "dep:player-dash"]
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-config = { workspace = true }
+sag-world = { workspace = true }
+sag-blueprints = { workspace = true }
+sag-sdk = { workspace = true }
+sag-assets = { workspace = true }
+
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ron = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+parking_lot = { workspace = true }
+blake3 = { workspace = true }
+
+# Optional dev / render / shipping dependencies
+sag-bus = { workspace = true, optional = true }
+sag-plugins = { workspace = true, optional = true }
+sag-render = { workspace = true, optional = true }
+sag-director = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }
+rfd = { version = "0.15", optional = true }
+player-dash = { package = "player_dash", path = "../../samples/arena_proving_ground/plugins/player_dash", optional = true }

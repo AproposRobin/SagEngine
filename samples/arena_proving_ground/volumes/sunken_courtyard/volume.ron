@@ -1,0 +1,18 @@
+InformativeVolume(
+    id: "vol/sunken_courtyard",
+    name: "Sunken Courtyard Arena",
+    shape: OrientedBox(center: (0.0, 4.0, -18.0), half_extents: (16.0, 6.0, 14.0), yaw_deg: 0.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.2,
+        max_jump_gap_m: 3.5,
+        max_dynamic_entities: 40,
+        role_tags: ["combat_arena", "dash_proving", "hazard_traversal", "sightline_cover"],
+        portals: [
+            PortalDef(name: "south_entry", pos: (0.0, 0.0, -4.0), facing_deg: 180.0),
+            PortalDef(name: "north_exit", pos: (0.0, 2.0, -32.0), facing_deg: 0.0),
+        ],
+    ),
+    locked: false,
+)

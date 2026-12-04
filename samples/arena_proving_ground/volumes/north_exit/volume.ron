@@ -1,0 +1,17 @@
+InformativeVolume(
+    id: "vol/north_exit",
+    name: "North Exit Sanctuary",
+    shape: OrientedBox(center: (0.0, 5.0, -38.0), half_extents: (8.0, 4.0, 6.0), yaw_deg: 0.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.5,
+        max_jump_gap_m: 2.0,
+        max_dynamic_entities: 12,
+        role_tags: ["objective_sanctuary", "exit_gate", "elevated_terrace"],
+        portals: [
+            PortalDef(name: "courtyard_return", pos: (0.0, 2.0, -32.0), facing_deg: 180.0),
+        ],
+    ),
+    locked: false,
+)

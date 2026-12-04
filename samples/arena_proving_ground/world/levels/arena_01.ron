@@ -1,0 +1,405 @@
+LevelManifest(
+  format_version: 1,
+  tick: 0,
+  entities: [
+    EntityRecord(
+      id: EntityId(1),
+      local_transform: Some(LocalTransform(
+        position: (0.0, -0.25, -17.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (16.0, 0.25, 27.0)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "ArenaFloor",
+        role: "floor",
+        slot_id: "slot://env/arena_floor",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["floor", "geometry"],
+    ),
+    EntityRecord(
+      id: EntityId(2),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 2.25, -43.6),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (15.15, 2.25, 0.4)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "WallNorth",
+        role: "perimeter_wall",
+        slot_id: "slot://env/arena_wall",
+        volume_id: Some("vol/north_exit"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "perimeter_wall"],
+    ),
+    EntityRecord(
+      id: EntityId(3),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 2.25, 9.6),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (15.15, 2.25, 0.4)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "WallSouth",
+        role: "perimeter_wall",
+        slot_id: "slot://env/arena_wall",
+        volume_id: Some("vol/south_entry"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "perimeter_wall"],
+    ),
+    EntityRecord(
+      id: EntityId(4),
+      local_transform: Some(LocalTransform(
+        position: (15.6, 2.25, -17.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.4, 2.25, 27.0)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "WallEast",
+        role: "perimeter_wall",
+        slot_id: "slot://env/arena_wall",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "perimeter_wall"],
+    ),
+    EntityRecord(
+      id: EntityId(5),
+      local_transform: Some(LocalTransform(
+        position: (-15.6, 2.25, -17.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.4, 2.25, 27.0)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "WallWest",
+        role: "perimeter_wall",
+        slot_id: "slot://env/arena_wall",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "perimeter_wall"],
+    ),
+    EntityRecord(
+      id: EntityId(6),
+      local_transform: Some(LocalTransform(
+        position: (-6.0, 2.1, -12.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.6, 2.1, 0.6)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "CourtyardPillar1",
+        role: "cover",
+        slot_id: "slot://env/courtyard_pillar",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["cover", "pillar"],
+    ),
+    EntityRecord(
+      id: EntityId(7),
+      local_transform: Some(LocalTransform(
+        position: (6.0, 2.1, -12.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.6, 2.1, 0.6)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "CourtyardPillar2",
+        role: "cover",
+        slot_id: "slot://env/courtyard_pillar",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["cover", "pillar"],
+    ),
+    EntityRecord(
+      id: EntityId(8),
+      local_transform: Some(LocalTransform(
+        position: (-6.0, 2.1, -24.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.6, 2.1, 0.6)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "CourtyardPillar3",
+        role: "cover",
+        slot_id: "slot://env/courtyard_pillar",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["cover", "pillar"],
+    ),
+    EntityRecord(
+      id: EntityId(9),
+      local_transform: Some(LocalTransform(
+        position: (6.0, 2.1, -24.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.6, 2.1, 0.6)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "CourtyardPillar4",
+        role: "cover",
+        slot_id: "slot://env/courtyard_pillar",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["cover", "pillar"],
+    ),
+    EntityRecord(
+      id: EntityId(10),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 0.575, -8.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.4, 0.575, 0.45)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "LowCover1",
+        role: "cover",
+        slot_id: "slot://env/low_cover",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "cover"],
+    ),
+    EntityRecord(
+      id: EntityId(11),
+      local_transform: Some(LocalTransform(
+        position: (-3.5, 0.575, -18.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.4, 0.575, 0.45)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "LowCover2",
+        role: "cover",
+        slot_id: "slot://env/low_cover",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "cover"],
+    ),
+    EntityRecord(
+      id: EntityId(12),
+      local_transform: Some(LocalTransform(
+        position: (3.5, 0.575, -18.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.4, 0.575, 0.45)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "LowCover3",
+        role: "cover",
+        slot_id: "slot://env/low_cover",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["barrier", "cover"],
+    ),
+    EntityRecord(
+      id: EntityId(13),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 0.01, -27.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "LavaPit",
+        role: "hazard",
+        slot_id: "slot://hazard/lava_pit",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: None,
+      )),
+      tags: ["hazard", "lava"],
+    ),
+    EntityRecord(
+      id: EntityId(14),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 0.05, 3.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SpawnPad",
+        role: "spawn",
+        slot_id: "slot://spawn/entry_pad",
+        volume_id: Some("vol/south_entry"),
+        blueprint_id: None,
+      )),
+      tags: ["spawn"],
+    ),
+    EntityRecord(
+      id: EntityId(15),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 1.8, -40.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.8, 1.8, 0.4)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "ExitGate",
+        role: "exit",
+        slot_id: "slot://interactive/exit_gate",
+        volume_id: Some("vol/north_exit"),
+        blueprint_id: None,
+      )),
+      tags: ["gate", "objective"],
+    ),
+    EntityRecord(
+      id: EntityId(16),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 1.0, 3.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 100.0,
+        max: 100.0,
+      )),
+      dash_state: Some(DashState(
+        remaining_cd: 0.0,
+        active_timer: 0.0,
+      )),
+      player_controlled: Some(PlayerControlled(
+        move_speed: 6.0,
+        jump_force: 7.5,
+        grounded: false,
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Dynamic,
+        collider: Capsule(
+          radius: 0.4,
+          half_height: 0.5,
+        ),
+        ccd: true,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "Player",
+        role: "player",
+        slot_id: "slot://char/player_avatar",
+        volume_id: Some("vol/south_entry"),
+        blueprint_id: None,
+        config_refs: ["movement", "dash"],
+      )),
+      tags: ["Player"],
+    ),
+    EntityRecord(
+      id: EntityId(17),
+      local_transform: Some(LocalTransform(
+        position: (-11.0, 1.0, -18.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      health: Some(Health(
+        current: 60.0,
+        max: 60.0,
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.6, 1.0, 0.6)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "TurretGuard1",
+        role: "turret",
+        slot_id: "slot://char/turret_guard",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: Some("bp/turret_guard"),
+        config_refs: ["turret"],
+      )),
+      tags: ["Turret", "enemy"],
+    ),
+    EntityRecord(
+      id: EntityId(18),
+      local_transform: Some(LocalTransform(
+        position: (11.0, 1.0, -18.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      health: Some(Health(
+        current: 60.0,
+        max: 60.0,
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.6, 1.0, 0.6)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "TurretGuard2",
+        role: "turret",
+        slot_id: "slot://char/turret_guard",
+        volume_id: Some("vol/sunken_courtyard"),
+        blueprint_id: Some("bp/turret_guard"),
+        config_refs: ["turret"],
+      )),
+      tags: ["Turret", "enemy"],
+    ),
+  ],
+)

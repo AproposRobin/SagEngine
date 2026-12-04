@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/sag-kernel",
+  "crates/sag-config",
+  "crates/sag-world",
+  "crates/sag-blueprints",
+  "crates/sag-sdk-macros",
+  "crates/sag-sdk",
+  "crates/sag-plugins",
+  "crates/sag-bus",
+  "crates/sag-cli",
+  "crates/sag-assets",
+  "crates/sag-render",
+  "crates/sag-director",
+  "crates/sag-app",
+  "samples/arena_proving_ground/plugins/player_dash",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Anthony Travis"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["serde", "bytemuck"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ron = "0.8"
+rmp-serde = "1.3"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand_chacha = "0.3"
+rand_core = "0.6"
+crossbeam-deque = "0.8"
+parking_lot = "0.12"
+smallvec = { version = "1.13", features = ["serde"] }
+blake3 = "1.5"
+bytemuck = { version = "1.19", features = ["derive"] }
+rapier3d = { version = "0.22", features = ["enhanced-determinism", "serde-serialize"] }
+wasmtime = "27"
+wgpu = "23"
+winit = "0.30"
+egui = "0.30"
+egui-wgpu = "0.30"
+egui-winit = "0.30"
+gltf = "1.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+notify = "7.0"
+clap = { version = "4.5", features = ["derive"] }
+ureq = { version = "2.10", features = ["json"] }
+syn = { version = "2.0", features = ["full"] }
+quote = "1.0"
+proc-macro2 = "1.0"
+
+# Internal crates
+sag-kernel = { path = "crates/sag-kernel" }
+sag-config = { path = "crates/sag-config" }
+sag-world = { path = "crates/sag-world" }
+sag-blueprints = { path = "crates/sag-blueprints" }
+sag-sdk-macros = { path = "crates/sag-sdk-macros" }
+sag-sdk = { path = "crates/sag-sdk" }
+sag-plugins = { path = "crates/sag-plugins" }
+sag-bus = { path = "crates/sag-bus" }
+sag-assets = { path = "crates/sag-assets" }
+sag-render = { path = "crates/sag-render" }
+sag-director = { path = "crates/sag-director" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

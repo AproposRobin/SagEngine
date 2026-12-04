@@ -1,0 +1,9 @@
+(
+    name: "Arena Proving Ground",
+    engine_version: "0.1.0",
+    start_level: "world/levels/arena_01.ron",
+    enabled_plugins: [
+        "player_dash",
+    ],
+    target_mode: "3d-first",
+)

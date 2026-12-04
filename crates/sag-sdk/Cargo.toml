@@ -1,0 +1,13 @@
+[package]
+name = "sag-sdk"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Lifetime-free gameplay plugin SDK and shared WASM/Native batch ABI for Sagittarius Engine"
+
+[dependencies]
+glam.workspace = true
+sag-sdk-macros.workspace = true
+serde.workspace = true
+serde_json.workspace = true

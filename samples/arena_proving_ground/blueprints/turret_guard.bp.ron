@@ -1,0 +1,32 @@
+BlueprintDoc(
+    id: "bp/turret_guard",
+    schema_version: 1,
+    target_archetype: ["Transform", "Health", "TurretConfig"],
+    state_machine: StateMachineDef(
+        initial: "Idle",
+        states: {
+            "Idle": StateDef(
+                on_tick: [
+                    SenseRadius(tag: "Player", radius: "@cfg.detect_range", out: "target"),
+                    IfHas(var: "target", then: [
+                        Transition("Tracking"),
+                    ]),
+                ],
+            ),
+            "Tracking": StateDef(
+                on_tick: [
+                    RotateToward(target: "target", speed_deg: "@cfg.turn_speed"),
+                    IfLineOfSight(target: "target", then: [
+                        CooldownGate(key: "fire", seconds: "@cfg.fire_cooldown", actions: [
+                            SpawnProjectile(slot: "slot://vfx/plasma_bolt", speed: "@cfg.bolt_speed"),
+                            PlayAudio(slot: "slot://sfx/turret_fire"),
+                        ]),
+                    ]),
+                    IfLostTarget(target: "target", timeout: "@cfg.lose_target_timeout", then: [
+                        Transition("Idle"),
+                    ]),
+                ],
+            ),
+        },
+    ),
+)

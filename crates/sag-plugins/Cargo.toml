@@ -1,0 +1,19 @@
+[package]
+name = "sag-plugins"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Hybrid Tier-2 plugin runtime for Sagittarius Engine: wasmtime sandboxed dev hot-reload and static native shipping execution."
+
+[dependencies]
+sag-kernel.workspace = true
+sag-config.workspace = true
+sag-world.workspace = true
+sag-sdk.workspace = true
+wasmtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "sag-world"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Custom AI-first Archetypal SoA ECS, CoW Snapshot Ring, Depth-Bucketed Hierarchy, Schema Registry, and Deterministic Rapier3D Physics Bridge for Sagittarius Engine"
+
+[dependencies]
+sag-kernel = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ron = { workspace = true }
+rapier3d = { workspace = true }
+smallvec = { workspace = true }
+blake3 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

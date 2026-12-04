@@ -1,0 +1,29 @@
+ReviserTicket(
+    id: "rev_0001",
+    status: ReadyForReview,
+    target: Entity(15),
+    camera_pose: CameraPose(
+        position: (-39.200977, 31.799744, -21.197462),
+        target: (-32.20815, 25.138508, -18.60357),
+        fov_deg: 60.0,
+    ),
+    context_hash: "ff11bc28816d32b96e7af95cc4ceec86495ce3c1f88a46194061a032c287f7a4",
+    thread: [
+        ReviserMessage(
+            author: "human",
+            timestamp_utc: 1796078537,
+            body: "This door should be bigger",
+        ),
+        ReviserMessage(
+            author: "ExternalAgent(antigravity)",
+            timestamp_utc: 1796078633,
+            body: "Scaled ExitGate (Entity 15) to 2.0x width/height and 1.5x depth. Press C to inspect, Acknowledge, or Revert!",
+        ),
+    ],
+    linked_batches: [
+        2,
+    ],
+    allow_lock_override: false,
+    volume_id: Some("vol/north_exit"),
+    target_deleted: false,
+)

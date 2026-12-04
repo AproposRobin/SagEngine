@@ -1,0 +1,18 @@
+[package]
+name = "sag-blueprints"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Tier-1 declarative logic blueprint schema validator and deterministic VM for Sagittarius Engine."
+
+[dependencies]
+sag-kernel.workspace = true
+sag-config.workspace = true
+sag-world.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ron.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
