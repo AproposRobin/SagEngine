@@ -3,11 +3,11 @@
 | Field | Value |
 | :--- | :--- |
 | **Document ID** | `TDD-001` |
-| **Status** | Draft |
+| **Status** | Approved |
 | **Version** | v2.0 |
 | **Author** | Anthony Travis |
-| **Project / Module** | AIGameEngine / Core |
-| **Last Updated** | Dec 1, 2026 |
+| **Project / Module** | Sagittarius Engine / Core |
+| **Last Updated** | Dec 4, 2026 |
 
 ## Table of Contents
 1. [Executive Summary & Pillars](#1-executive-summary-pillars)
@@ -20,302 +20,353 @@
 
 ## 1. Executive Summary & Pillars
 
-**Project SA** (*Sagittarius A\**, where the engine name comes from) is an uncompromised modern game engine designed so creators require **zero coding knowledge**—while keeping **100% real, clean, human-editable Rust code** underneath every system.
+**Project SA** (*Sagittarius A\**, where the engine name comes from) is an uncompromised, extreme-scale modern game engine designed so creators require **zero coding knowledge**—while keeping **100% real, clean, human-editable Rust code** underneath every system.
 
-Traditional game engines (Unity, Unreal, Godot) retrofitted with external MCP wrappers still saddle both humans and AI agents with decades of legacy editor friction: multi-second domain reloads, sprawling Content Browsers, opaque binary prefabs, cluttered 50-field component inspectors, and non-deterministic play-in-editor loops. **Sagittarius Engine v2.0** removes that friction from the ground up. A creator opens `Sagittarius.exe`, clicks **Open Engine for Connect**, attaches their preferred CLI coding agent (Antigravity, Claude Code, Codex, or a local CLI agent), directs the world through a clean modern viewport and shared **Engine Message Board**, refines object archetypes in an isolated **Object Editor Preview Viewport**, and playtests instantly in true isolated **Play-In-Editor (PIE)**—including multi-window local multiplayer.
+Traditional game engines (Unity, Unreal, Godot) retrofitted with external MCP wrappers still saddle both humans and AI agents with decades of legacy editor friction: multi-second domain reloads, sprawling Content Browsers, opaque binary prefabs, cluttered 50-field component inspectors, single-server scale bottlenecks, and non-deterministic play-in-editor loops. **Sagittarius Engine v2.0** removes that friction from the ground up while scaling cleanly from nimble single-arena prototypes to **`100,000–1,000,000+` entity open worlds and `1,000+` player seamless server-meshed universes**. A creator opens `Sagittarius.exe`, clicks **Open Engine for Connect**, attaches their preferred CLI coding agent (Antigravity, Claude Code, Codex, or a local CLI agent), directs the world through a clean modern viewport and shared **Engine Message Board**, refines object archetypes in an isolated **Object Editor Preview Viewport**, and playtests instantly in true isolated **Play-In-Editor (PIE)**—including multi-window multiplayer and multi-node server-mesh simulation.
 
 ### Core Design Pillars (v2.0)
 
-1. **Zero Coding Required, 100% Real Rust Underneath** — Creators express game rules, level layouts, and component changes visually and in plain English; connected CLI coding agents author clean, idiomatic, git-friendly Rust plugins, declarative blueprints, and deterministic RON manifests that any human engineer can also inspect or edit directly.
-2. **Open Engine for Connect & Shared Engine Message Board** — No brittle API-key chatboxes embedded inside the renderer. Creators click **Open Engine for Connect** in `Sagittarius.exe` to expose a secure loopback IPC session (`127.0.0.1:0` in `.sag_cache/daemon.json`) and attach any CLI coding agent. Human intent and agent execution synchronize through the shared **Engine Message Board** (`.sag/board.jsonl` + live IPC stream + dockable viewport panel) carrying Game/Level Direction Prompts, Reviser notifications, Object Editor component requests, volume updates, and verified batch commits.
-3. **Modern Viewport-Only Workspace with Dockable Panels (Zero Content Browser)** — `Sagittarius.exe` presents a sleek, unobstructed 3D engine viewport backed by ImGui-style dockable and moveable panels (`egui_dock`). There is **no traditional Content Browser, folder tree, or table of contents**. Every mesh, texture, audio clip, and shared config is **owned directly by its object archetype** (`objects/<archetype_id>/`). Clicking an object reveals brief, mild object identity only; entering explicit **Transform Mode** activates an interactive **3D Viewport Gizmo** plus a transient dockable `Location / Rotation / Scale` panel.
-4. **Isolated Object Editor Preview Viewport** — Any object archetype opens in a dedicated, isolated 3D preview viewport (inspired by Unreal's Blueprint `AActor` viewport—without requiring coding or node graphs) to inspect or swap owned assets, tune attached shared configs, inspect existing components, and add or request new components that propagate cleanly across all instances of that archetype.
-5. **True Play-In-Editor (PIE), Classic Gameplay Framework & Multi-Window Multiplayer** — Uncompromised engine foundations from day one: non-retained isolated PIE world forks (**Play from Player Start** / **Play from Here**, cleanly discarded on Stop so playtesting never mutates the authored level), first-class **`GameMode`**, **`PlayerStart`**, **`PlayerController`**, **`Pawn`/`Character`**, **`Possess`/`Unpossess`**, and **Multi-Window PIE** opening `1..4` simultaneous visual windows on a shared GPU device to test multiplayer live.
-6. **Universal CLI Agent Accessibility & Two-Tier Authoring** — Progressive Schema Discovery (`< 1 KB` root manifest), Tier-1 Declarative Logic Blueprints (RON/JSON, `< 1 ms` validation), and Tier-2 Lifetime-Free Macro Rust/WASM SDK empower frontier coding agents and compact local CLI agents alike.
-7. **Dual-Mode Perception & Art-Source Agnostic Ownership** — Symbolic spatial probes (reachability, sightlines, clearances, clipping) pair with on-demand Multi-Pass Agent Vision captures. Semantic parametric proxies let levels boot immediately while drop-in human `.glb`/`.ktx2`/`.wav` overrides replace object-owned assets seamlessly without breaking physics or gameplay.
-8. **Object-Attached Shared Configs & Deterministic Release Baking** — Gameplay tuning (movement speed, gravity, cooldowns, recoil, economy) lives in schema-validated shared configs referenced by archetypes via `config_refs` with `human_tuned` lock protection. Shipping builds bake configs into read-only `ConfigHandle(u16)` structs by default (anti-tamper, multiplayer determinism, console cert), with opt-in moddable overrides for PC.
+1. **Zero Coding Required, 100% Real Rust Underneath** — Creators express game rules, level layouts, and component changes visually and in plain English; connected CLI coding agents author clean, idiomatic, git-friendly Rust plugins, declarative bytecode blueprints, and deterministic RON manifests that any human engineer can inspect or edit directly.
+2. **Open Engine for Connect & Append-Only Shared Engine Message Board** — Zero brittle API-key chatboxes or cloud HTTP clients inside the engine. Creators click **Open Engine for Connect** in `Sagittarius.exe` to expose an authenticated loopback IPC session (`127.0.0.1:0` in `.sag_cache/daemon.json` with `90s` renewable CLI session leases and `.sag_cache/editor.lock` split-brain protection). Human intent and agent execution synchronize through the immutable append-only **Engine Message Board** (`.sag/board.jsonl` + live IPC stream + dockable panel).
+3. **Viewport-First Workspace (`>= 75%` Clear Area) + Summonable Pro Docks (Zero Content Browser)** — `Sagittarius.exe` presents an unobstructed 3D viewport backed by `egui_dock` with **no traditional Content Browser or folder tree**. Clicking an object reveals brief, mild identity only; explicit **Transform Mode** (`W`/`E`/`R`, while fly-camera `W/A/S/D/E/Q` is gated behind `RMB`) activates an interactive **3D Viewport Gizmo** plus a transient `Location / Rotation / Scale` panel. Power users working at `100k–1M+` scale summon opt-in **Pro Docks** (`Ctrl+K` visual semantic palette, virtualized `show_rows` 1M-entity scene filter, `256m` World Cell streaming minimap, Server-Mesh zone visualizer, and terrain/foliage brushes).
+4. **Isolated Object Editor Preview Viewport & Two-Layer CAS Assets** — Every game object owns its logical bundle under `objects/<archetype_id>/` (`ObjectArchetypeId(u64)`) and opens on a dedicated studio-lit 3D preview stage (`<= 1024x1024`, `768x768` nominal, dirty-only). Underneath, `sag-assets` deduplicates cooked meshes (`.sagmesh` `28 B/vtx` MikkTSpace + 4 `meshopt` LODs), KTX2 PBR textures (`.sagtex` `BC7`/`BC5`/`ASTC`), skeletons, and Opus audio in a content-addressed `BLAKE3` (`AssetId(u128)`) pool with zero duplicate disk or VRAM cost.
+5. **Multi-Scale `256m` Cell-Relative Worlds & Pluggable Persistence** — Seamless open worlds scale beyond `16,000+ km` without 32-bit float jitter using **`256m` Cell-Relative Coordinates (`WorldPos { cell: IVec3, local: Vec3 }`)** paired with Camera-Relative (`RTE`) GPU rendering, asynchronous `WorldCell` + HLOD streaming, and a pluggable **`WorldPersistenceBackend`** (`.sag_state/` embedded cell-delta WAL + async MMO database adapter).
+6. **True CoW PIE, Classic Gameplay Framework & Dual-Plugin Multiplayer** — Non-retained Copy-on-Write PIE world forks (`<= 0.5 ms` ECS/static-BVH fork, `< 15 ms` single-window PIE, `<= 150 ms` 4-window MP PIE) uphold first-class **`GameModeRules`**, **`PlayerStart`**, **`PlayerController`**, **`Pawn`**, and **`Possess`/`Unpossess`**. Core `sag-net` (`NetTopologyDriver`) powers two specialized server plugins: **`sag-net-standard`** (2–250p authoritative single-server & opt-in 2–8p deterministic lockstep) and **`sag-net-mesh`** (1,000+ player Star Citizen–style seamless dynamic server meshing via persistent `sag-gateway` edge sessions, `256m` cell clustering, `64m` hot-cell splitting, nested object-container authority, and `256m` boundary ghost halos).
+7. **GPU-Driven Clustered Forward+ PBR & Complete Large-World Pillars** — `sag-render` runs **2-Phase GPU Hi-Z Occlusion Culling + `multi_draw_indexed_indirect`**, Bindless descriptors, Infinite Reverse-Z, **`16x9x24` 3D Froxel Forward+**, `4096x4096–8192x8192` Shadow Atlas CSM/VSM, Hillaire Sky/IBL, and `GTAO -> TAA -> Dual-Kawase Bloom -> AgX`, unified with **`TDD-007`**'s GPU Clipmap Terrain & Indirect Foliage (`sag-terrain`), Skeletal Animation (`sag-anim`), `kira` 3D Spatial Audio (`sag-audio`), GPU Compute VFX (`sag-vfx`), and Shipping Runtime HUD (`sag-ui`).
+8. **3-Tier Hybrid Gameplay Runtime & `ConfigHandle(u16)` Release Baking** — Combines Tier-1 flat bytecode RON Blueprints (`sag-blueprints`), Tier-2 `wasm32-unknown-unknown` sandboxes on **Wasmtime `>= 29`** with the zero-encode **`SagColumnView` 16 KiB Chunk Window ABI** (plus opt-in `NativeDylib`), and Tier-3 static-linked native Rust in shipping builds—backed by `.rodata` `BakedConfigTable` (`ConfigHandle(u16)`) tuning tables with `human_tuned` locks and opt-in PC mod overlays.
 
 ### Locked Architectural Decisions (v2.0)
 
 | Decision Area | Locked v2.0 Specification | Deep-Dive TDD |
 | :--- | :--- | :--- |
-| **Product Distribution Model** | Standalone native GUI binary (`Sagittarius.exe`, `windows_subsystem = "windows"`, Startup Project Launcher, `%APPDATA%\SagittariusEngine\`) paired with `sag.exe` CLI for connected agents | `TDD-001`, `TDD-003` |
-| **Agent Connection & Collaboration** | **Open Engine for Connect** (`sag connect`, loopback TCP `127.0.0.1:0` in `.sag_cache/daemon.json`) + **Shared Engine Message Board** (`.sag/board.jsonl` + live IPC stream + dockable panel) | `TDD-002` |
-| **Viewport & Panel Architecture** | **Modern Viewport-Only Workspace** using ImGui-style dockable/moveable panels (`egui_dock`), zero Content Browser/folder tree, mild object identity, explicit **Transform Mode** (3D Gizmo + transient `Location/Rotation/Scale` panel) | `TDD-003` |
-| **Object Authoring Surface** | **Isolated Object Editor Preview Viewport** per `ObjectArchetype` (studio preview stage, owned assets, shared configs, component list, `+ Add / Modify Component` requests to the Message Board) | `TDD-003`, `TDD-004`, `TDD-005` |
-| **Asset Ownership Model** | **Object-Owned Asset Model** (`objects/<archetype_id>/` + `overrides/`): meshes, textures, audio, sockets, and colliders belong directly to their archetype; parametric proxies auto-upgrade on `.glb`/`.ktx2`/`.wav` drop-in | `TDD-004`, `TDD-005` |
-| **PIE & Gameplay Framework** | **True Isolated CoW PIE World Forks** (**Play from Player Start** / **Play from Here**, discarded on Stop) + first-class **`GameMode`**, **`PlayerStart`**, **`PlayerController`**, **`Pawn`/`Character`**, **`Possess`/`Unpossess`** + **Multi-Window PIE** (`1..4` windows) | `TDD-003`, `TDD-004`, `TDD-006` |
-| **Authoring & Runtime Core** | Custom Archetypal SoA ECS (`sag-world`) with CoW snapshots + Two-Tier Authoring (Tier-1 RON Blueprints + Tier-2 Macro Rust/WASM SDK) + proven crates (`wgpu 23`, `rapier3d`, `wasmtime`, `kira`, `winit 0.30`, `egui 0.30`) | `TDD-002`, `TDD-004`, `TDD-005` |
-| **Canonical On-Disk Storage** | **100% Deterministic Text Manifests (RON/TOML/MD/JSONL)** (`objects/`, `volumes/`, `world/`, `blueprints/`, `configs/`, `plugins/`, `.sag/board.jsonl`) + gitignored `.sag_cache/` | `TDD-002`, `TDD-004` |
+| **Product Distribution & Build Cooker** | Native GUI Studio (`Sagittarius.exe`, `windows_subsystem = "windows"`, `%APPDATA%/SagittariusEngine/recent_projects.json` & `dock_layout.ron`), headless `sag-server` / `sag-gateway`, and standalone `sag.exe` CLI with `sag build --release` external project AOT + `.sagpak` CAS cooker | `TDD-001`, `TDD-002`, `TDD-003` |
+| **Agent Connection & Collaboration** | **Open Engine for Connect** (`BusRequest.auth` token, `90s` renewable CLI leases, `.sag_cache/editor.lock` split-brain guard) + immutable append-only `.sag/board.jsonl` (`BoardAck` & `VerificationReport`) + wait-free `ArcSwap<PublishedWorldView>` & `memmap2` SHM slab | `TDD-002` |
+| **Viewport UX & Summonable Pro Docks** | `>= 75%` clear viewport default (`egui_dock`), zero Content Browser, mild identity chip, `RMB` fly-cam + `W/E/R/Q` 3D Gizmos (`EulerRot::YXZ` `[yaw, pitch, roll]` deg), 256-step `O(delta)` `UndoStack`, plus Summonable Pro Docks (`Ctrl+K` palette, virtualized 1M-entity filter, Cell Minimap, Mesh Zone Visualizer) | `TDD-003` |
+| **Dynamic SoA ECS, Coordinates & Physics** | Immutable `EntityId(u64)`, up to `65,535` dynamic `Pod` components in 64B-aligned CoW `ChunkPage`s, `ObjectArchetypeId(u64)` vs `EcsTableId(u32)`, **`256m` Cell-Relative `WorldPos`**, `WorldPersistenceBackend`, and pure-Rust `rapier3d` behind **`PhysicsBackend`** (`SharedStaticPhysics` + incremental dynamic islands + swept KCC) | `TDD-004` |
+| **3-Tier Scripting & Config Baking** | Flat bytecode `BlueprintVm` (v2 RON) + **`wasm32-unknown-unknown` on Wasmtime `>= 29`** (fuel + 50 ms epoch watchdog, zero-encode `SagColumnView` ABI) + Static Native AOT shipping + `.rodata` `ConfigHandle(u16)` `BakedConfigTable` | `TDD-004` |
+| **GPU-Driven Renderer & CAS Assets** | Two-layer `objects/<id>/` UX over `BLAKE3` CAS pool (`.sagmesh` MikkTSpace/`meshopt` LODs, `.sagtex` KTX2 `BC7`/`BC5`/`ASTC` mip-streamer) + `SharedGpuContext` `RenderGraph` (`RhiDevice`, 2-phase Hi-Z + `multi_draw_indexed_indirect`, Bindless, `16x9x24` Froxel Forward+, Shadow Atlas CSM, Sky/IBL, `GTAO -> TAA -> Bloom -> AgX`) | `TDD-005` |
+| **Dual-Plugin Multiplayer & Server Meshing** | Core `sag-net` Replication Layer (`NetEntityId(u64)`, 16B `PacketHeader`, QUIC RFC 9221 datagrams/streams, `PredictionIsland`, `HitboxHistoryRing`) + **`sag-net-standard`** (`2–250p` single-server & `2–8p` Lockstep) + **`sag-net-mesh`** (`1,000+p` dynamic server meshing via `sag-gateway`, `256m`/`64m` cell authority, `256m` Ghost Halo) | `TDD-006` |
+| **Large-World Runtime Pillars** | GPU Clipmap Terrain & Indirect Foliage (`sag-terrain`), glTF Skeletal Animation & State Machines (`sag-anim`), `kira` 3D Spatial Audio (`sag-audio`), GPU Compute VFX (`sag-vfx`), and Zero-Editor-Dep Shipping Runtime HUD (`sag-ui`) | `TDD-007` |
 
-### v1 Prototype → v2.0 Realignment Delta Table
+### v1 Prototype to v2.0 Large-Scale Realignment Delta Table
 
-Phase 1 built and verified our 14-crate Rust workspace core (achieving **6,673 ticks/sec** headless simulation throughput). **v2.0** preserves every proven low-level engine foundation while decisively replacing early prototype UX experiments with an uncompromised, modern architecture:
-
-| Capability Area | Verified v1 Prototype Baseline (14 Crates) | v2.0 Realignment Status | v2.0 Target Architecture |
+| Capability Area | v1 Prototype Baseline (14 Crates) | v2.0 Realignment Status | v2.0 Approved Target Architecture |
 | :--- | :--- | :--- | :--- |
-| **Custom Archetypal ECS & CoW Snapshots (`sag-world`)** | Verified at **6,673 ticks/sec** headless; 16 KiB SoA chunks, depth-bucketed hierarchy | **Carries Forward + Extended** | Extended with isolated `WorldInstance` PIE forks, `ObjectArchetype` propagation, and first-class Gameplay Framework |
-| **Physics, Audio & Renderer (`rapier3d`, `kira`, `wgpu 23`)** | Forward+ PBR, triplanar parametric proxies, `enhanced-determinism` physics, `R32Uint` picking | **Carries Forward + Extended** | Extended with 3D Transform Gizmo render/picking pass, Object Editor Preview target, and Multi-Window PIE surfaces on shared `wgpu::Device` |
-| **Hybrid Plugin Runtime (`sag-plugins`)** | WIT/WASM sandbox (`wasmtime`), lifetime-free Rust macros, static AOT shipping compilation | **Carries Forward + Hardened** | Retains clean human- & agent-editable Rust crates; adds cooperative epoch interruption for Windows MSVC Wasmtime safety |
-| **Loopback TCP Daemon & `sag.exe` CLI (`sag-bus`)** | Loopback TCP JSON-RPC 2.0 (`127.0.0.1:0`), Progressive Schema Discovery, Tier-1 Blueprints, Probes, `LockGuard` | **Carries Forward + Rebuilt Collaboration** | Adds **Open Engine for Connect** handshake (`sag connect`) and **Shared Engine Message Board** (`.sag/board.jsonl` + live IPC `sag board`) |
-| **AI Interaction Surface** | Single-shot in-viewport HTTP API-key chatbox + multi-provider credential panel | **Removed / Replaced** | Replaced entirely by **Open Engine for Connect** + **Shared Engine Message Board** driving any external CLI coding agent |
-| **Viewport UI & Object Editing (`sag-director`)** | Fixed overlay panels + always-on inspector transform sliders | **Rebuilt for v2.0** | Modern viewport-only layout with **`egui_dock` dockable panels**, mild object identity, explicit **Transform Mode** (3D Gizmo + transient panel), and **Object Editor Preview Viewport** |
-| **Asset Organization** | Flat `assets/slots.ron` + `assets/overrides/` directory | **Rebuilt for v2.0** | **Object-Owned Asset Model** (`objects/<archetype_id>/` + `overrides/`) with **zero Content Browser / folder tree** |
-| **Playtesting & Multiplayer Verification** | In-place playtest toggle mutating live scene; single-process headless net harness only | **Rebuilt + Extended** | **True Non-Retained PIE World Forks** (`Play from Player Start` / `Play from Here`, clean discard on Stop), **`GameMode`/`PlayerStart`/`PlayerController`/`Pawn`/`Possess`**, and **Multi-Window Visual MP PIE** alongside headless `SimNetBus` |
-| **Informative Volumes, Revisers, Configs & Change-Ledger** | `Smart|Objects|Volumes` picking, "+ Place Volume Here", Reviser auto-resolve, `config_refs` + `ConfigHandle(u16)` baking | **Carries Forward** | Integrated cleanly into dockable panels and connected to the Shared Engine Message Board |
+| **Kernel, Scheduler & Clock (`sag-kernel`)** | Single-threaded loop, `f32` clock, fixed panicking `FrameArena`, unexecuted `TickDag` | **Upgraded to Parallel Core** | Global `crossbeam-deque` `JobPool` shared across PIE worlds, `ComponentId(u16)` bitset DAG, deterministic `CommandBuffer` merge, `u64` ns `FixedClock` w/ `ppm_adjust`, `ChunkSlabAllocator`, paged `FrameArena`, `libm`, 256-tick `prof` histogram |
+| **ECS, Coordinates & Physics (`sag-world`)** | Hardcoded 7+1 components, flat `f32` coords, full Rapier rebuild on spawn/despawn | **Rebuilt for 1M+ Scale** | `65,535` dynamic `Pod` components, write-only deferred CoW `ChunkColMut`, `PagedSparseSet`, `256m` `WorldPos` + `WorldCell` streaming, `WorldPersistenceBackend`, `PhysicsBackend` (`SharedStaticPhysics` + incremental dynamic islands + swept KCC) |
+| **Hybrid Plugin & Blueprint Runtime** | Dash-hardcoded `EntityBatchRow`, Wasmtime 27 (`/GS` `0xc0000409` crash), AST-cloning Blueprints | **Hardened & Generalized** | Stateless `SagPlugin`, Wasmtime `>= 29` fuel + epoch watchdog, generic `SagColumnView` 16 KiB window ABI on `wasm32-unknown-unknown`, auto MSVC linker discovery, flat bytecode `BlueprintVm` v2 |
+| **Control Bus & AI Surface (`sag-bus`, `sag-cli`)** | In-engine `ureq` HTTP LLM chat + 7 v1 CLI commands + coarse `RwLock` | **Purged & Rebuilt Lock-Free** | `ureq`/LLM chat deleted; Open-for-Connect token/`90s` leases, `.sag_cache/editor.lock`, immutable `.sag/board.jsonl`, `ArcSwap<PublishedWorldView>`, `memmap2` SHM slab, 22 `BusOp`s, 16 CLI verb families + `--instance` |
+| **Viewport UX & Object Editing (`sag-director`)** | Floating windows, always-on sliders, `O(N)` UI scans, continuous sim in Designer mode | **Rebuilt for v2.0** | `egui_dock` (`>= 75%` viewport), mild identity chip, `RMB` fly-cam + `W/E/R/Q` 3D Gizmos, dirty-only Object Editor Preview, `Smart / Objects / Volumes` 3-tier async picker, `UndoStack`, Summonable Pro Docks |
+| **Assets & Renderer (`sag-assets`, `sag-render`)** | v1 `assets/slots.ron`, geometry-only glTF, 32-light loop, per-frame `R32Uint` + `Maintain::Wait` | **Upgraded to GPU-Driven** | `objects/<id>/` over `BLAKE3` CAS (`.sagmesh` MikkTSpace/LODs, `.sagtex` KTX2 mip-stream), `SharedGpuContext` `RenderGraph`, 2-phase Hi-Z + `multi_draw_indexed_indirect`, Bindless, `16x9x24` Froxel Forward+, Shadow Atlas CSM, Sky/IBL, `GTAO -> TAA -> Bloom -> AgX` |
+| **Large-World Runtime Pillars (`TDD-007`)** | Absent (`kira` unimplemented, no terrain, skinning, VFX, or shipping HUD) | **New First-Class Crates** | `sag-terrain` (clipmaps + GPU foliage), `sag-anim` (glTF skinning + state machines), `sag-audio` (`kira` 3D DSP + Multi-PIE focus mute), `sag-vfx` (GPU compute particles), `sag-ui` (shipping HUD) |
+| **PIE & Multiplayer (`sag-net*`)** | In-place live world playtest toggle; zero networking crates | **New Dual-Plugin Net Stack** | CoW `WorldManager` PIE (`1..4` windows w/ `Mailbox` unfocused swapchains), `GameModeRules`/`PlayerStart`/`PlayerController`/`Pawn`/`Possess`, `sag-net` + `sag-net-standard` (`2–250p`) + `sag-net-mesh` (`1,000+p` dynamic server meshing) |
 
 ### Delivery Phases
 
 | Phase | Target Scope | Key Deliverables |
 | :--- | :--- | :--- |
-| **Phase 1 (v1 Core — Verified)** | 14-Crate Rust Core Foundation | `sag-world` CoW ECS (**6,673 ticks/sec**), `wgpu 23` Forward+ PBR, `rapier3d`, `sag-plugins` WASM/AOT, loopback TCP `sag-bus`, standalone `Sagittarius.exe` + `sag.exe` |
-| **Phase 2 (v2.0 Realignment Core)** | Modern Dockable UX, Connect + Message Board, Object Editor & True PIE | **Open Engine for Connect** + `.sag/board.jsonl` Message Board, `egui_dock` workspace, Explicit 3D Transform Gizmo + transient panel, Isolated **Object Editor Preview Viewport**, Object-Owned Archetypes, **True Isolated PIE** + `GameMode`/`PlayerStart`/`PlayerController`/`Pawn`/`Possess` |
-| **Phase 3 (Multi-Window MP PIE & `sag-net`)** | PC • Visual & Headless Multiplayer | Multi-Window PIE (`1..4` simultaneous windows on shared `wgpu::Device`), Gameplay Framework replication (`Possess`/`Unpossess`), `#[sag_component(replicate)]`, Volume-aware interest management, headless `SimNetBus` |
-| **Phase 4 (Multi-Platform & Shipping)** | Mobile (iOS/Android) • Consoles (PS/Xbox/Switch) | Static AOT native plugin linking (zero JIT/dylib), Console RHI backends, Cooked Object-Owned Asset & `ConfigHandle(u16)` bundles, certification compliance |
+| **Phase 1 (v1 Core — Baseline Committed)** | 14-Crate Prototype Baseline | Initial CoW SoA prototype, procedural proxies, loopback JSON-RPC scaffolding, standalone `Sagittarius.exe` + `sag.exe` committed to Git |
+| **Phase 2 (Spec Sync, Dynamic ECS, Connect & Local PIE)** | PC • Foundation, Collaboration & True PIE | **Phase 2A:** Approved `TDD-001`..`TDD-007` (`0` drift). **Phase 2B:** `JobPool`, `u64` ns clock, `BakedConfigTable`, dynamic `ChunkPage`s, `PhysicsBackend` (`SharedStaticPhysics`), `WorldCell`, Wasmtime `>= 29` `SagColumnView`, bytecode `BlueprintVm`. **Phase 2C:** Connect gate + `.sag/board.jsonl`, `ArcSwap`, CAS `sag-assets`, `sag-audio`, CoW PIE + Gameplay Framework, `egui_dock` `sag-director` + Pro Docks |
+| **Phase 3 (GPU-Driven Clustered PBR & Large-World Pillars)** | PC & Headless Linux/Win • Extreme Scale | `SharedGpuContext` `RenderGraph`, 2-phase GPU Hi-Z + `multi_draw_indexed_indirect`, Bindless, `16x9x24` Froxel Forward+, Shadow Atlas CSM, Hillaire Sky/IBL, `GTAO -> TAA -> Bloom -> AgX`, `256m` `WorldCell` + HLOD streaming, and `TDD-007` (`sag-terrain`, `sag-anim`, `sag-vfx`, `sag-ui`) |
+| **Phase 4 (Multiplayer, Server Meshing, Mobile/Consoles & Cooker)** | PC, Dedicated Cluster, Mobile & Consoles | `sag-net` + `sag-net-standard` (`2–250p`) + `sag-net-mesh` (`1,000+p` + `sag-gateway` + `WorldPersistenceBackend`), 4-Window Multi-PIE, `SimNetBus` CI gate, Tier-2 Mobile (`iOS`/`Android`) & Console RHI/Socket backends (**PS5 `AGC`, Xbox `GDK/DX12`, Nintendo Switch `NVN`**), and standalone `sag build --release` AOT + `.sagpak` cooker |
 
 ## 2. System Architecture & Ownership
 
 ### Core Technical Stack
 
-- **Core Language:** Rust (memory-safe, zero-cost abstractions, fearless concurrency, `no_std`-compatible simulation core, 100% real human-editable game code underneath).
-- **Distribution Binaries:** Standalone native GUI binary (`Sagittarius.exe`, built with `windows_subsystem = "windows"` and Startup Project Launcher) paired with `sag.exe` CLI for connected external CLI coding agents; user-local launcher and dock-layout state lives in `%APPDATA%\SagittariusEngine\`.
-- **Architecture:** Custom Data-Oriented Archetypal SoA ECS with CoW `WorldInstance` isolation (Authored Editor World vs. 1..N PIE World Forks), Classic Gameplay Framework (`GameMode`, `PlayerStart`, `PlayerController`, `Pawn`/`Character`, `Possess`/`Unpossess`), Depth-Bucketed Hierarchy, Lock-Free Work-Stealing Worker Pool, Deterministic Fixed-Timestep Simulation.
-- **Composed Low-Level Crates (Behind Engine Traits):** `wgpu 23` (multi-viewport / multi-window RHI), `rapier3d` (`enhanced-determinism`), `wasmtime` (WASM Component Model sandbox), `kira` (audio), `winit 0.30` (multi-window/input), `egui 0.30` + `egui_dock` (ImGui-style dockable viewport panels).
-- **Target Platforms:** PC (Windows, Linux, macOS), Mobile (iOS, Android), Consoles (PlayStation, Xbox, Nintendo).
+- **Core Language & Determinism:** Rust (`2021` edition, memory-safe, zero-cost abstractions, simulation crates restricted from `HashMap`/`SystemTime`/`thread_rng` via Clippy lints and standardized on pure-Rust `libm` transcendental math for bit-identical Windows/Linux/macOS/WASM simulation).
+- **Distribution Binaries:**
+  - `Sagittarius.exe` (`sag-app` GUI Studio, `windows_subsystem = "windows"`, Startup Project Launcher, user-local state in `%APPDATA%/SagittariusEngine/recent_projects.json` & `dock_layout.ron`) + `sag-app` CLI runner.
+  - `sag.exe` (`sag-cli`, 16 verb families + `--instance` router + `sag build` standalone release cooker).
+  - `sag-server` (stripped `< 64 MB` headless dedicated server hosting `sag-net-standard` or `sag-net-mesh` worker role) & `sag-gateway` (stateless QUIC client edge router + replication aggregator for `sag-net-mesh` clusters).
+- **Engine Trait Boundaries:**
+  - **`PhysicsBackend`** (`sag-world`): Wraps pure-Rust `rapier3d` (`enhanced-determinism`, zero-copy `Arc<SharedStaticPhysics>`, incremental dynamic islands, terrain heightfields, swept `KinematicCharacterController`) cleanly so alternative solvers can plug in without gameplay edits.
+  - **`WorldPersistenceBackend`** (`sag-world`): Pluggable `.sag_state/` embedded cell-delta WAL (`EmbeddedWalPersistence`) and async distributed MMO database adapter (`AsyncClusterPersistence`).
+  - **`RhiDevice` & `RenderGraph`** (`sag-render`): Wraps `wgpu 23` (`DX12`, `Vulkan`, `Metal` Bindless + Indirect on Tier-1 PC; `Texture2DArray` fallback on Mobile; Phase 4 Console backends **PS5 `AGC`, Xbox `GDK/DX12`, Switch `NVN`**).
+  - **`AudioBackend`** (`sag-audio`): Wraps `kira` 3D spatial DSP (`KiraAudioBackend` for client/PIE, `NullAudioBackend` for headless servers).
+  - **`NetTopologyDriver` & `NetTransport`** (`sag-net`): Decouples replication and Gameplay Framework authority across `sag-net-standard` and `sag-net-mesh` over QUIC (`quinn` RFC 9221 datagrams + streams), encrypted UDP (`ChaCha20-Poly1305`), Multi-PIE Loopback, and virtual-clock `SimNetBus`.
 
-### Layered Subsystem Architecture
+### Layered Workspace Crate Architecture
 
 ```mermaid
 flowchart TD
-  subgraph Workspace["Modern Viewport Workspace (sag-director / Sagittarius.exe)"]
-    MainVP["Main Level Viewport + 3D Transform Gizmo (wgpu 23)"]
-    DockUI["Dockable Panels: Message Board, Volumes, Revisers, Ledger (egui_dock)"]
-    ObjEd["Isolated Object Editor Preview Viewport (Single Archetype Stage)"]
-    PieWin["Multi-Window PIE Surfaces (1..4 Live Windows on Shared GPU)"]
+  subgraph L0["Layer 0: Deterministic Kernel & Proc-Macros"]
+    Kernel["sag-kernel (JobPool, ChunkSlab, FrameArena, FixedClock ns, libm, ChaCha8, prof)"]
+    Macros["sag-sdk-macros (sag_component, sag_config, sag_system, sag_plugin, quantize)"]
   end
 
-  subgraph AgentLayer["Connected CLI Coding Agent (Zero In-Engine API Keys)"]
-    CliAgent["External CLI Coding Agent (Antigravity / Claude Code / Codex / Local)"]
-    SagCli["sag.exe CLI (connect, board, discover, probe, world tx, pie)"]
+  subgraph L1["Layer 1: Configs, SDK ABI & CAS Asset Contracts"]
+    Config["sag-config (ConfigStore, ConfigHandle u16 BakedConfigTable, Mod Layer)"]
+    Sdk["sag-sdk (Pod Traits, SagColumnView 16KiB ABI, InputFrame, PawnInputState)"]
+    Assets["sag-assets (OwnedAssetSlots, SocketTransform, BLAKE3 CAS, KTX2 and meshopt Cooker)"]
   end
 
-  subgraph ControlPlane["Engine Connect & Message Board (sag-bus)"]
-    Connect["Open Engine for Connect Handshake (127.0.0.1:0)"]
-    Board["Shared Engine Message Board (.sag/board.jsonl + Live IPC)"]
-    TxLog["Atomic CommandBus, LockGuard & Change-Ledger"]
-    Percept["Progressive Schema, Symbolic Probes & Vision Broker"]
+  subgraph L2["Layer 2: Dynamic ECS, Physics, Scripting & Audio/Anim"]
+    World["sag-world (Dynamic SoA ChunkPages, CoW WorldManager, Gameplay Framework, PhysicsBackend, WorldCell, Persistence)"]
+    BP["sag-blueprints (Schema v2 Validator, Flat Bytecode VM)"]
+    Plugins["sag-plugins (Wasmtime 29+ Epoch and Fuel, SagColumnView, NativeDylib, StaticNative)"]
+    Anim["sag-anim (glTF Skeletons, Blend Trees, State Machines, Root Motion, Bone Sockets)"]
+    Audio["sag-audio (AudioBackend Trait, Kira 3D Spatial DSP, Multi-PIE Focus Mute)"]
   end
 
-  subgraph Runtime["Sagittarius Runtime Core (Rust)"]
-    AuthWorld["Authored Editor World & ObjectArchetypes (sag-world)"]
-    PieWorld["Isolated CoW PIE World Forks + Gameplay Framework"]
-    Jobs["Work-Stealing DAG Scheduler (sag-kernel)"]
-    BP["Tier-1 Declarative Blueprint VM (sag-blueprints)"]
-    Cfg["Shared Config Store & Release Baker (sag-config)"]
-    Assets["Object-Owned Asset Slots & Forward+ PBR (sag-assets / sag-render)"]
+  subgraph L3["Layer 3: GPU Renderer, World Pillars, Networking & Control Bus"]
+    Render["sag-render (SharedGpuContext, RhiDevice, RenderGraph, Hi-Z Indirect, Bindless, Froxel Forward+, Post)"]
+    Terrain["sag-terrain (GPU Geometry Clipmaps, Triplanar Splatting, GPU Indirect Foliage Scatter)"]
+    Vfx["sag-vfx (GPU Compute Particle and Ribbon Pools, Froxel Lit, Depth Collisions)"]
+    Ui["sag-ui (Zero-Editor-Dep Shipping HUD, Responsive Flex/Anchor, SDF Text, World Markers)"]
+    Net["sag-net + sag-net-standard + sag-net-mesh (Replication Layer, 2-250p MP, 1000+p Server Meshing)"]
+    Bus["sag-bus + sag-cli (Connect Lease Gate, .sag/board.jsonl, ArcSwap View, SHM Slab, 16 CLI Verbs)"]
   end
 
-  subgraph Plugins["Hybrid Plugin Runtime (sag-plugins)"]
-    CorePlug["Core Native Plugins (Render, Rapier3D, Kira, Net)"]
-    WasmPlug["Tier-2 Real Rust/WASM Gameplay Crates (plugins/)"]
+  subgraph L4["Layer 4: Studio Workspace & Shipping Binaries"]
+    Director["sag-director (egui_dock, Mild Identity, 3D Gizmos, Object Preview, Pro Docks, UndoStack, PIE UI)"]
+    App["sag-app (Sagittarius.exe Studio & Genre-Agnostic Shipping Client Host)"]
+    Server["sag-server & sag-gateway (Headless Standard/Mesh Worker & Persistent QUIC Edge Gateway)"]
   end
 
-  DockUI <-->|"Prompts, Revisers, Component Requests, Ack"| Board
-  ObjEd -->|"Owned Assets, Configs, Component Requests"| Board
-  ObjEd -->|"Archetype Edits"| TxLog
-  MainVP -->|"Explicit Transform Mode / Volumes"| TxLog
-  MainVP -->|"Play from Start / Here / Multi-Window"| PieWorld
-  CliAgent <--> SagCli
-  SagCli <-->|"Loopback TCP + Session Token"| Connect
-  Connect <--> Board
-  Connect <--> TxLog
-  Connect <--> Percept
-  TxLog --> AuthWorld
-  TxLog --> BP
-  TxLog --> Cfg
-  TxLog --> WasmPlug
-  AuthWorld -->|"O(dirty-chunk) CoW Fork on Play"| PieWorld
-  Percept --> AuthWorld
-  Jobs --> AuthWorld
-  Jobs --> PieWorld
-  Jobs --> BP
-  Jobs --> CorePlug
-  Jobs --> WasmPlug
-  Assets --> CorePlug
-  CorePlug --> MainVP
-  CorePlug --> ObjEd
-  CorePlug --> PieWin
+  Macros --> Sdk
+  Kernel --> Config
+  Kernel --> Sdk
+  Kernel --> Assets
+  Config --> World
+  Sdk --> World
+  Assets --> World
+  World --> BP
+  World --> Plugins
+  World --> Anim
+  Assets --> Anim
+  World --> Audio
+  Assets --> Audio
+  World --> Render
+  Assets --> Render
+  Anim --> Render
+  Render --> Terrain
+  World --> Terrain
+  Render --> Vfx
+  Render --> Ui
+  World --> Ui
+  World --> Net
+  Anim --> Net
+  World --> Bus
+  BP --> Bus
+  Plugins --> Bus
+  Render --> Director
+  Bus --> Director
+  Terrain --> Director
+  Director --> App
+  Render --> App
+  Terrain --> App
+  Vfx --> App
+  Ui --> App
+  Audio --> App
+  Net --> App
+  World --> Server
+  Net --> Server
+  BP --> Server
+  Plugins --> Server
 ```
 
-### Subsystem Ownership Matrix & TDD Map
+### Complete Subsystem Ownership Matrix & TDD Map
 
-| Crate | Primary Responsibility | Owned By Spec |
+| Crate / Binary | Primary Responsibility | Owned By Spec |
 | :--- | :--- | :--- |
-| `sag-bus` | **Open Engine for Connect** loopback daemon, **Shared Engine Message Board** (`.sag/board.jsonl` + IPC), `sag.exe` CLI, Progressive Schema Discovery, Two-Tier Blueprint/Rust validation, Dual-Mode Perception, `LockGuard` | `TDD-002` |
-| `sag-director` | Modern viewport-only `wgpu` + `egui_dock` workspace, **Open Engine for Connect** UI, Message Board dock, brief object identity, explicit **Transform Mode** (3D Gizmo + transient panel), **Object Editor Preview Viewport**, **True PIE & Multi-Window Launcher**, Informative Volumes, Revisers & Change-Ledger | `TDD-003` |
-| `sag-kernel` & `sag-world` | Work-stealing DAG scheduler, Archetypal 16 KiB SoA ECS, CoW Snapshot Ring, isolated `WorldInstance` PIE forks, Classic Gameplay Framework (`GameMode`, `PlayerStart`, `PlayerController`, `Pawn`/`Character`, `Possess`/`Unpossess`), `ObjectArchetype` propagation | `TDD-004` |
-| `sag-plugins` | Hybrid WIT/WASM Component sandbox (`wasmtime` w/ cooperative epoch interruption), lifetime-free Rust macro SDK, static AOT shipping compilation | `TDD-004` |
-| `sag-assets` & `sag-render` | `wgpu 23` Forward+ PBR renderer, **Object-Owned Asset Model** (`objects/<archetype_id>/`), Parametric Proxies, 3D Gizmo render/pick pass, isolated **Object Editor Preview** stage, Multi-Window PIE surfaces, Multi-Pass Agent Vision | `TDD-005` |
-| `sag-net` *(Optional Plugin)* | Gameplay Framework replication (`GameMode`, `PlayerController`, `Pawn`, `Possess`/`Unpossess`), Multi-Window visual MP PIE local transport, `#[sag_component(replicate)]` codegen, CoW prediction/reconciliation, headless `SimNetBus` | `TDD-006` |
+| `sag-kernel` *(incl. `sag-kernel::prof`)* | Global `crossbeam-deque` work-stealing `JobPool` (shared across all PIE worlds), `ComponentId(u16)` bitset DAG & deterministic `CommandBuffer` merge, 64B-aligned `ChunkSlabAllocator`, non-panicking paged `FrameArena`, `u64` ns `FixedClock` w/ `ppm_adjust`, `libm` math, `DeterministicRng`, and 256-tick rolling `p50/p95/p99` profiler + crash flight recorder | `TDD-001`, `TDD-004` |
+| `sag-config` | Schema-validated `configs/*.ron` store, `human_tuned` lock guards, `250 ms` debounced atomic saves, `ConfigHandle(u16)` `BakedConfigTable` (`.rodata` release bake), and opt-in PC mod overlay | `TDD-001`, `TDD-004` |
+| `sag-sdk` & `sag-sdk-macros` | `#[sag_component]`, `#[sag_config]`, `#[sag_system]`, `#[sag_plugin]`, `#[range]`, `#[quantize]`, `#[renamed_from]` proc-macros, `Pod` contracts, zero-encode `SagColumnView` ABI, 24B `InputFrame`, and `PawnInputState` | `TDD-004`, `TDD-006` |
+| `sag-world` | Immutable `EntityId(u64)`, dynamic `ComponentId(u16)` CoW `ChunkPage`s, `PagedSparseSet`, `ObjectArchetypeId(u64)` vs `EcsTableId(u32)`, `WorldManager` CoW PIE isolation, Classic Gameplay Framework (`GameModeRules`, `PlayerStart`, `PlayerController`, `Pawn`, `Possess`), `256m` `WorldPos` & `WorldCell` streaming, `PhysicsBackend` (`rapier3d` + `SharedStaticPhysics` + KCC), tiled `NavMesh`, and `WorldPersistenceBackend` | `TDD-004` |
+| `sag-blueprints` | Tier-1 `schema_version: 2` RON validator (auto-migrating v1) and flat `Vec<BpInstruction>` bytecode VM with ECS-backed `BpEntityRuntime` | `TDD-002`, `TDD-004` |
+| `sag-plugins` | Stateless `SagPlugin` host, Wasmtime `>= 29` (`wasm32-unknown-unknown`, deterministic fuel + 50 ms cooperative epoch watchdog), `SagColumnView` 16 KiB window, MSVC `vswhere` linker discovery, `NativeDylib`, and `StaticNative` AOT link | `TDD-004` |
+| `sag-bus` & `sag-cli` (`sag.exe`) | Authenticated Open-for-Connect gate (`90s` CLI leases), `.sag_cache/editor.lock`, immutable `.sag/board.jsonl` (`BoardAck`, `VerificationReport`), wait-free `ArcSwap<PublishedWorldView>`, `memmap2` SHM slab, 22 `BusOp`s, 16 CLI verb families (`--instance`), and `sag build` cooker | `TDD-002` |
+| `sag-director` | `egui_dock` viewport-first workspace (`>= 75%` clear area), Open-for-Connect UI, Message Board dock, mild identity chip, `RMB` fly-cam + `W/E/R/Q` 3D Gizmos, dirty-only Object Editor Preview, 256-step `UndoStack`, 3-tier async picker, Multi-PIE toolbar, and Summonable Pro Docks | `TDD-003` |
+| `sag-assets` & `sag-render` | Two-layer `objects/<id>/` UX over `BLAKE3` CAS pool (`.sagmesh`, `.sagtex` KTX2 mip-streaming), `SharedGpuContext`, `RhiDevice`, `RenderGraph` w/ transient aliasing, Camera-Relative Reverse-Z, 2-phase Hi-Z + `multi_draw_indexed_indirect`, Bindless, `16x9x24` Froxel Forward+, Shadow Atlas CSM/VSM, Sky/IBL, `GTAO -> TAA -> Bloom -> AgX`, `Mailbox` PIE swapchains | `TDD-005` |
+| `sag-net`, `sag-net-standard` & `sag-net-mesh` | Core Replication Layer (`NetEntityId(u64)`, 16B `PacketHeader`, QUIC datagrams/streams, `CellRelativeTransform`, `PredictionIsland`, `HitboxHistoryRing`), `sag-net-standard` (`2–250p` single-server & `2–8p` Lockstep), and `sag-net-mesh` (`1,000+p` dynamic server meshing, `256m`/`64m` cell authority, `256m` Ghost Halo) | `TDD-006` |
+| `sag-terrain`, `sag-anim`, `sag-audio`, `sag-vfx` & `sag-ui` | GPU Clipmap Terrain & Indirect Foliage (`sag-terrain`), glTF Skeletal Animation & State Machines (`sag-anim`), `kira` 3D Spatial Audio (`sag-audio`), GPU Compute VFX (`sag-vfx`), and Shipping Runtime HUD (`sag-ui`) | `TDD-007` |
+| `sag-app`, `sag-server` & `sag-gateway` | Genre-agnostic `Sagittarius.exe` GUI Studio + `sag-app` client runner (sim paused in `ViewportBrowse`), stripped `< 64 MB` headless `sag-server` binary, and persistent QUIC edge `sag-gateway` binary | `TDD-001`, `TDD-006` |
 
-### Deterministic Tick Graph (8-Stage Parallel DAG)
+### Pipelined Frame & Deterministic 8-Stage Parallel Tick DAG
 
-Each active `WorldInstance`—the **Authored Editor World** (simulation paused during editing; ingest + hierarchy + render active) or any **1..N Isolated PIE World Forks**—runs the exact same deterministic 8-stage DAG:
+CPU Simulation Tick `T+1` executes on `sag_kernel::JobPool` concurrently with Render Thread + GPU Frame `T`. In `EditorAuthored` browse mode, Stages `2..5` are paused so the authored scene never drifts:
 
-| Order | Tick Group | Cadence | Ownership & Parallelism |
+| Order | Tick Group | Cadence | Ownership, Network Split & Parallelism |
 | :--- | :--- | :--- | :--- |
-| 1 | `BusIngest` | Per Frame | Applies atomic `sag-bus` transactions to Authored World, `HumanLocked` checks, archetype/config hot-reloads, raw window input |
-| 2 | `FixedSimPre` | Fixed (`60 Hz`) | Routes `InputFrame` through `PlayerController` to possessed `Pawn`, processes `GameMode` lifecycle & `Possess`/`Unpossess` events, advances deterministic tick & seeded RNG |
-| 3 | `FixedSimBlueprints` | Fixed (`60 Hz`) | Executes Tier-1 Declarative Logic Blueprints across parallel archetype batches |
-| 4 | `FixedSimPlugins` | Fixed (`60 Hz`) | Executes Tier-2 real Rust/WASM gameplay plugin systems via read/write DAG |
-| 5 | `FixedSimPhysics` | Fixed (`60 Hz`) | Runs `rapier3d` (`enhanced-determinism`), Swept CCD, updates Spatial Index |
-| 6 | `HierarchySync` | Post-Sim | Lock-free depth-bucketed `LocalTransform` to `GlobalTransform` sweep |
-| 7 | `ReplicationAndObs` | Fixed / Post-Sim | *(MP / PIE)* Delta encode/decode + CoW Snapshot commit + `sag-prof` frame digest |
-| 8 | `RenderExtract` | Uncapped | Double-buffered render proxy copy to `wgpu 23` Main Viewport, Object Editor Preview target, and active PIE window surfaces |
+| **1** | `BusAndNetIngest` | Per Frame / Pre-Tick | Drains pre-verified `sag-bus` `CommitTicket`s (`<= 0.25 ms`), async `WorldCell`/CAS ready tickets, and **`NetTransport` ingress**: Server buffers client `InputFrame`s + intra-mesh handoffs; Client applies reliable spawns/handoffs and runs scoped **`PredictionIsland` rollback/replay (`< 0.15 ms`)** *before* advancing Tick `T+1` |
+| **2** | `FixedSimPre` | Fixed (`60 Hz`) | Advances `u64` nanosecond `FixedClock` (`16,666,667 ns` w/ `±2%` `ppm_adjust`), copies `GlobalTransform -> PrevGlobalTransform`, processes `GameModeRules` & deterministic `Possess`/`Unpossess` (`possession_seq += 1`), and routes validated 24B `InputFrame`s into per-pawn `PawnInputState` |
+| **3** | `FixedSimBlueprints` | Fixed (`60 Hz`) | Executes Tier-1 flat `Vec<BpInstruction>` bytecode VM across parallel SoA chunks (`par_for_each_chunk`) into thread-local `DeferredCommandBuffer`s, merged deterministically |
+| **4** | `FixedSimPlugins` | Fixed (`60 Hz`) | Executes Tier-2/3 systems (`StaticNative`, `NativeDylib`, or `wasm32-unknown-unknown` `SagColumnView` 16 KiB window) in parallel batches scheduled by `ComponentId(u16)` read/write bitsets; merges `CommandBuffer`s by `(system_idx, chunk_key, row_idx)` |
+| **5** | `FixedSimPhysics` | Fixed (`60 Hz`) | Steps `PhysicsBackend` (`rapier3d` parallel dynamic islands + zero-copy `Arc<SharedStaticPhysics>` + `sag-terrain` heightfield tiles + swept `KinematicCharacterController`), updates 2-level `SpatialGrid` & `HitboxHistoryRing` |
+| **6** | `HierarchyAndAnimSync` | Post-Sim | Dirty-driven parallel depth-bucketed `LocalTransform -> GlobalTransform` sweep (`Changed<LocalTransform>`), resolves `ParentSocket(SocketHash)` (`Quat`), and evaluates `sag-anim` skeletal blend trees, IK, and bone sockets |
+| **7** | `ReplicationAndObs` | Fixed / Post-Sim | Commits O(1) CoW `WorldSnapshot`, runs parallel per-client 4-ring AOI (`sag-net-standard`) or `MeshReplicationGraph` + `256m` Ghost Halo (`sag-net-mesh`) delta encode & packet flush, appends `WorldPersistenceBackend` cell-delta WAL, publishes wait-free `ArcSwap<PublishedWorldView>`, and records `sag-kernel::prof` |
+| **8** | `RenderAndAudioExtract` | Uncapped (`< 1.0 ms`) | Scatters dirty instances in Camera-Relative (`RTE`) `f32` (`lerp/slerp(prev, curr, alpha)` + exponential `VisualSmoothingTable`) into double-buffered `RenderWorld` (`sag-render`, `sag-terrain`, `sag-vfx`, `sag-ui`) and submits 3D spatial voices to `sag-audio` (focused-window-only gain in Multi-PIE) |
 
 ### End-to-End Closed-Loop Iteration Flow
 
 ```mermaid
 sequenceDiagram
-  participant Creator as Creator (Zero Coding Needed)
-  participant Viewport as Sagittarius Viewport (sag-director)
-  participant Bus as sag-bus (Connect & Message Board)
+  participant Creator as Creator (Sagittarius.exe)
+  participant Viewport as sag-director Workspace
+  participant Bus as sag-bus (Connect & Board)
   participant Agent as Connected CLI Coding Agent
-  participant World as sag-world (Authored & CoW PIE)
+  participant World as sag-world (Editor & CoW PIE)
 
   Creator->>Viewport: Click Open Engine for Connect
-  Viewport->>Bus: Bind 127.0.0.1:0 and write .sag_cache/daemon.json
-  Agent->>Bus: sag connect --agent cli_agent
-  Bus-->>Viewport: Show Connected status badge
-  Creator->>Viewport: Post Level Direction Prompt or Object Component Request
-  Viewport->>Bus: Append message to .sag/board.jsonl and stream IPC event
-  Bus-->>Agent: Deliver message via sag board watch
-  Agent->>Bus: sag discover, sag schema, sag probe and edit Rust/Blueprints
-  Agent->>Bus: sag world tx --verify 300
-  Bus->>World: Fork CoW Snapshot and run 300-tick headless verification
-  World-->>Bus: Spatial Probes + GameMode/Possess Invariants PASS
+  Viewport->>Bus: Bind 127.0.0.1:0, write daemon.json & editor.lock
+  Agent->>Bus: sag connect --agent cli_agent (90s renewable lease)
+  Bus-->>Viewport: Show Connected badge
+  Creator->>Viewport: Post LevelBlockoutPrompt or ObjectComponentRequest
+  Viewport->>Bus: Append immutable line to .sag/board.jsonl & push watch event
+  Bus-->>Agent: Wake via sag board watch
+  Agent->>Bus: sag discover, sag schema, sag world query (0-lock ArcSwap view)
+  Agent->>Bus: sag world tx --file patch.ron --verify 300
+  Bus->>World: Off-thread CoW fork + 300-tick sim (Blueprints, WASM, Physics, GameMode)
   alt Verification Failed
-    Bus-->>Agent: Structured JSON diagnostics and auto-rollback
+    Bus-->>Agent: StructuredDiagnostic JSON & discard speculative fork
   else Verification Passed
-    Bus->>World: Commit atomically to Authored World and record ChangeBatchId
-    Bus->>Viewport: Stream BatchCommitted to Engine Message Board and glow diffs
-    Creator->>Viewport: Click Play from Player Start (or Multi-Window PIE)
-    Viewport->>World: Fork isolated PIE World(s) via CoW Snapshot
-    Creator->>Viewport: Playtest live and click Stop PIE
-    Viewport->>World: Discard PIE fork completely (Authored World untouched)
+    Bus->>World: Drain CommitTicket in <=0.25ms at BusAndNetIngest & atomic RON flush
+    Bus->>Viewport: Append BatchCommitted to .sag/board.jsonl & set u8 highlight flags
+    Creator->>Viewport: Launch Multi-Window or Mesh PIE (F5)
+    Viewport->>World: Fork isolated PIE WorldInstance(s) + SharedStaticPhysics (<0.5ms)
+    Creator->>Viewport: Playtest live and press Stop PIE (Shift+Esc)
+    Viewport->>World: Drop PIE forks cleanly (EditorAuthored state_hash untouched)
   end
 ```
 
 ## 3. Data Structures & Memory Budget
 
-### Core Data-Oriented Layouts
+### Core Large-Scale Data-Oriented Layouts
 
-- **Generational `EntityId(u64)`:** `[0..32]` index, `[32..56]` generation, `[56..60]` partition, `[60..64]` flags (`Replicated`, `Persistent`, `HumanLocked`, `UnreviewedChange`).
-- **Archetypal 16 KiB SoA Chunks:** 64-byte cache-line aligned component columns for AVX2/NEON vectorization; sparse-set side tables for high-churn tags and relationships (`NoteAttachedTo`, `InsideVolume`, `PossessedBy`).
-- **CoW `WorldInstance` Isolation (True PIE):** Both the **Authored Editor World** and every **PIE World Fork** share immutable chunk pages via reference-counted page tables (`Arc`-style CoW chunks). Launching **Play from Player Start**, **Play from Here**, or **4-Window Multiplayer PIE** forks the world in O(page-table) time (`< 15 ms`) with zero deep-copy stall; pressing **Stop PIE** simply drops the fork's page table so the Authored World is guaranteed 100% uncorrupted.
-- **Classic Gameplay Framework Handles:** First-class `GameModeId`, `PlayerStartId`, `PlayerControllerId`, and `PawnId` components/resources provide decoupled input/camera ownership and clean `Possess(controller, pawn)` / `Unpossess(controller)` runtime transitions (detailed in `TDD-004` and `TDD-006`).
-- **Object-Owned Archetypes & Shared Config Baking:** Every entity type is defined by an `ObjectArchetype` (`objects/<archetype_id>/archetype.ron`) owning its component stack, mesh/texture/audio asset slots, collider/socket contracts, and shared `config_refs: Vec<String>`. Release cooking compiles shared configs into read-only `ConfigHandle(u16)` structs by default (anti-tamper, determinism, console cert), with opt-in moddable PC overrides.
-- **Canonical On-Disk Project Tree (100% Deterministic Text, Zero Content Browser):**
+- **Immutable `EntityId(u64)` & Paged CoW `EntityMeta`:**
+  - `EntityId(u64)` packs `[32-bit slot_index | 24-bit NonZero generation | 8-bit domain_partition]` (`0` = Editor static/authored, `1` = Server replicated dynamic, `2..254` = Streamed `WorldCell` / Mesh shard slots, `255` = Client-local VFX/UI). The handle bit-pattern is **100% immutable** across its lifetime.
+  - All mutable flags (`FLAG_REPLICATED`, `FLAG_PERSISTENT`, `FLAG_TRANSFORM_LOCKED`, `FLAG_INSTANCE_LOCKED`, `FLAG_DORMANT`) live in `EntityMeta.flags: u16` inside 4,096-slot reference-counted `Arc<EntityMetaPage>` tables so CoW snapshots never clone a monolithic `Vec<EntityMeta>`.
+  - **`ObjectArchetypeId(u64)` vs. `EcsTableId(u32)`:** Authored object bundles (`objects/<id>/`) are identified by deterministic `BLAKE3`-64 `ObjectArchetypeId(u64)` (mapped to dense `ArchetypeNetIndex(u32)` on the wire), cleanly separated from transient internal ECS SoA table indices (`EcsTableId(u32)`).
+- **`256m` Cell-Relative Coordinates (`WorldPos`) & Camera-Relative Rendering:**
+  - Every world-space entity stores `WorldPos { cell: IVec3, local: Vec3 }`, where each `WorldCell` spans **`256m x 256m x 256m`** and `local` stays strictly inside `[-128.0, 128.0) m` (`< 15 nm` worst-case `f32` ULP across planetary-scale maps; single-arena games sit effortlessly in `Cell (0, 0, 0)`).
+  - Rotations standardize engine-wide (`sag-director`, `sag-bus`, RON manifests) on intrinsic **`EulerRot::YXZ` (`[yaw_deg, pitch_deg, roll_deg]`)** converted to unit `Quat` in SIMD columns.
+  - During `RenderAndAudioExtract`, entity positions shift relative to the active viewport camera's cell (`(entity_cell - cam_cell) * 256.0 + (entity_local - cam_local)`), keeping all GPU `f32` vertex and matrix math centered around `(0, 0, 0)`.
+- **64-Byte Aligned CoW `ChunkPage`s & Pluggable `WorldPersistenceBackend`:**
+  - `ChunkHeader` metadata (`added_ticks`, `changed_ticks`, `row_dirty_mask`) is separated from `#[repr(C, align(64))] struct ChunkPage([u8; 16_384])` (`64 KiB` for wide rows), allocated from `sag_kernel::ChunkSlabAllocator` with write-only deferred `Arc::make_mut` (`ChunkColMut`).
+  - `WorldPersistenceBackend` writes compact cell-granular entity/terrain deltas to `.sag_state/` (`EmbeddedWalPersistence`) or streams fenced mutations to an async MMO cluster store (`AsyncClusterPersistence`).
+- **Canonical On-Disk Project Tree (100% Deterministic Text + Gitignored Caches):**
 
 ```text
-%APPDATA%/SagittariusEngine/       # User-local (never in git): recent_projects.json, dock_layout.ron
+%APPDATA%/SagittariusEngine/       # User-local (never in git): recent_projects.json (auto-migrates recent.json), dock_layout.ron
 
 my_game/
-  project.sag.ron                  # Engine version, default GameMode, enabled plugins, platform profiles
+  project.sag.ron                  # Engine version, default GameMode, NetTopology (Standard | Mesh), platform profiles
   .sag/
-    board.jsonl                    # Shared Engine Message Board (prompts, revisers, component requests, agent status)
+    board.jsonl                    # Immutable append-only Engine Message Board (prompts, revisers, BoardAck, VerificationReport)
     AGENT_QUICKSTART.md            # <400-token onboarding cheat sheet for any CLI coding agent
-  objects/<archetype_id>/          # Object-Owned Archetypes (replaces traditional Content Browser)
-    archetype.ron                  # Component stack, owned asset slot contracts, shared config_refs
+  objects/<archetype_id>/          # Object-Owned Archetypes (Zero Content Browser; backed by BLAKE3 CAS)
+    archetype.ron                  # Component stack, sag_assets::OwnedAssetSlots, sockets, VFX/anim/audio refs, config_refs
     overrides/                     # Drop-in human .glb, .ktx2/.png, .wav/.ogg replacements
-  volumes/<vol_id>/                # volume.ron (3D shape/constraints), brief.md, refs/*.png
+  volumes/<vol_id>/                # volume.ron (OrientedBox w/ yaw_deg, acoustic reverb, portal links), brief.md, refs/*.png
   world/
-    levels/<id>.ron                # Authored entities (immutable during PIE), PlayerStarts, GameMode ref, HumanLocked
-    revisers/<rev_id>.ron          # Persistent 3D-anchored Reviser threads
-  blueprints/*.ron                 # Tier-1 schema-validated logic (FSMs, abilities, triggers)
-  configs/*.ron                    # Shared tuning configs with human_tuned lock markers
-  plugins/<name>/                  # Tier-2 clean, human- & agent-editable Rust/WASM gameplay crates
-  .sag_cache/                      # Gitignored: daemon.json, compiled .wasm, cooked GPU cache, change-ledger
+    levels/<id>.ron                # Level header, GameMode ref, single-file instances (<2k) or streaming WorldCell index
+    levels/<id>/cells/             # Spatial 256m x 256m cell_<x>_<z>.ron manifests + terrain/cell_<x>_<z>.sagter
+    revisers/<rev_id>.ron          # Persistent 3D/slot-anchored Reviser tickets
+  blueprints/*.bp.ron              # Tier-1 schema_version: 2 logic blueprints (compiled to flat bytecode)
+  configs/*.ron                    # Shared tuning configs with #[range] bounds & human_tuned locks
+  ui/*.hud.ron                     # Declarative sag-ui shipping runtime HUD layouts
+  plugins/<name>/                  # Tier-2 clean, stateless Rust gameplay crates (wasm32-unknown-unknown dev / StaticNative ship)
+  .sag_state/                      # Runtime save-game & server WorldPersistenceBackend cell-delta WAL + checkpoints
+  .sag_cache/                      # Gitignored: daemon.json, editor.lock, cooked/cas/, shm/, pso_cache_*.bin, ledger.jsonl, crash_last.json
 ```
 
-### Platform Resident Memory Ceilings
+### Reconciled 6-Column Master Resident Memory Budget
 
-| Subsystem | v2 PC Dev (Bridge, ObjEd & 4-Win PIE) | PC Shipping (Min-Spec 8 GB) | Consoles (Current Gen) | Mobile (Mid-Range 4 GB) |
-| :--- | :--- | :--- | :--- | :--- |
-| **ECS Authored + PIE CoW Worlds** | 640 MB *(CoW shared pages)* | 256 MB | 384 MB | 96 MB |
-| **GPU Textures, Meshes, ObjEd & PIE Targets** | 2,304 MB (VRAM, shared `wgpu::Device`) | 1,536 MB (VRAM) | 4,096 MB (Unified) | 512 MB (Unified) |
-| **Physics (`rapier3d`) & NavMesh** | 320 MB *(multi-PIE islands)* | 128 MB | 192 MB | 64 MB |
-| **Audio (`kira`) Buffers & DSP** | 128 MB | 128 MB | 192 MB | 48 MB |
-| **WASM Sandbox & Blueprint VM** | 256 MB *(dev)* | 16 MB *(static)* | 16 MB *(static)* | 8 MB *(static)* |
-| **CoW Snapshot & Replay Ring** | 256 MB | 64 MB | 128 MB | 32 MB |
-| **Dockable Bridge, Message Board & Bus** | 352 MB *(dev)* | 0 MB *(stripped)* | 0 MB *(stripped)* | 0 MB *(stripped)* |
-| **Total Resident Ceiling** | **~4.25 GB** | **~2.1 GB** | **~5.0 GB** | **~760 MB** |
+All seven TDD specifications enforce exact column-for-column parity against this master resident ceiling table:
+
+| Subsystem Pool | TDD | PC Dev (Bridge + ObjEd + 4-PIE) | PC Shipping (8 GB Min) | Consoles (Current Gen) | Mobile (4 GB Mid) | 250p Standard Server | 1,000p Mesh Node |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ECS Worlds, CoW Reserve, Worker Arenas & Cell WAL** | `004` | `832 MB` | `320 MB` | `512 MB` | `128 MB` | `384 MB` | `512 MB` |
+| **GPU Meshes, Textures, Terrain Clipmaps, Shadows, VFX, HUD & PIE** | `005/007` | `2,304 MB` *(VRAM)* | `1,536 MB` *(VRAM)* | `4,096 MB` *(Unified)* | `512 MB` *(Unified)* | `0 MB` | `0 MB` |
+| **Physics (`SharedStaticPhysics` + Islands + Terrain) & NavMesh** | `004/007` | `320 MB` | `128 MB` | `192 MB` | `64 MB` | `192 MB` | `256 MB` |
+| **Spatial Audio (`sag-audio`) & Skeletal Anim Pools (`sag-anim`)** | `007` | `192 MB` | `192 MB` | `256 MB` | `64 MB` | `16 MB` | `16 MB` |
+| **WASM Sandboxes, Blueprint Bytecode & `BakedConfigTable`** | `004` | `272 MB` | `16 MB` *(Static)* | `16 MB` *(Static)* | `8 MB` *(Static)* | `16 MB` | `16 MB` |
+| **Networking, Replication Layer, AOI & Mesh Halo (`sag-net*`)** | `006` | `96 MB` | `24 MB` *(0 if SP)* | `24 MB` *(0 if SP)* | `16 MB` *(0 if SP)* | `512 MB` | `768 MB` |
+| **Control Bus, SHM Ring, `sag-director` CPU UI & `sag-prof`** | `002/003` | `184 MB` | `0 MB` *(Stripped)* | `0 MB` *(Stripped)* | `0 MB` *(Stripped)* | `8 MB` | `16 MB` |
+| **Total Platform Resident Ceiling** | **All** | **`4,200 MB` (~4.20 GB)** | **`2,216 MB` (~2.22 GB)** | **`5,096 MB` (~5.10 GB)** | **`792 MB` (~0.79 GB)** | **`1,128 MB` (~1.13 GB)** | **`1,584 MB` (~1.58 GB)** |
 
 ## 4. Networking & Replication
 
-Networking lives inside the removable `sag-net` core plugin (specified in **TDD-006**) and integrates directly with Sagittarius v2.0's Classic Gameplay Framework and Multi-Window PIE:
+Networking is architected as a modular core Replication Layer (**`sag-net`**) plus **two specialized server topology plugins** (**`sag-net-standard`** and **`sag-net-mesh`**, detailed in **TDD-006**), writing zero single-player overhead when `feature = "net"` is disabled:
 
-- **Zero Single-Player Overhead:** Single-player builds disable `feature = "net"`, compiling out all replication storage and packet code.
-- **First-Class Gameplay Framework Authority:** `GameMode` executes strictly server-side; `PlayerStart` spawn selection is server-authoritative; `PlayerController` replicates owner-only; `Pawn` ownership and `Possess`/`Unpossess` transitions replicate cleanly across server and clients without input desync.
-- **Multi-Window Visual Multiplayer PIE:** From the viewport PIE toolbar, creators select `Players: 1..4` and `Net Mode: Standalone | Listen Server | Dedicated Server` to spawn simultaneous live `winit 0.30` windows connected over loopback `NetTransport`—testing co-op, PvP, and possession handoffs visually in seconds.
-- **Headless Agent Multiplayer Verification:** `SimNetBus` runs `1 Server + N Headless Clients` in one process with synthetic RTT, jitter, and 5–15% packet loss so connected CLI agents verify multiplayer determinism before human playtests.
-- **Zero-Boilerplate AI & Human Replication:** Components declare `#[sag_component(replicate = "DeltaQuantized")]`; codegen emits deterministic bit-packed encoders automatically, paired with Volume-aware Spatial Interest Management.
+- **Core `sag-net` Replication Layer & `NetTopologyDriver`:**
+  - Gameplay code, `GameModeRules`, `PlayerController`, `Pawn`, and `Possess`/`Unpossess` (`1-RTT` `possession_seq` handoffs) program against a single topology-agnostic contract: `NetEntityId(u64)` swizzled via O(1) `NetIdMap`, `#[sag_component(replicate = None | ServerOnly | OwnerOnly | OwnerPredicted | ServerAuthoritative)]` + `#[quantize]` bit-packers, `256m` `CellRelativeTransform` (`0.976 mm` precision across `16,000+ km` maps, `35-bit` fast delta), scoped client **`PredictionIsland`** (`< 0.15 ms` replay in Stage 1) + exponential visual smoothing + Cubic Hermite remote proxy interpolation, and sub-tick **`HitboxHistoryRing`** (`250 ms` buffer retention / `<= 200 ms` authoritative rewind clamp).
+  - Runs identically over `QuicNetTransport` (RFC 9221 Unreliable Datagrams on Channel `0` + streams on Channels `1..3`), `UdpNetTransport` (`ChaCha20-Poly1305`), `LoopbackNetTransport` (Multi-Window PIE), and virtual-clock `SimNetBus` (`sag net verify`).
+- **Plugin 1 — `sag-net-standard` (2–250p Single-Server Authoritative MP & Opt-In Lockstep):**
+  - Zero-hop direct client-to-server connection (`ListenServer` or single headless `sag-server`) with `NetDormancy` + 4-Ring Spatial/Portal AOI Priority Accumulator (`2–250` concurrent players), plus opt-in `DeterministicLockstep` (`2–8` players) using full-world CoW `WorldSnapshot` rollback.
+- **Plugin 2 — `sag-net-mesh` (1,000+ Player Star Citizen–Style Seamless Dynamic Server Meshing):**
+  - Clients maintain **one persistent QUIC connection** to an edge **`sag-gateway`** node (`0` reconnects or loading screens across server borders) backed by a decoupled **Replication Layer** (`MeshReplicationGraph`).
+  - Dynamic spatial authority partitions the world along **`256m` `WorldCell` clusters** across `sag-server --mesh-worker` nodes, sub-splitting hot crowded cells down to **`64m` octants** (and isolating nested multi-crew vehicles/interiors as child object containers).
+  - Neighboring nodes synchronize a **`256m` Boundary Ghost Halo** (`60 Hz` cross-border sightlines, colliders, projectiles, and lag-comp hitboxes) and execute **1-tick authority handoffs** guarded by monotonic `AuthorityLeaseEpoch` fencing tokens and `WorldPersistenceBackend`.
 
-| Metric (64-Player Baseline) | Target | Hard Alert Ceiling |
-| :--- | :--- | :--- |
-| **Server → Client Bandwidth** | 24–48 KB/s | `> 96 KB/s` |
-| **Client → Server Bandwidth** | 4–10 KB/s | `> 20 KB/s` |
-| **MTU Payload Cap** | `<= 1,200 bytes` | `> 1,280 bytes` |
+| Topology Profile | Player Scale | Downstream / Client | Upstream / Client | Datagram Payload Cap |
+| :--- | :---: | :---: | :---: | :---: |
+| **Deterministic Lockstep (`sag-net-standard`)** | `2–8p` | `2–8 KB/s` | `2–6 KB/s` | `<= 1,184 B` (`1,200 B` w/ 16B hdr) |
+| **Single-Server Authoritative (`sag-net-standard`)** | `4–250p` | `24–48 KB/s` (`96 KB/s` alert) | `4–10 KB/s` (`20 KB/s` alert) | `<= 1,184 B` (`1,200 B` w/ 16B hdr) |
+| **Dynamic Server Mesh (`sag-net-mesh` via `sag-gateway`)** | `250–1,000+p` | `32–64 KB/s` (`112 KB/s` alert) | `4–12 KB/s` (`24 KB/s` alert) | `<= 1,184 B` client / `64 KB` intra-mesh |
 
 ## 5. Performance & Profiling Targets
 
-Sagittarius enforces triple performance budgets: **Interactive Single-Viewport Rendering** (60/120 FPS), **Multi-Window PIE Responsiveness** (`>= 60 FPS` across 4 simultaneous 720p PIE windows sharing one `wgpu::Device`), and **Headless Machine-Speed Verification** (`>= 1,000 ticks/sec` per core—Phase 1 verified **6,673 ticks/sec** across all 14 crates, over 6.6x above target).
+Sagittarius enforces strict quantitative performance gates across **Interactive Single-Viewport Rendering** (`60 / 120+ FPS`), **Multi-Window PIE** (`>= 60 FPS` across 4 logical `1280x720` PIE windows sharing one `wgpu::Device`, auto-scaling internal 3D to `0.75x` `960x540` + spatial/TAAU upscale when `Players >= 3`), **Dedicated & Mesh Server Nodes** (`60 Hz` tick at `250–1,000+` players), and **Headless Machine-Speed Verification** (`100k` dynamic entities ticking in `<= 2.5 ms` on 8 cores).
 
-### Frame-Time Budget (`16.67 ms` @ 60 FPS / `8.33 ms` @ 120 FPS)
+### Nested PIE Fork & Startup Latency Tiers
 
-| Stage / Thread | 60 FPS Budget | 120 FPS Budget | Guardrails |
-| :--- | :--- | :--- | :--- |
-| **Bus Ingest, Board Sync & Config Watch** | `0.30 ms` | `0.20 ms` | Zero blocking disk I/O on main thread |
-| **Gameplay Framework, Blueprints & Plugins** | `4.00 ms` | `2.00 ms` | Per-plugin WASM epoch/fuel & p99 watchdog |
-| **Physics (`rapier3d`) & Spatial Index** | `2.50 ms` | `1.40 ms` | Parallel island solver + sleep culling |
-| **Hierarchy Sync & Animation** | `1.50 ms` | `0.80 ms` | Depth-bucketed SIMD sweep |
-| **Networking (`sag-net`, MP / Multi-PIE)** | `1.00 ms` | `0.60 ms` | Zero-alloc bit-packed deltas |
-| **CoW Snapshot & `sag-prof` Digest** | `0.50 ms` | `0.30 ms` | Dirty-page pointer swap only |
-| **Render Extract (`wgpu 23` Forward+ & ObjEd)** | `2.50 ms` | `1.50 ms` | Multi-threaded draw-list sort; ObjEd skips render when idle |
-| **Dockable Bridge Overlay (`egui_dock`, Dev only)** | `0.80 ms` | `0.50 ms` | Stripped completely in shipping builds |
-| **Headroom Margin** | `3.57 ms` | `1.03 ms` | Absorbs streaming & OS jitter |
-| **GPU Execution (Pipelined N-1)** | `<= 13.5 ms` | `<= 7.0 ms` | Instancing, Forward+ light culling, shared mesh/texture caches |
+| Startup Tier | Target | Hard Ceiling | Scope |
+| :--- | :---: | :---: | :--- |
+| **Tier 1: ECS + `SharedStaticPhysics` CoW Fork (`sag-world`)** | `<= 0.5 ms` | `2.0 ms` | Atomic `ChunkPage` & static collider BVH `Arc` refcount bump (`500k` static entities `< 5 ms`) |
+| **Tier 2: Single-Window Standalone PIE (`GameMode` + `Possess`)** | `< 15.0 ms` | `40.0 ms` | Fork + `PlayerStart` sweep + default `Pawn` spawn + camera bind in `MainViewport` |
+| **Tier 3: 4-Window Multiplayer PIE (OS Windows + Swapchains + Loopback)** | `<= 150.0 ms` | `400.0 ms` | Secondary `winit` windows (`Mailbox` unfocused) + `SharedGpuContext` surfaces + 2-RTT loopback join |
 
-### AI-Readable Telemetry (`sag-prof`)
-Every headless verification run and PIE session emits a compact JSON frame digest (p50/p95/p99 per system, archetype counts, WASM fuel/epochs, GPU pass timestamps). Regressions exceeding `+10%` over budget surface automatically to the connected CLI agent.
+### CPU & GPU Frame-Time Budget (`16.67 ms` @ 60 FPS / `8.33 ms` @ 120 FPS)
+
+| Stage / Subsystem | 60 FPS Client / Dev | 120 FPS PC High | 250p / Mesh Server (`60 Hz`) | Architectural Guardrails |
+| :--- | :---: | :---: | :---: | :--- |
+| **1. `BusAndNetIngest` + `PredictionIsland`** | `0.30 ms` | `0.20 ms` | `0.60 ms` | Wait-free SPSC drain; `< 0.15 ms` scoped client replay |
+| **2–4. Framework, Bytecode BP & `SagColumnView` Plugins** | `3.50 ms` | `1.80 ms` | `4.50 ms` | Parallel chunk DAG; Wasmtime `>= 29` fuel + 50 ms epoch cap |
+| **5. `PhysicsBackend` (`rapier3d` Islands + KCC + Grid)** | `2.40 ms` | `1.30 ms` | `3.80 ms` | Zero-copy `SharedStaticPhysics`; incremental body sync |
+| **6. `HierarchyAndAnimSync` (`sag-anim` SIMD Poses)** | `1.40 ms` | `0.75 ms` | `0.40 ms` *(on-demand)* | `Changed<LocalTransform>` skip; server evals hitboxes on demand |
+| **7. `ReplicationAndObs` (`sag-net*`, CoW, WAL, `prof`)** | `1.00 ms` *(4-PIE: `1.50 ms`)* | `0.60 ms` | `3.20 ms` *(parallel)* | Parallel worker AOI/Halo bit-packing; async cell-WAL flush |
+| **8. `RenderAndAudioExtract` (`< 1.0 ms` Delta Scatter)** | `0.90 ms` | `0.60 ms` | `0.00 ms` *(stripped)* | Dirty-chunk scatter; `kira` runs on dedicated audio thread |
+| **`sag-director` `egui_dock` Overlay *(Dev Only)*** | `0.40 ms` | `0.30 ms` | `0.00 ms` *(stripped)* | Virtualized `show_rows` outliner (`<= 0.40 ms` even @ `1M` entities) |
+| **CPU Headroom Margin** | `6.77 ms` | `2.78 ms` | `4.17 ms` | Absorbs OS scheduling, streaming & burst combat |
+| **GPU Execution *(Pipelined Frame T, `TDD-005`/`007`)*** | `<= 13.5 ms` | `<= 6.5 ms` | `0.00 ms` | 2-phase Hi-Z + `multi_draw_indexed_indirect`, Froxel Forward+, clipmaps, VFX, HUD |
+
+### Lock-Free Rolling Telemetry (`sag-kernel::prof`)
+`sag-kernel::prof` maintains a pre-allocated **256-tick ring buffer** per CPU system and `wgpu` timestamp query pass, computing true rolling **`p50 / p95 / p99 / max`** in `< 20 us` (replacing v1 all-time-max counters). Supports optional `--features tracy` (`tracing-tracy`), Chrome Trace JSON export (`--trace-out`), and `.sag_cache/crash_last.json` flight-recorder dumps.
 
 ## 6. Tooling & Pipeline Integration
 
-Sagittarius v2.0 replaces monolithic legacy editors with four clean, decoupled pipelines (detailed in **TDD-002** through **TDD-006**):
+Sagittarius v2.0 unifies human creative flow and autonomous CLI engineering through five decoupled pipelines (detailed across **TDD-002** through **TDD-007**):
 
-1. **Open Engine for Connect & Shared Engine Message Board (`Sagittarius.exe`, `sag.exe` & `sag-bus`):** Click **Open Engine for Connect** in `Sagittarius.exe` to bind loopback TCP JSON-RPC 2.0 (`127.0.0.1:0`, advertised in `.sag_cache/daemon.json` with a per-session token) and copy a 1-click attach snippet for any external CLI coding agent. Both human direction (Game/Level Direction Prompts, Revisers, Object Editor component requests) and agent work (`AgentStatus`, `BatchCommitted`) flow through `.sag/board.jsonl` + live IPC with atomic `sag world tx` validation.
-2. **Modern Dockable Viewport, Object Editor Preview & True PIE (`sag-director`):** Native `wgpu 23` + `egui_dock` workspace with zero Content Browser. Creators work directly in the 3D viewport, toggle explicit **Transform Mode** (3D Gizmo + transient `Location/Rotation/Scale` panel), open any object archetype in an isolated **Object Editor Preview Viewport** to edit owned assets/components/configs across all instances, author Informative Volumes and Revisers, review Change-Ledger highlights, and launch isolated **Play from Player Start**, **Play from Here**, or **Multi-Window Multiplayer PIE**.
-3. **Object-Owned Asset & Parametric Proxy Pipeline (`sag-assets`):** Zero global asset browsers. Each archetype (`objects/<archetype_id>/`) owns its typed mesh, texture, audio, socket, and collider contracts. Levels boot immediately with crisp triplanar **Semantic Parametric Proxies**; dropping human `.glb`/`.ktx2`/`.wav` files into an object's `overrides/` (or onto its Object Editor Preview viewport) validates bounds/sockets and hot-swaps live in `< 50 ms`.
-4. **Shared Configs & Static AOT Release Cooker (`sag build`):** Archetypes reference shared tuning configs via `config_refs` with `human_tuned: true` locks in `configs/*.ron`. Release builds strip `sag-director`, `sag-bus`, and WASM JIT, statically compile Tier-2 Rust gameplay crates into one native binary per target platform, and bake configs into read-only `ConfigHandle(u16)` structs by default (with opt-in moddable overrides for PC).
+1. **Authenticated Connect, Message Board & 16-Verb `sag.exe` CLI (`sag-bus` & `sag-cli`, `TDD-002`):** Clicking **Open Engine for Connect** writes `.sag_cache/daemon.json` + `.sag_cache/editor.lock` and copies a 1-click attach snippet. External CLI agents authenticate via `90s` renewable leases, watch `.sag/board.jsonl`, inspect any `WorldInstance` via `--instance` on wait-free `ArcSwap<PublishedWorldView>` snapshots (`0.00 ms` sim lock), and commit speculatively verified `sag world tx` batches.
+2. **Viewport-First Studio, Summonable Pro Docks & Object Editor (`sag-director`, `TDD-003`):** Unobstructed `egui_dock` workspace with `RMB` fly-cam, unmodified `W/E/R/Q` 3D Gizmos, `Ctrl+Z`/`Ctrl+Y` 256-step `UndoStack`, isolated studio-lit Object Editor Preview (`<= 1024x1024` dirty-only) with anim/VFX/audio previewers, Multi-Window & Local-Mesh PIE toolbar, and Summonable Pro Docks (`Ctrl+K` palette, virtualized 1M-entity outliner, `256m` Cell Minimap, Server-Mesh Zone Visualizer, Terrain Brush).
+3. **Two-Layer Object-Owned CAS Asset Cooker (`sag-assets`, `TDD-005`):** Creators drop `.glb`, `.ktx2`/`.png`, and `.wav`/`.ogg` art directly onto `objects/<id>/overrides/`. Background worker threads (`100 ms` debounce) validate bounds, `Quat` sockets, and triangle/texture budgets, cook `.sagmesh` (MikkTSpace + 4 `meshopt` LODs), `.sagtex` (KTX2 `BC7`/`BC5`/`ASTC`), and `.sagskel`/`.saganim` into `.sag_cache/cooked/cas/<blake3>`, and hot-swap bindless GPU handles in `< 50 ms`.
+4. **Standalone External Project Release Cooker (`sag build --release`):**
+   - `sag-app` contains **zero hardcoded sample dependencies** (`dep:player-dash` evicted).
+   - Running `sag build --project <dir> --release --target <triple>` generates `<dir>/.sag_cache/release_build/` statically linking `sag-app` (or `sag-server`) + all `<dir>/plugins/*` (`StaticNative`), bakes `configs/*.ron` into `.rodata` `BakedConfigTable` (`ConfigHandle(u16)`), packs deduplicated CAS `.sagpak` archives, strips `sag-director`/`sag-bus`/Wasmtime, and outputs clean shipping binaries into `<dir>/dist/`.
+   - On Windows, `IncrementalWasmBuilder` automatically locates MSVC `link.exe` / SDK paths via `vswhere` (and caches prebuilt host proc-macros) so creators double-clicking `Sagittarius.exe` never need a Visual Studio Developer Prompt.
+5. **Automated Scale & Determinism CI Gates (`sag check` & `sag net verify`):** `sag check --determinism` enforces `libm` and bans `HashMap`/`SystemTime`/`thread_rng` in simulation crates; `sag net verify` stress-tests 16–64 peers + server-mesh handoffs under synthetic RTT/jitter/loss on `SimNetBus` in `< 1.5 s` wall time.
 
 ## 7. Edge Cases & Risks
 
 | # | Risk / Edge Case | Severity | Architectural Mitigation |
 | :--- | :--- | :--- | :--- |
-| **1** | **AI Plugin Crash, Infinite Loop, or Windows MSVC Wasmtime Fuel Trap (`0xc0000409`)** | **Critical** | Tier-2 dev plugins run in `wasmtime` sandboxes with memory caps (`16–64 MB`) and cooperative epoch-interruption watchdogs (avoiding MSVC `/GS` stack-cookie traps on `out_of_gas`); traps auto-rollback via CoW Snapshot and return structured JSON diagnostics. |
-| **2** | **PIE Playtesting Mutating or Corrupting the Authored Level** | **Critical** | Hard `WorldInstance` isolation: PIE always runs on a non-retained CoW Snapshot Fork (`Play from Player Start` / `Play from Here`); `Stop PIE` drops the fork completely, leaving `world/levels/*.ron` and the Authored Editor World untouched. |
-| **3** | **CLI Agent Disconnect Mid-Task or Context Loss** | **High** | All human prompts, Revisers, and Object Editor requests persist durably in `.sag/board.jsonl` with monotonic `seq` numbers. Any reconnecting or replacement CLI agent runs `sag connect` + `sag board list --unacked` and resumes cleanly without lost intent. |
-| **4** | **AI Clobbering Approved Layout, Assets, or Tuning** | **High** | `sag-bus`'s `LockGuard` rejects unauthorized mutations to `HumanLocked` entities, human asset overrides, or `human_tuned` config fields unless the batch references an authorizing human Reviser or Object Editor request. |
-| **5** | **Archetype Edit Propagation Across Live Instances & Active PIE** | **High** | Editing an `ObjectArchetype` in the Object Editor Preview Viewport updates all Authored World instances via schema-hashed component migration while keeping any active PIE fork isolated until restart (with a clear `"Restart PIE to apply"` notice). |
-| **6** | **Multi-Window PIE GPU Memory Spike or Input Focus Confusion** | **Medium** | All `1..4` PIE `winit 0.30` windows share one `wgpu::Device`, mesh cache, and texture cache (allocating only lightweight swapchains/GBuffers), with clear per-window player titles and focus-gated input routing. |
-| **7** | **Console & iOS No-JIT / No-Dylib Certification Rules** | **High** | Hybrid plugin architecture compiles all Tier-2 Rust gameplay crates **statically AOT** into a single signed native binary for shipping builds. |
-| **8** | **Cross-Platform Determinism & Multiplayer Desync** | **High** | `rapier3d` `enhanced-determinism`, `libm`, sorted `EntityId` iteration, seeded `ChaCha8` RNG, and automated headless `SimNetBus` state-hash verification before human multi-window playtests. |
+| **1** | **Windows MSVC Wasmtime Fuel Trap Crash (`0xc0000409`) or Infinite Guest Loop** | **Critical** | Upgrades to **Wasmtime `>= 29.0`** (Cranelift native unwind trampolines eliminating C `longjmp` `/GS` stack-cookie aborts), pairing deterministic fuel metering (`consume_fuel`) with a 50 ms cooperative epoch watchdog (`epoch_interruption`) and automatic CoW rollback. |
+| **2** | **PIE Playtesting Corrupting Authored Scene or Blocking Background CLI Commits** | **Critical** | `EditorAuthored` pauses simulation Stages `2..5` in browse mode; `Pie*` worlds fork CoW `Arc<ChunkPage>` + `Arc<SharedStaticPhysics>` (`PieWorldMut` type guard), while background CLI / Object Editor commits mutate `EditorAuthored` via `Arc::make_mut` safely (`"Restart PIE to test"`). |
+| **3** | **32-Bit Float Jitter (`> 4 km`) or Monolithic RON Stalls on Massive Open Worlds** | **High** | `256m` Cell-Relative `WorldPos { cell: IVec3, local: Vec3 }` preserves sub-15-nm precision across planetary maps; Camera-Relative (`RTE`) extraction centers GPU `f32` math at `(0,0,0)`; `WorldCell`s stream asynchronously with distant baked HLOD proxies. |
+| **4** | **Multi-Window PIE `15 FPS` VSync Serialization or 4-Window Audio Echo** | **High** | `SharedGpuContext` sets `PresentMode::Fifo` **only on the OS-focused window** and `PresentMode::Mailbox` / `AutoNoVsync` on unfocused PIE surfaces; `sag-audio` routes `1.0` master gain only to the focused window (`0.0` muted on unfocused). |
+| **5** | **Gizmo-Moved Instances Blocking `ObjectArchetype` Component/Asset Propagation** | **High** | Splits locks into `FLAG_TRANSFORM_LOCKED` (set on gizmo drag: protects transform/deletion while allowing archetype component/asset propagation) and `FLAG_INSTANCE_LOCKED` (locks explicit `component_overrides` fields unless authorized by a `ReviserId`). |
+| **6** | **Offline CLI Split-Brain Overwrite When GUI Has Connect `Closed`** | **High** | `Sagittarius.exe` holds `.sag_cache/editor.lock` (`{ pid, connect_open }`); `sag.exe` refuses unforced offline disk fallback with `SAG_E001_CONNECT_CLOSED` whenever `pid` is alive, and live `world.tx` commits flush coalesced atomic `.ron` files in the background. |
+| **7** | **Server-Mesh Boundary Split-Brain or Mid-Flight Authority Loss (`sag-net-mesh`)** | **High** | Every cross-node entity handoff increments a monotonic **`AuthorityLeaseEpoch(u64)`** fencing token verified by `sag-gateway`, neighboring nodes, and `WorldPersistenceBackend`; `256m` Ghost Halos prevent cross-border sightline or physics discontinuities. |
+| **8** | **Cross-Platform Float Divergence & Console/iOS No-JIT Certification** | **High** | Enforces pure-Rust `libm` math, sorted `EntityId` / chunk order, seeded `ChaCha8` RNG, full Rapier island + Blueprint rollback snapshots, and 100% static native AOT plugin linking (`StaticNative`) for PC, iOS/Android, PS5 `AGC`, Xbox `GDK/DX12`, and Switch `NVN`. |
 
-### Sagittarius TDD Suite Index (v2.0)
+### Sagittarius TDD Suite Index (v2.0 — Approved)
 
 - [x] **TDD-001** — Sagittarius Engine (Master Architecture — *this document*)
-- [x] **TDD-002** — Engine Connect, Message Board & CLI Protocol (`sag-bus`)
+- [x] **TDD-002** — Engine Connect, Message Board & CLI Protocol (`sag-bus` & `sag-cli`)
 - [x] **TDD-003** — Viewport, Dockable Bridge, Object Editor & PIE UX (`sag-director`)
 - [x] **TDD-004** — AI-First ECS, Gameplay Framework & Hybrid Plugin Runtime (`sag-world` & `sag-plugins`)
 - [x] **TDD-005** — Modern PBR Forward+ Renderer, Object-Owned Assets & Multi-Viewport (`sag-assets` & `sag-render`)
-- [x] **TDD-006** — Deterministic Networking, Possession Replication & Multi-Window PIE (`sag-net`)
+- [x] **TDD-006** — Deterministic Networking, Possession Replication & Multi-Window PIE (`sag-net`, `sag-net-standard` & `sag-net-mesh`)
+- [x] **TDD-007** — Terrain & GPU Foliage, Skeletal Animation, Kira Spatial Audio, GPU VFX & Runtime HUD (`sag-terrain`, `sag-anim`, `sag-audio`, `sag-vfx` & `sag-ui`)

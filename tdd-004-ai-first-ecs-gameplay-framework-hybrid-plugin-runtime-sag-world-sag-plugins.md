@@ -3,11 +3,11 @@
 | Field | Value |
 | :--- | :--- |
 | **Document ID** | `TDD-004` |
-| **Status** | Draft |
+| **Status** | Approved |
 | **Version** | v2.0 |
 | **Author** | Anthony Travis |
-| **Project / Module** | AIGameEngine / sag-world & sag-plugins |
-| **Last Updated** | Dec 1, 2026 |
+| **Project / Module** | Sagittarius Engine / sag-world & sag-plugins |
+| **Last Updated** | Dec 4, 2026 |
 
 ## Table of Contents
 1. [Executive Summary & Pillars](#1-executive-summary-pillars)
@@ -20,356 +20,265 @@
 
 ## 1. Executive Summary & Pillars
 
-**`sag-world`** and **`sag-plugins`** form the deterministic simulation heart of Sagittarius Engine v2.0.
+**`sag-world`**, **`sag-plugins`**, **`sag-blueprints`**, **`sag-sdk`**, **`sag-config`**, and **`sag-kernel`** form the deterministic simulation, spatial streaming, physics, persistence, and hybrid gameplay execution heart of **Sagittarius Engine v2.0**—engineered to sustain **`100,000–1,000,000+` entities** across seamless multi-kilometer worlds with bit-identical reproducibility across `1` to `32` CPU threads.
 
-Traditional game engines force an awkward trade-off: either fragile MCP automation bolted onto legacy human-centric editors (slow domain reloads, bloated prefabs, mutable play-in-editor state) or stripped-down toys that abandon real AAA gameplay architecture. Sagittarius v2.0 delivers **uncompromised modern engine architecture** requiring zero coding knowledge from the creator while preserving 100% clean, human-editable Rust underneath:
-
-1. **True Isolated PIE World Instances (O(dirty-chunk) CoW Forking):** Strict architectural separation between the **Authored Editor World** (never mutated during playtesting) and **1..N Forked PIE Worlds** created instantaneously via Copy-on-Write chunk sharing on **Play from Player Start** or **Play from Here**, and cleanly dropped with zero residual leaks on **Stop PIE**. The same CoW primitive powers sub-millisecond AI headless verification rollbacks and `sag-net` client prediction/reconciliation.
-2. **First-Class Classic Gameplay Framework:** Uncompromised, genre-agnostic AAA gameplay primitives built natively into `sag-world`—**`GameMode`**, **`PlayerStart`**, **`PlayerController`**, **`Pawn` / `Character`**, and the **`Possess(controller, pawn)` / `Unpossess(controller)`** event pipeline—so human creators and AI agents build shooters, third-person action games, vehicles, turrets, drones, spectators, and multiplayer matches on rock-solid boundaries from tick zero.
-3. **Object Archetypes (`objects/<archetype_id>/`) & Live Schema Reflection:** Every game object type owns its component stack, owned assets, and shared `config_refs` (baked into immutable `ConfigHandle(u16)` structs on release cooking, with opt-in PC moddable overrides). Editing an archetype in the **Object Editor Preview Viewport** propagates cleanly to every live instance without corrupting per-instance overrides or `HumanLocked` pins.
-4. **Hybrid Sandboxed-Dev / Static-Shipping Plugin Runtime:** AI-authored and human-authored gameplay plugins run inside `wasmtime` sandboxes (cooperative epoch interruption + memory caps, `< 450 ms` incremental hot-swap) during PC iteration, while compiling statically into a single native Rust binary for PC, Mobile, and Console shipping builds.
-
-### Core Crates Composed Beneath Engine Traits
-- **Custom Built:** `sag-kernel` (work-stealing job DAG, frame arenas, deterministic RNG), `sag-world` (`WorldManager` / `WorldInstance` isolation, Archetypal 16 KiB SoA ECS, Gameplay Framework, Object Archetype Registry, Depth-Bucketed Hierarchy, CoW Snapshot Ring, Runtime Schema Registry), `sag-plugins` (WIT/WASM host, lifetime-free Rust macro SDK, built-in native fallback, static AOT linker).
-- **Composed Behind Traits:** `rapier3d` (`enhanced-determinism` feature), `wasmtime` (Cranelift AOT WASM Component Model), `kira` (audio DSP).
+1. **Dynamic `65,535`-Component SoA ECS & Write-Only Deferred CoW (`sag-world`):** Lifts all prototype component caps by supporting up to `65,535` dynamic `#[repr(C)] Pod` components (`ComponentId(u16)`) in 64-byte AVX-512/NEON aligned `ChunkPage`s (`16 KiB` standard / `64 KiB` wide-row) backed by `sag_kernel::ChunkSlabAllocator`, `TableGraph` O(1) transitions, `PagedSparseSet<T>` side tables, immutable `EntityId(u64)` handles, and write-only deferred Copy-on-Write (`ChunkColMut<'a, T>`) so read sweeps never trigger false page copies.
+2. **True CoW PIE Isolation (`<= 0.5 ms` Fork) Without Blocking Background Edits:** `WorldManager` forks `PieStandalone`, `PieServer`, `PieClient(0..3)`, and `MeshNode(0..M)` `WorldInstance`s via O(1) `Arc<ChunkPage>` + `Arc<SharedStaticPhysics>` refcount bumps (`PieWorldMut` type guard), while allowing background CLI `world.tx` and Object Editor commits to update `EditorAuthored` concurrently via `Arc::make_mut` without disturbing active PIE.
+3. **`256m` Cell-Relative Coordinates, Async `WorldCell` Streaming & `WorldPersistenceBackend`:** `WorldPos { cell: IVec3, local: Vec3 }` (`256m` grid cells, `[-128, 128) m` local `f32`) eliminates 32-bit float precision jitter across planetary worlds, streams `256m` spatial cells + distant baked HLOD proxies off-thread, and persists runtime world mutations through a pluggable **`WorldPersistenceBackend`** (`.sag_state/` embedded cell-delta WAL + async fenced MMO cluster database adapter).
+4. **First-Class Classic Gameplay Framework:** Genre-agnostic **`GameModeRules`** (server-only resource), **`PlayerStart`** (clearance-swept spawn markers + `1.8m` multi-player `"Play from Here"` ring), **`PlayerController`** (swizzled `NetEntityId` ownership), **`Pawn`**, deterministic **`Possess`/`Unpossess`** (`possession_seq`), and 24-byte `InputFrame` routing into per-pawn **`PawnInputState`**.
+5. **Pure-Rust `rapier3d` Behind `PhysicsBackend` + Tiled `NavMesh`:** Decouples simulation physics behind `pub trait PhysicsBackend`. Default `RapierPhysicsBackend` (`enhanced-determinism`) pairs zero-copy **`Arc<SharedStaticPhysics>`** (shared across Editor and all PIE forks—zero full-world rebuilds!) with incremental dynamic island sync (`GlobalTransform` + cell-cluster origin rebasing), `sag-terrain` heightfield tiles, swept **`KinematicCharacterController`**, 2-level `SpatialGrid`, and background-baked tiled `NavMesh`.
+6. **3-Tier Hybrid Gameplay Runtime & Windows-Safe Wasmtime `>= 29`:** Combines Tier-1 flat bytecode RON Blueprints (`BlueprintVm` v2), Tier-2 **`wasm32-unknown-unknown` sandboxes on Wasmtime `>= 29.0`** (Cranelift native unwind trampolines + deterministic fuel metering + 50 ms cooperative epoch watchdog permanently eliminating Windows MSVC `0xc0000409` aborts!) over the generic **Zero-Encode L1-Hot `SagColumnView` 16 KiB Chunk Window ABI** (plus opt-in `NativeDylib`), and Tier-3 **Static-Linked Native Rust (`StaticNative`)** in shipping builds—paired with `.rodata` `BakedConfigTable` (`ConfigHandle(u16)`).
 
 ## 2. System Architecture & Ownership
 
-### World Isolation, Gameplay Framework & Hybrid Plugin Architecture
+### Dynamic ECS, `PhysicsBackend`, `WorldPersistenceBackend` & 3-Tier Runtime Architecture
 
 ```mermaid
 flowchart TD
-  subgraph Kernel["sag-kernel (Deterministic Foundation)"]
-    Pool["Work-Stealing Fiber / Worker Pool"]
-    DAG["Read/Write Access DAG Compiler"]
-    Arenas["Per-Worker Frame Scratch Arenas"]
-    Clock["Fixed-Step Clock & Seeded ChaCha8 RNG"]
+  subgraph Kernel["sag-kernel & sag-config Foundation"]
+    Pool["Global JobPool (crossbeam-deque Shared Across All PIE Worlds)"]
+    Slab["ChunkSlabAllocator (64B-Aligned 16KiB/64KiB Pages) & Paged FrameArenas"]
+    Clock["Nanosecond FixedClock (ppm_adjust), ChaCha8 RNG & libm Math"]
+    CfgBake["BakedConfigTable (ConfigHandle u16 .rodata + PC Mod Layer)"]
   end
 
-  subgraph WorldMgr["WorldManager (True Isolated WorldInstances)"]
-    EditorWorld["Authored Editor World (Immutable During PIE)"]
-    PieFork["CoW Snapshot Fork on Play / Drop on Stop"]
-    PieWorlds["1..N Forked PIE Worlds (Standalone / Server / Clients)"]
-    VerifyWorld["Headless AI Verification World (Ephemeral CoW Fork)"]
+  subgraph WorldMgr["WorldManager & Multi-Scale Streaming (sag-world)"]
+    EditorW["EditorAuthored World (Stages 2..5 Paused; Accepts CoW Bus Edits)"]
+    PieW["CoW PIE & Mesh WorldInstances (PieWorldMut Type Boundary)"]
+    Cells["256m WorldCell Streamer (cell_x_z.ron / .sagcell + Distant HLODs)"]
+    Persist["WorldPersistenceBackend (.sag_state Cell-Delta WAL / Async MMO DB)"]
   end
 
-  subgraph Gameplay["Classic Gameplay Framework (sag-world)"]
-    GameMode["GameMode (Level Ruleset & Match Lifecycle)"]
-    PlayerStart["PlayerStart Markers (Transform, Team/Tags, Clearance)"]
-    Controller["PlayerController (Input, Camera, UI Owner)"]
-    Pawn["Pawn / Character (Character, Vehicle, Turret, Drone, Spectator)"]
-    PossessBus["Possess / Unpossess & PossessionChanged Pipeline"]
+  subgraph EcsAndFramework["Dynamic SoA Storage & Classic Gameplay Framework"]
+    Tables["Dynamic ComponentId(u16) ChunkPages + TableGraph + PagedSparseSet"]
+    ObjReg["ObjectArchetypeRegistry (ObjectArchetypeId u64 vs EcsTableId u32)"]
+    Framework["GameModeRules, PlayerStart, PlayerController, Pawn, Possess & PawnInputState"]
+    Phys["PhysicsBackend Trait -> RapierPhysicsBackend (Arc SharedStaticPhysics + Dynamic Islands + Swept KCC + Tiled NavMesh)"]
   end
 
-  subgraph EcsCore["sag-world Storage & Schema Core"]
-    Arch["Archetypal 16 KiB SoA Chunks (Ref-Counted CoW)"]
-    ObjReg["Object Archetype Registry (objects/{id}/)"]
-    Hier["Depth-Bucketed Hierarchy Levels"]
-    Snap["CoW Dirty-Chunk Snapshot Ring"]
-    Refl["Runtime Schema Registry & Live Migrator"]
-    Spat["Spatial Index & Rapier3D Bridge"]
+  subgraph HybridRuntime["3-Tier Hybrid Gameplay Runtime"]
+    Tier1["Tier 1: sag-blueprints v2 Flat Vec<BpInstruction> Bytecode VM"]
+    Tier2["Tier 2 Dev: Wasmtime >=29 (wasm32-unknown-unknown, Fuel+Epoch, 16KiB SagColumnView) & NativeDylib"]
+    Tier3["Tier 3 Ship: StaticNative Zero-Copy SIMD Slice Execution"]
   end
 
-  subgraph Plugins["sag-plugins (Unified SagPlugin ABI)"]
-    SDK["Lifetime-Free Macro Rust SDK"]
-    WasmHost["Dev Mode: wasmtime Sandbox (Cooperative Epoch & Mem Cap)"]
-    DylibHost["Dev Opt-In: Native Dylib Hot-Reload"]
-    StaticLink["Shipping Mode: Static Native Rust Crate Link"]
-  end
-
-  EditorWorld --> PieFork
-  PieFork --> PieWorlds
-  PieFork --> VerifyWorld
-  DAG --> Pool
-  Pool --> Arch
-  Pool --> Hier
-  Pool --> Spat
-  Arenas --> Pool
+  Pool --> Tables
+  Slab --> Tables
   Clock --> Pool
-  GameMode --> PlayerStart
-  GameMode --> Controller
-  Controller --> PossessBus
-  PossessBus --> Pawn
-  Gameplay --> Arch
-  ObjReg --> Arch
-  Refl --> Arch
-  Snap --> Arch
-  SDK --> WasmHost
-  SDK --> DylibHost
-  SDK --> StaticLink
-  WasmHost -->|"72-Byte EntityBatchRow / CommandBuf"| EcsCore
-  DylibHost --> EcsCore
-  StaticLink --> EcsCore
+  CfgBake --> Tier1
+  CfgBake --> Tier2
+  CfgBake --> Tier3
+  EditorW -->|"<=0.5ms Arc ChunkPage + SharedStaticPhysics Fork"| PieW
+  Cells --> Tables
+  Tables --> Persist
+  ObjReg --> Tables
+  Framework --> Tables
+  Tables <--> Phys
+  Tier1 -->|"DeferredCommandBuffer"| Tables
+  Tier2 -->|"Zero-Encode SagColumnView & CommandStream"| Tables
+  Tier3 --> Tables
 ```
 
-### True Isolated PIE World Lifecycle
-Play-In-Editor (**PIE**) never touches the authored scene state:
-1. **Authored Editor World (`WorldRole::EditorAuthored`):** Holds canonical entities, Informative Volumes, `PlayerStart` markers, `GameMode` binding, and `HumanLocked` transforms. While PIE is active, the Editor World is frozen as read-only backing chunks.
-2. **CoW Fork on Play (`Play from Player Start` / `Play from Here`):** `WorldManager::start_pie(config)` increments `ref_count` on every active 16 KiB `ArchetypeChunk` (`< 0.1 ms`), instantiates `1..N` isolated `WorldInstance`s (each with its own `rapier3d` physics pipeline, RNG stream, event queues, and tick counter), and invokes `GameMode::on_pie_start()`.
-   - **Play from Player Start:** Evaluates level `PlayerStart` markers against `GameMode` spawn policy and `rapier3d` capsule clearance checks.
-   - **Play from Here:** Injects a transient `OverrideSpawnTransform` from the editor viewport camera raycast/ground projection so the creator spawns immediately at their current viewpoint without moving any `PlayerStart` entity.
-3. **Clean Drop on Stop PIE:** `WorldManager::stop_pie()` halts PIE ticks, drops every PIE `WorldInstance` (releasing its CoW dirty pages and `rapier3d` arenas), closes secondary PIE windows, and hands focus back to the untouched **Authored Editor World**.
+### CoW PIE Lifecycle & Concurrent Background Authoring (`XDRIFT-09` Resolved)
+1. **Paused Authoring Baseline:** `EditorAuthored` executes only Stage 1 (`BusAndNetIngest`), incremental `SharedStaticPhysics` / `HierarchyAndAnimSync`, and Stage 8 (`RenderAndAudioExtract`). Simulation Stages `2..5` never tick on `EditorAuthored`.
+2. **Sub-Millisecond CoW Fork (`<= 0.5 ms`):** `WorldManager::start_pie(PieLaunchConfig)` clones `Arc<ChunkPage>`, `Arc<EntityMetaPage>`, and `Arc<SharedStaticPhysics>` pointers into `1..N` `WorldInstance`s wrapped in `PieWorldMut<'a>`. Even on a `500,000`-entity open world (`450k` static + `50k` dynamic), forking 4 PIE worlds completes in `< 5 ms` with zero static BVH rebuild.
+3. **Non-Blocking Background Commits During PIE:** No global freeze locks `EditorAuthored` during PIE. If a connected CLI agent commits `sag world tx` or the creator edits an `ObjectArchetype` in the Object Editor while PIE runs, `EditorAuthored` forks only the touched chunks via `Arc::make_mut` while active `Pie*` worlds continue ticking on their isolated snapshots undisturbed (`"Restart PIE to test"`).
+4. **Multi-Player `"Play from Here"` & `Possess` Flow:** In `CameraHere` mode with `Players: 2..4`, `GameModeRules` projects the viewport camera onto walkable geometry for Player `0` and places Players `1..3` on a clearance-swept `1.8m` ring around Player `0` (falling back to `Spectator` if enclosed). At `FixedSimPre`, `Possess(controller, pawn)` increments `possession_seq` and routes each `PlayerController`'s validated 24B `InputFrame` into its possessed pawn's `PawnInputState`.
 
-### Classic Gameplay Framework (Uncompromised AAA Separation)
-- **`GameMode`:** Level-assigned singleton ruleset (server-only in multiplayer) declaring `default_pawn_archetype`, `spectator_archetype`, `player_controller_type`, `spawn_policy` (`RoundRobin`, `LeastCrowded`, `TeamTagMatch`, `PlayFromHere`), respawn delay, and match lifecycle phases (`WaitingToStart`, `InProgress`, `PostMatch`).
-- **`PlayerStart`:** Explicit world marker entities carrying `Transform`, `team_id: Option<u8>`, `tags: Vec<String>`, `priority: i16`, and a capsule clearance radius verified against `rapier3d` static/dynamic colliders before spawning.
-- **`PlayerController`:** Logical owner of player input bindings, camera rig target, HUD/UI focus, score/session state, and network connection ownership. Decoupled from physical bodies so dying, respawning, spectating, or switching vehicles never destroys player state.
-- **`Pawn` / `Character`:** Any possessable world entity—biped `Character`, wheeled/hover `Vehicle`, fixed `Turret`, recon `Drone`, or free-fly `Spectator`. Exposes a standard `Possessable` component (`camera_socket`, `input_profile`, `controller: Option<EntityId>`).
-- **`Possess(controller, pawn)` / `Unpossess(controller)` Pipeline:** Executed deterministically at the `GameplayFramework` tick barrier. Automatically unpossesses any prior pawn, updates reciprocal links (`PlayerController.possessed_pawn` and `Pawn.controller`), increments `possession_seq`, switches active camera/input bindings, and emits `PossessionChanged { controller, old_pawn, new_pawn, seq }` to gameplay plugins and `sag-net`.
-
-### PIE Fork, GameMode Spawn & Possession Flow
+### PIE Fork, `GameMode` Spawn & `Possess` Sequence
 
 ```mermaid
 sequenceDiagram
   participant Dir as sag-director PIE Toolbar
   participant WM as WorldManager
-  participant GM as GameMode (PIE World)
+  participant GM as GameModeRules (Server/Standalone)
   participant PC as PlayerController
-  participant Pawn as Pawn / Character
+  participant Pawn as Pawn + PawnInputState
 
-  Dir->>WM: StartPie(PlayFromPlayerStart or PlayFromHere)
-  WM->>WM: CoW Fork EditorWorld chunks (ref_count bump) into PIE WorldInstance
-  WM->>GM: Initialize GameMode and register PlayerStart markers
-  GM->>PC: Spawn PlayerController(player_index=0)
-  alt Play From Player Start
-    GM->>GM: Select cleared PlayerStart by policy and rapier3d capsule sweep
-  else Play From Here
-    GM->>GM: Use viewport camera ground-projected override transform
+  Dir->>WM: start_pie(PieLaunchConfig)
+  WM->>WM: Bump Arc<ChunkPage> & Arc<SharedStaticPhysics> refcounts (<=0.5ms)
+  WM->>GM: on_pie_start() -> index PlayerStart markers
+  loop For player_index in 0..player_count
+    GM->>PC: Spawn PlayerController(player_index, possession_seq=0)
+    GM->>GM: Sweep PlayerStart or 1.8m CameraHere ring via PhysicsBackend
+    GM->>Pawn: spawn_bundle(default_pawn_archetype) at cleared WorldPos
+    GM->>PC: Possess(controller, pawn) -> possession_seq = 1
+    PC->>Pawn: Link Pawn.controller, bind camera_socket & zero PawnInputState
   end
-  GM->>Pawn: Instantiate default_pawn_archetype at chosen spawn transform
-  GM->>PC: Dispatch Possess(controller, pawn)
-  PC->>Pawn: Bind controller ownership, input profile, and camera socket
-  PC-->>GM: Emit PossessionChanged(old=None, new=pawn, seq=1)
-  Note over Dir,Pawn: Live Playtesting runs strictly inside forked PIE WorldInstance
-  Dir->>WM: StopPie()
-  WM->>WM: Drop PIE WorldInstance and reclaim CoW dirty pages
-  WM-->>Dir: Restore untouched Authored Editor World
+  Note over WM,Pawn: Each tick FixedSimPre copies validated InputFrame -> PawnInputState
+  Dir->>WM: stop_pie()
+  WM->>WM: Drop Pie* WorldInstances & dirty pages (under 3ms - EditorAuthored untouched)
 ```
 
-### Lifetime-Free Macro Rust SDK (AI-Ergonomic Tier-2 Authoring)
-Tier-2 gameplay plugins remain 100% real, human-editable Rust while removing borrow-checker and lifetime friction via procedural macros that generate both **WASM Component WIT bindings** (dev) and **zero-overhead direct Rust trait calls** (shipping):
+### Stateless Lifetime-Free Macro SDK & Zero-Encode `SagColumnView` ABI
+
+Plugins are **100% stateless** (`SagPlugin` holds zero mutable `static` globals; all state resides in `#[sag_component]` columns or `#[sag_resource]` world singletons so rollback and Multi-PIE never leak state). `#[sag_system]` compiles identically to **`wasm32-unknown-unknown`** (`SagColumnView` 16 KiB L1-hot window) in dev and zero-copy native SIMD slices in shipping:
 
 ```rust
 use sag_sdk::prelude::*;
 
 #[sag_config(path = "configs/dash.ron")]
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 pub struct DashConfig {
     #[range(5.0..40.0)] pub impulse_speed: f32,
     #[range(0.1..5.0)]  pub cooldown_sec: f32,
 }
 
-#[sag_component(version = 1, replicate = "OwnerPredicted")]
+#[sag_component(version = 1, replicate = OwnerPredicted)]
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 pub struct DashState {
-    pub remaining_cd: f32,
-    pub active_timer: f32,
+    #[quantize(bits = 12, range = 0.0..10.0)] pub remaining_cd: f32,
+    #[quantize(bits = 10, range = 0.0..2.0)]  pub active_timer: f32,
 }
 
-#[sag_system(group = "FixedSimPlugins", reads = [DashConfig, Pawn, InputState], writes = [DashState, Velocity])]
-pub fn tick_dash(ctx: &mut SagCtx) {
-    let cfg = ctx.config::<DashConfig>();
+#[sag_system(group = FixedSimPlugins, reads = [Pawn, PawnInputState], writes = [DashState, Velocity])]
+pub fn tick_dash(ctx: &mut SagSystemCtx, pawns: &[Pawn], inputs: &[PawnInputState], dashes: &mut [DashState], vels: &mut [Velocity]) {
+    let cfg: &DashConfig = ctx.config(); // O(1) ConfigHandle(u16) lookup in BakedConfigTable
     let dt = ctx.fixed_dt();
-    ctx.for_each_entity(|_id, (pawn, input, mut dash, mut vel): (&Pawn, &InputState, &mut DashState, &mut Velocity)| {
-        if !pawn.is_possessed() {
-            return;
+    for i in 0..ctx.len() {
+        if !pawns[i].is_possessed() { continue; }
+        dashes[i].remaining_cd = (dashes[i].remaining_cd - dt).max(0.0);
+        if inputs[i].just_pressed(ACTION_DASH) && dashes[i].remaining_cd <= 0.0 {
+            vels[i].linear = inputs[i].wish_dir_3d() * cfg.impulse_speed;
+            dashes[i].remaining_cd = cfg.cooldown_sec;
+            dashes[i].active_timer = 0.18;
         }
-        dash.remaining_cd = (dash.remaining_cd - dt).max(0.0);
-        if input.pressed(Action::Dash) && dash.remaining_cd <= 0.0 {
-            vel.linear = input.move_dir_3d() * cfg.impulse_speed;
-            dash.remaining_cd = cfg.cooldown_sec;
-            dash.active_timer = 0.18;
-        }
-    });
+    }
 }
 ```
 
-### Live Schema Migration & Hot-Reload Flow
+### Binary `ColumnPatchPlan` Live Schema Migration & Hot-Swap
 
 ```mermaid
 sequenceDiagram
   participant Agent as Connected CLI Agent
-  participant Builder as sag-plugins Incremental Builder
-  participant Migrator as sag-world Schema Migrator
-  participant World as Live ECS World
+  participant Builder as sag-plugins WasmBuilder (vswhere + .cwasm)
+  participant Host as Wasmtime >=29 Host (Fuel + 50ms Epoch)
+  participant World as sag-world Binary ColumnMigrator
 
-  Agent->>Builder: sag plugin build dash_plugin --hot
-  Builder->>Builder: Compile wasm32-wasip2 (under 400ms) and extract SchemaHash
-  Builder->>World: Fork CoW Snapshot for 60-tick epoch and panic smoke test
-  alt Smoke Test Fails (Trap or Epoch Timeout)
-    Builder-->>Agent: Return StructuredDiagnostic (trap trace and tick budget)
+  Agent->>Builder: sag plugin build player_dash --hot
+  Builder->>Builder: Off-thread compile wasm32-unknown-unknown (<300ms) & extract PluginManifest
+  Builder->>Host: Fork CoW WorldSnapshot & run 60-tick fuel + epoch watchdog smoke test
+  alt Trap or Determinism Violation
+    Host-->>Agent: StructuredDiagnostic JSON (0 host aborts - live world untouched)
   else Smoke Test Passes
-    Builder->>Migrator: Diff old DashState schema vs new DashState schema
-    Migrator->>World: Migrate live SoA columns (Added=Default, Removed=Drop, Renamed=Map)
-    Migrator->>World: Swap wasmtime Instance atomically at BusIngest boundary
-    Migrator-->>Agent: Hot-swap complete (migrated 142 entities in 0.18ms)
+    Host->>World: Compile binary ColumnPatchPlan (src/dst byte spans + #[renamed_from] + defaults)
+    World->>World: Bulk SIMD byte-span migrate affected ChunkPages (<=0.5ms @ 10k entities)
+    World-->>Agent: Atomic swap at Stage 1 BusAndNetIngest
   end
 ```
 
 ## 3. Data Structures & Memory Budget
 
-### WorldInstance Isolation, Gameplay Framework & SoA Internals
+### Core ECS, Coordinate, Physics & Persistence Contracts
 
-#### 1. `WorldInstance` Isolation & `WorldManager`
+#### 1. Immutable `EntityId(u64)`, Disambiguated Archetype IDs & 64B-Aligned `ChunkPage`s
+- **`EntityId(u64)`:** `[32-bit slot | 24-bit NonZero gen | 8-bit domain_partition]`. Mutable lock/dormancy flags live in `EntityMeta.flags: u16` inside 4,096-slot `Arc<EntityMetaPage>` CoW pages (`FLAG_TRANSFORM_LOCKED` protects gizmo-placed transforms while permitting archetype propagation; `FLAG_INSTANCE_LOCKED` locks `component_overrides`).
+- **`ObjectArchetypeId(u64)` vs. `EcsTableId(u32)`:** `ObjectArchetypeManifest` (`objects/<id>/archetype.ron`, owned by `sag-world` and embedding `sag_assets::OwnedAssetSlots` + `SocketDef` with full `Quat` rotation) uses `ObjectArchetypeId(u64)` (`ArchetypeNetIndex(u32)` on wire), whereas `EcsTableId(u32)` indexes transient runtime SoA tables so adding runtime status components never breaks an entity's visual/asset identity.
+- **Separated `ChunkHeader` & Strictly 64B-Aligned `ChunkPage`:**
 ```rust
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum WorldRole {
-    EditorAuthored,      // Single source of truth; immutable while PIE runs
-    PieStandalone,       // Single-player isolated PIE fork
-    PieServer,           // Authoritative ListenServer or DedicatedServer PIE fork
-    PieClient(u8),       // Client PIE fork 0..N bound to its own window surface
-    HeadlessVerify,      // Ephemeral CLI verification fork (discarded after check)
-}
+#[repr(C, align(64))]
+pub struct ChunkPage(pub [u8; 16_384]); // 64 KiB LargeChunkPage when row stride > 256B
 
-pub struct WorldInstance {
-    pub id: WorldInstanceId,
-    pub role: WorldRole,
-    pub tick: u64,
-    pub rng_seed: u64,
-    pub ecs: ArchetypeWorld,          // Shares read-only CoW chunks with EditorAuthored
-    pub physics: RapierPhysicsState,  // Independent deterministic rapier3d world
-    pub framework: GameplayFrameworkState,
-}
-```
-- **Zero-Leak Guarantee:** All PIE systems hold `&mut WorldInstance` scoped strictly to `Pie*` roles; `EditorAuthored` is locked behind `EditorReadGuard` while any PIE instance is alive.
-
-#### 2. Classic Gameplay Framework Core Components
-```rust
-#[sag_component(version = 1, replicate = "ServerOnly")]
-pub struct GameModeRules {
-    pub default_pawn_archetype: ArchetypeId,
-    pub spectator_archetype: ArchetypeId,
-    pub player_controller_type: ControllerKind,
-    pub spawn_policy: SpawnSelectionPolicy,
-    pub match_phase: MatchPhase,
-    pub respawn_delay_sec: f32,
-}
-
-#[sag_component(version = 1, replicate = "None")]
-pub struct PlayerStart {
-    pub team_id: Option<u8>,
-    pub tags: SmallVec<[TagId; 4]>,
-    pub priority: i16,
-    pub clearance_radius: f32,
-    pub clearance_height: f32,
-}
-
-#[sag_component(version = 1, replicate = "OwnerOnly")]
-pub struct PlayerController {
-    pub player_index: u8,
-    pub net_peer_id: Option<PeerId>,
-    pub possessed_pawn: Option<EntityId>,
-    pub possession_seq: u32,
-    pub active_camera: CameraRigState,
-}
-
-#[sag_component(version = 1, replicate = "ServerAuthoritative")]
-pub struct Pawn {
-    pub controller: Option<EntityId>,
-    pub kind: PawnKind,               // Character, Vehicle, Turret, Drone, Spectator
-    pub camera_socket: SocketHash,
-    pub input_profile: InputProfileId,
-}
-```
-
-#### 3. Object Archetypes (`objects/<archetype_id>/`) & Release Config Baking
-- Every distinct object type lives as a self-contained directory under `objects/<archetype_id>/` containing its `archetype.ron` (component stack, default values, owned asset slots, and shared `config_refs`) alongside its owned asset `overrides/`.
-- **Live Archetype Propagation:** When a creator or connected agent edits an archetype in the **Object Editor Preview Viewport** (e.g., adding a `Health` component, adjusting collider extents, or swapping its owned mesh), `ArchetypeRegistry::propagate(archetype_id)` applies the delta to all instances referencing `archetype_id` across the Editor World—automatically preserving per-instance `Transform`s, explicit instance field overrides, and `HumanLocked` guards.
-- **Shared `config_refs` → `ConfigHandle(u16)` Release Baking:** In dev manifests, archetypes attach shared tuning configs via `config_refs: ["player_movement", "dash"]`. During `sag build --release`, the Release Cooker resolves `config_refs` into immutable, zero-allocation **`ConfigHandle(u16)`** indices referencing baked read-only archetype config tables (anti-tamper, multiplayer determinism, console certification), with opt-in moddable config override packs on PC.
-
-#### 4. Generational Entity, 16 KiB CoW SoA Chunks & Depth-Bucketed Hierarchy
-- `EntityId(u64)`: `32-bit index | 24-bit generation | 4-bit partition | 4-bit flags`.
-- `EntityMeta` (16 bytes per slot): `{ generation: u32, archetype_id: u32, chunk_idx: u32, row_idx: u16, flags: u16 }` — O(1) lookup with zero hashing.
-- **Reference-Counted 16 KiB SoA Chunks:**
-```rust
-#[repr(align(64))]
 pub struct ArchetypeChunk {
-    pub ref_count: AtomicU32,          // >1 means shared with Editor/PIE/Snapshot; CoW before write
-    pub len: u16,                      // Active entities in this chunk
-    pub capacity: u16,                 // Computed from 16 KiB / sum(component sizes)
-    pub dirty_mask: u64,               // Per-column dirty bits for replication & change-ledger
-    pub data: [u8; 16_384],            // 64-byte aligned SoA component columns
+    pub entities: Arc<[EntityId]>,                     // CoW entity handle column
+    pub len: u16,
+    pub capacity: u16,
+    pub col_added_ticks: SmallVec<[u64; 16]>,
+    pub col_changed_ticks: SmallVec<[u64; 16]>,        // Written ONLY when ChunkColMut derefs mutably
+    pub row_dirty_bits: SmallVec<[[u64; 4]; 16]>,      // Per-row change mask for O(1) sag-net delta skip
+    pub page: Arc<ChunkPage>,                          // Column 0 guaranteed at offset 0 (64B AVX-512 aligned)
 }
 ```
-- **Depth-Bucketed Composable Hierarchy:** `HierarchyLevels: Vec<Vec<HierarchyEntry>>` (16-byte `{ entity, parent }` entries) indexed by tree depth (`0 = roots`, `1 = children`, ...), swept lock-free in parallel per depth level during `HierarchySync`.
 
-#### 5. WASM Host-Guest Data Bridge (`72-Byte #[repr(C)] EntityBatchRow` ABI & Fallback Resilience)
-`sag-plugins` marshals **72-byte zero-padding `#[repr(C)] EntityBatchRow`** structs in bulk into a shared linear-memory scratch buffer, executes the plugin tick across active entities in one batched call, and writes dirty kinematic/state fields back atomically:
+#### 2. `256m` Cell-Relative Coordinates, `PhysicsBackend` & `WorldPersistenceBackend`
 ```rust
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct EntityBatchRow {
-    pub entity_id: u64,          // 8 bytes (offset 0)
-    pub pos: [f32; 3],           // 12 bytes (offset 8)
-    pub rot_y_rad: f32,          // 4 bytes (offset 20)
-    pub vel: [f32; 3],           // 12 bytes (offset 24)
-    pub input_move: [f32; 2],    // 8 bytes (offset 36)
-    pub input_flags: u32,        // 4 bytes (offset 44)
-    pub dash_cd: f32,            // 4 bytes (offset 48)
-    pub dash_timer: f32,         // 4 bytes (offset 52)
-    pub health: f32,             // 4 bytes (offset 56)
-    pub max_health: f32,         // 4 bytes (offset 60)
-    pub role_flags: u32,         // 4 bytes (offset 64)
-    pub _reserved: u32,          // 4 bytes (offset 68) — exact 72 bytes, zero implicit padding
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct WorldPos {
+    pub cell: [i32; 3],   // 256m x 256m x 256m spatial cell coordinate
+    pub local: [f32; 3],  // Normalized [-128.0, 128.0)m intra-cell offset (<15nm precision)
+}
+
+pub trait PhysicsBackend: Send + Sync {
+    fn sync_incremental(&mut self, static_bvh: &Arc<SharedStaticPhysics>, dirty_bodies: &[BodySyncOp]);
+    fn step_simulation(&mut self, fixed_dt: f32, pool: &JobPool) -> PhysicsStepEvents;
+    fn move_character(&self, static_bvh: &SharedStaticPhysics, kcc: &KccConfig, pose: WorldPos, disp: Vec3) -> KccMoveResult;
+    fn cast_ray(&self, static_bvh: &SharedStaticPhysics, origin: WorldPos, dir: Vec3, max_toi: f32, filter: QueryFilter) -> Option<RayHit>;
+    fn snapshot_dynamic_state(&self) -> Arc<DynamicPhysicsSnapshot>; // Preserves IslandManager & NarrowPhase warm-start contacts
+    fn restore_dynamic_state(&mut self, snap: &DynamicPhysicsSnapshot);
+}
+
+pub trait WorldPersistenceBackend: Send + Sync {
+    fn append_cell_deltas(&self, epoch: AuthorityLeaseEpoch, tick: u64, deltas: &[CellMutationRecord]) -> PersistResult<()>;
+    fn load_cell_state(&self, level_id: &str, cell: [i32; 3]) -> PersistResult<Option<CompressedCellDelta>>;
+    fn flush_checkpoint(&self, tick: u64) -> PersistResult<CheckpointDigest>;
 }
 ```
-- **Built-In Fallback Plugin Resilience:** If a project's `.wasm` plugin artifact is missing, mid-compile, or fails smoke validation on startup, `sag-plugins` seamlessly falls back to a compiled-in native Rust reference implementation over the identical `EntityBatchRow` ABI so playtesting never deadlocks.
 
-### Memory Budget (`sag-world` & `sag-plugins`)
+#### 3. Zero-Encode L1-Hot `SagColumnView` WASM Window ABI (Replaces Hardcoded `EntityBatchRow`)
+One shared `wasmtime::Engine` (`>= 29.0`, `.cwasm` AOT disk cache) maps a fixed `64 KiB` L1-hot guest exchange window per active plugin instance. For each matching `ArchetypeChunk`, the host copies only queried `reads` + `writes` `Pod` column slices directly into `SagColumnView { component_id: u16, flags: u16, elem_size: u32, guest_offset: u32 }`, invokes `sag_system_exec`, and copies back **only** columns with `FLAG_COL_WRITTEN` set (`0` field-by-field row marshaling, `0` game-specific hardcoded fields).
 
-| Pool | v2 PC Dev (incl. 4-Window PIE) | PC Shipping | Console | Mobile |
-| :--- | :--- | :--- | :--- | :--- |
-| **EntityMeta & Sparse-Set Tables** | 64 MB | 32 MB | 48 MB | 16 MB |
-| **16 KiB Archetype Chunk Slab Pool (Shared CoW)** | 384 MB | 192 MB | 288 MB | 64 MB |
-| **PIE & CoW Snapshot Dirty Page Reserve** | 320 MB *(1–5 PIE worlds)* | 64 MB | 128 MB | 32 MB |
-| **Per-Worker Scratch Arenas (4 MB x N)** | 64 MB | 32 MB | 48 MB | 16 MB |
-| **WASM Sandboxes (`16–64 MB` per plugin cap)** | 256 MB *(dev)* | 0 MB *(static)* | 0 MB *(static)* | 0 MB *(static)* |
+### Reconciled 6-Column Memory Budgets (`TDD-004` Pools)
+
+Every pool below matches `TDD-001`'s 6-Column Master Memory Table megabyte-for-megabyte:
+
+| Subsystem & Sub-Pool | PC Dev (4-PIE) | PC Shipping | Consoles | Mobile | 250p Standard Server | 1,000p Mesh Node |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`EntityMeta` CoW Pages & `PagedSparseSet`s** | `64 MB` | `32 MB` | `48 MB` | `16 MB` | `48 MB` | `64 MB` |
+| **`16/64 KiB` `ChunkPage` Slab Pool (`ChunkSlabAllocator`)** | `384 MB` | `192 MB` | `288 MB` | `64 MB` | `192 MB` | `256 MB` |
+| **PIE Forks, CoW Snapshot Ring & `.sag_state` Cell WAL** | `320 MB` | `64 MB` | `128 MB` | `32 MB` | `96 MB` | `128 MB` |
+| **Per-Worker Paged `FrameArena`s (`4 MB x N`)** | `64 MB` | `32 MB` | `48 MB` | `16 MB` | `48 MB` | `64 MB` |
+| **Subtotal — ECS Worlds, CoW, Arenas & Cell WAL** | **`832 MB`** | **`320 MB`** | **`512 MB`** | **`128 MB`** | **`384 MB`** | **`512 MB`** |
+| **`SharedStaticPhysics` BVH + Terrain Heightfields** | `128 MB` | `56 MB` | `80 MB` | `28 MB` | `80 MB` | `112 MB` |
+| **Dynamic `PhysicsBackend` Islands, KCC & Contact Snaps** | `128 MB` | `48 MB` | `72 MB` | `24 MB` | `80 MB` | `96 MB` |
+| **Tiled `NavMesh` & 2-Level `SpatialGrid`** | `64 MB` | `24 MB` | `40 MB` | `12 MB` | `32 MB` | `48 MB` |
+| **Subtotal — Physics & NavMesh (`TDD-004/007`)** | **`320 MB`** | **`128 MB`** | **`192 MB`** | **`64 MB`** | **`192 MB`** | **`256 MB`** |
+| **Tier-2 `wasmtime >= 29` Dev Sandboxes (`16–64 MB`/plug)** | `256 MB` | `0 MB` | `0 MB` | `0 MB` | `0 MB` | `0 MB` |
+| **Tier-1 `BlueprintVm` Bytecode (`8 MB`) + `BakedConfigTable` (`8 MB`)** | `16 MB` | `16 MB` | `16 MB` | `8 MB` | `16 MB` | `16 MB` |
+| **Subtotal — Sandboxes, Blueprints & Configs** | **`272 MB`** | **`16 MB`** | **`16 MB`** | **`8 MB`** | **`16 MB`** | **`16 MB`** |
 
 ## 4. Networking & Replication
 
-`sag-world` provides the exact low-level and Gameplay Framework primitives that make `sag-net` (`TDD-006`) deterministic, authority-clean, and fast:
+`sag-world` and `sag-sdk` supply the exact deterministic, zero-hash primitives required by both `sag-net-standard` and `sag-net-mesh` (`TDD-006`):
 
-- **Gameplay Framework Authority Hooks:** `GameModeRules` runs exclusively on authoritative server `WorldInstance`s; `PlayerController` replicates strictly to its owning `PeerId`; `Pawn` possession transitions route through `Possess`/`Unpossess` with monotonically increasing `possession_seq: u32` so clients and server never disagree on which entity owns incoming `InputFrame`s.
-- **Multi-Window PIE World Isolation:** Because every `WorldInstance` is self-contained and shares read-only editor chunks via CoW, `sag-director` can run `1 PieServer + 3 PieClient` worlds concurrently inside one process over local loopback `NetTransport` with minimal memory duplication.
-- **Per-Column `dirty_mask`:** Every write access (`Write<T>`) stamps the chunk's `dirty_mask` bit and records `world_tick`, letting `sag-net` skip untouched chunks in O(1).
-- **Deterministic Iteration Order:** Systems iterate entities in canonical `(ArchetypeId, chunk_idx, row_idx)` order (or sorted `EntityId` when cross-archetype). `HashMap` iteration is lint-banned (`clippy::disallowed_types`) inside simulation crates; `BTreeMap` and dense `Vec` indices are enforced.
-- **Instant Rewind & Replay:** On client misprediction at tick `T`, `sag-net` calls `world.restore_snapshot(T)` (O(dirty chunks), `< 0.1 ms`) and replays buffered inputs `T+1..now` through the exact same deterministic DAG.
+- **Closed `ReplicationMode` & `#[quantize]` Grammar:** `sag-sdk-macros` validates `replicate = None | ServerOnly | OwnerOnly | OwnerPredicted | ServerAuthoritative` at compile time and emits bit-packed `QuantizeCodec` implementations from field-level `#[quantize(...)]` attributes.
+- **Unified `PlayerController` & Per-Pawn `PawnInputState`:** `PlayerController` stores `Option<EntityId>` locally and swizzles automatically to `Option<NetEntityId>` on the wire via `sag-net`'s O(1) `NetIdMap`. Incoming 24B `InputFrame`s (`possession_seq`-checked) populate `PawnInputState` so `OwnerPredicted` client `PredictionIsland` replays, 4-window PIE, 250p standard servers, and 1,000p mesh worker shards run identical gameplay systems.
+- **Tick-Granular Row Dirty Tracking & Bit-Exact Rollback:** `col_changed_ticks` + `row_dirty_bits` allow `sag-net` to skip clean chunks and rows in O(1) against any client's `last_acked_tick`. Full-world Lockstep and Timeline Revert restore `Arc<ChunkPage>`s, `PagedSparseSet<BpEntityRuntime>`, and `DynamicPhysicsSnapshot` (preserving Rapier `IslandManager` and `NarrowPhase` warm-start contacts), while `state_hash()` updates incrementally via a dirty-chunk Merkle `blake3` tree.
 
 ## 5. Performance & Profiling Targets
 
-| Benchmark / Operation | Target | Hard Ceiling | Notes |
-| :--- | :--- | :--- | :--- |
-| **Archetype SoA Iteration (100k entities, 8 cores)** | `<= 1.2 ms` | `2.5 ms` | Native shipping; SIMD auto-vectorized |
-| **CoW PIE World Fork (`Play` Startup, 10k entities)** | `<= 0.5 ms` | `2.0 ms` | Ref-count bump + fresh `rapier3d` world init |
-| **Stop PIE World Drop & Dirty Page Reclaim** | `<= 0.4 ms` | `1.5 ms` | Zero residual mutations on Editor World |
-| **Object Archetype Live Propagation (1k instances)** | `<= 0.8 ms` | `2.5 ms` | Columnar delta patch preserving instance overrides |
-| **WASM Batched Plugin Overhead vs. Native** | `<= 1.6x` | `2.5x` | Dev iteration only; `1.0x` in static shipping |
-| **CoW World Snapshot Commit (10k entities)** | `<= 0.08 ms` | `0.25 ms` | Ref-count bump only; no chunk memcpy |
-| **Depth-Bucketed Hierarchy Sync (20k nodes, 5 levels)** | `<= 0.65 ms` | `1.20 ms` | Lock-free parallel per-depth sweep |
-| **Incremental WASM Plugin Rebuild & Hot-Swap** | `<= 450 ms` | `900 ms` | Precompiled `sag-sdk` rlib cache in `.sag_cache/` |
-| **Live Schema Migration (10k entities)** | `<= 1.5 ms` | `5.0 ms` | Linear column copy + default fill |
-| **Headless Simulation Throughput (10k entities, 1 core)** | `>= 1,200 ticks/s` | `>= 800 ticks/s` | Phase 1 measured **6,673 ticks/sec**; powers sub-second AI verification runs |
+| Benchmark / Operation | Target | Hard Ceiling | Verification Condition |
+| :--- | :---: | :---: | :--- |
+| **Full 8-Stage Tick (`100k` Dynamic Entities, 8 Cores)** | `<= 2.50 ms` | `4.00 ms` | Includes `HierarchySync`, incremental Rapier, KCC, `SpatialGrid` & bytecode `BlueprintVm`; bit-identical `state_hash()` across `1/4/8/16` threads |
+| **Pure SoA SIMD Column Sweep (`100k` Entities, 8 Cores)** | `<= 0.45 ms` | `1.00 ms` | 64-byte aligned `ChunkPage` slices (`StaticNative`) |
+| **CoW PIE Fork (`500k` Entities: `450k` Static + `50k` Dynamic)** | `< 5.00 ms` | `12.00 ms` | `< 0.5 ms` @ `10k` entities; zero `SharedStaticPhysics` rebuild |
+| **CoW Snapshot Commit (`100k` Entities, Dirty-Page Ref Bump)** | `<= 0.12 ms` | `0.35 ms` | Lazy Merkle `state_hash()` over dirty chunks only |
+| **`SagColumnView` WASM Window Overhead vs. Native** | `<= 1.35x` | `1.80x` | L1-hot `64 KiB` window (`0` readback on clean columns); `1.0x` in `StaticNative` |
+| **Incremental `wasm32-unknown-unknown` Rebuild & Smoke Swap** | `<= 350 ms` | `750 ms` | Pre-warmed `sag-sdk` rlib + `.cwasm` cache + auto `vswhere` linker |
+| **Binary `ColumnPatchPlan` Live Schema Migration (`10k` Entities)** | `<= 0.50 ms` | `2.00 ms` | Direct byte-span copies (`0` JSON round-trips) |
+| **Async `256m` `WorldCell` Link at `BusAndNetIngest`** | `<= 0.10 ms` | `0.25 ms` | Off-thread `.ron`/`.sagcell` parse + pre-built chunk page attach |
 
 ## 6. Tooling & Pipeline Integration
 
-### Object Archetypes, Gameplay Framework & Dual-Profile Plugin Pipeline
-
-1. **Object Editor → Engine Message Board Loop:** When a creator opens an object in the **Object Editor Preview Viewport** and requests a new behavior or component (e.g., *"Add destructible health with debris on break"*), `sag-director` posts a structured `ObjectComponentRequest` to the shared **Engine Message Board** (`.sag/board.jsonl`). The connected CLI agent updates `objects/<archetype_id>/archetype.ron` (and any Tier-1 Blueprint or Tier-2 Rust plugin), runs a headless CoW PIE smoke test, and commits—propagating changes cleanly to every instance.
-2. **Instant Plugin Scaffolding (`sag plugin scaffold <name> --genre <kit>`):** Generates a ready-to-compile crate inside `plugins/<name>/` wired to the prebuilt `sag-sdk` cache in `.sag_cache/target/`, avoiding cold Cargo rebuilds.
-3. **Pre-Warmed Compilation Cache:** Engine startup pre-compiles `sag-sdk` and core crates for `wasm32-wasip2` once; subsequent plugin edits recompile *only* the thin leaf plugin crate (`~250–450 ms`).
-4. **Dual Build Profiles (`sag build`):**
-   - `sag run --dev`: Loads `plugins/*` dynamically as sandboxed `.wasm` components (or opt-in `.dll`/`.so` for heavy profiling), retaining hot-reloadable `config_refs`.
-   - `sag build --release --target <platform>`: Auto-generates a static plugin registry (`generated_plugins.rs`), bakes `config_refs` into immutable `ConfigHandle(u16)` tables (with opt-in PC mod overrides), and compiles every active plugin directly into the shipping native Rust binary—100% compliant with PlayStation, Xbox, Nintendo Switch, and iOS certification.
-5. **Determinism Static Linter (`sag check --determinism`):** Runs custom Clippy lints flagging `std::collections::HashMap`, `SystemTime::now()`, unseeded `rand::thread_rng()`, and platform-divergent trig calls inside simulation plugins before allowing promotion.
+1. **Object Editor -> `ArchetypeRegistry::propagate`:** Adding/modifying components or sockets on `objects/<id>/archetype.ron` migrates all matching `EditorAuthored` instances via `TableGraph` while preserving `FLAG_TRANSFORM_LOCKED` poses and explicit `component_overrides` bitmasks.
+2. **Pre-Warmed `wasm32-unknown-unknown` Toolchain & Auto-MSVC Discovery:** `sag-plugins` pre-warms `sag-sdk` artifacts in `.sag_cache/target/` and resolves Windows MSVC `link.exe` via `vswhere` / cached host proc-macros so `sag plugin build --hot` works out-of-the-box from desktop Explorer launches.
+3. **3-Mode Execution Profiles (`sag run` / `sag build`):**
+   - `WasmSandbox` (default dev): Maximum crash/loop isolation (`wasmtime >= 29` fuel + 50 ms epoch watchdog).
+   - `NativeDylib` (`sag run --dev --native-plugins`): Zero-copy pointer pass for heavy profiler sessions (`std::panic::catch_unwind` guarded).
+   - `StaticNative` (`sag build --release`): Generates static registration glue, embeds `.rodata` `BakedConfigTable` (`ConfigHandle(u16)`), and links all plugins into one cert-compliant native executable.
+4. **Determinism Static Linter (`sag check --determinism`):** Flags `HashMap`/`HashSet`, `SystemTime`, `thread_rng`, stateful plugin globals, and non-`libm` float transcendentals in simulation crates.
 
 ## 7. Edge Cases & Risks
 
 | # | Risk / Edge Case | Severity | Mitigation |
 | :--- | :--- | :--- | :--- |
-| **1** | **PIE Playtest Mutating the Authored Editor World** | **Critical** | Enforced at the Rust type boundary: `WorldManager` holds `EditorAuthored` behind an immutable read guard while any `Pie*` `WorldInstance` exists; all PIE physics, spawns, damage, and possession writes land exclusively in CoW-forked PIE chunks and are discarded on `StopPie()`. |
-| **2** | **Windows MSVC Wasmtime 27 `out_of_gas` `/GS` Stack-Check (`0xc0000409`)** | **High** | Observed during Phase 1 on x86_64 Windows MSVC: triggering a Wasmtime 27 fuel-exhaustion trap inside an infinite loop unwinds through `wasmtime_longjmp_27_0_0`, trips MSVC's `/GS` stack-security cookie check, and aborts the host process with `STATUS_STACK_BUFFER_OVERRUN (0xc0000409)` instead of returning a catchable `Trap::OutOfFuel`. **v2.0 Mitigation:** Upgrade to a patched Wasmtime release and switch the infinite-loop watchdog from synchronous fuel `longjmp` traps to **cooperative epoch interruption / async yield** (`Config::epoch_interruption(true)` + dedicated watchdog thread) so runaway guest loops terminate cleanly without C-runtime stack unwinding. |
-| **3** | **All `PlayerStart` Markers Blocked or Missing on PIE Launch** | **High** | `GameMode` validates capsule clearance via `rapier3d` sweep before spawning; if every `PlayerStart` is obstructed or none exist, `GameMode` falls back to spawning the `PlayerController` in a `Spectator` pawn at the viewport camera and emits an actionable warning on the Engine Message Board. |
-| **4** | **Orphaned `PlayerController` When Possessed `Pawn` Is Destroyed** | **High** | Entity despawn hooks automatically invoke `Unpossess(controller)` before freeing the pawn's slot, emitting `PossessionChanged(new=None)` so `GameMode` triggers respawn countdown or spectator fallback cleanly with zero dangling `EntityId`s. |
-| **5** | **WASM Host-Guest Boundary Overhead on Huge Entity Counts** | **High** | Batch column marshaling (`72-byte EntityBatchRow`, 256–1,024 rows per call) + opt-in native `dylib` mode for heavy dev workloads + static native compilation (`0` FFI cost) in shipping builds. |
-| **6** | **Breaking Component Layout Changes (Incompatible Type Change)** | **High** | When a field changes type incompatibly (e.g. `f32` to `Vec3`) without a migration map, `sag-world` logs a structured warning, preserves unaffected archetypes, and cleanly respawns only entities of the broken archetype from `objects/<id>/archetype.ron` + `world/levels/*.ron`. |
-| **7** | **Cyclic Parent-Child Hierarchy Inserted by Agent** | **Medium** | `BusIngest` validates acyclicity on every `SetParent` op in O(depth) and rejects cycles with `SAG_E031_HIERARCHY_CYCLE` before touching `HierarchyLevels`. |
-| **8** | **CoW Snapshot Memory Spike Under Multi-Window PIE + 100% Churn** | **Medium** | Hard cap on CoW dirty-page slab budget (`320 MB` dev / `64 MB` ship); oldest intermediate history snapshots prune first while keeping active PIE worlds and keyframes intact. |
-| **9** | **Floating-Point Divergence Between WASM (Dev) and Native (Ship)** | **Medium** | `rapier3d` `enhanced-determinism` + `libm` pure-Rust math functions enforce identical IEEE-754 rounding; CI runs cross-target tick-hash equivalence checks. |
+| **1** | **Windows MSVC Wasmtime `/GS` Stack-Cookie Abort (`0xc0000409`) on Fuel Trap** | **Critical** | Upgrades `wasmtime` to **`>= 29.0`** (native Cranelift unwind trampolines instead of C `longjmp`) paired with deterministic fuel metering + 50 ms cooperative `epoch_interruption` watchdog; Windows CI fuel-trap test runs un-ignored on every build. |
+| **2** | **False Copy-on-Write Duplicating 100% of World Chunks Every Tick** | **Critical** | `ChunkColRef<'a, T>` never touches `Arc` refcounts; `ChunkColMut<'a, T>` invokes `Arc::make_mut` and stamps `col_changed_ticks` strictly on actual mutable dereference. |
+| **3** | **Full Rapier3D World Rebuild Hitch on Projectile Spawn / Despawn** | **Critical** | Deletes `rebuild_from_world`: static geometry lives in immutable `Arc<SharedStaticPhysics>`, and dynamic bodies insert/remove incrementally in O(1) using `GlobalTransform` + cell-cluster origin rebasing. |
+| **4** | **Rollback Divergence After `restore_snapshot` on Active Contacts or Blueprints** | **High** | `WorldSnapshot` captures `DynamicPhysicsSnapshot` (warm-start `NarrowPhase` impulses + `IslandManager`) and ECS-stored `PagedSparseSet<BpEntityRuntime>`, while plugins are enforced stateless. |
+| **5** | **Cross-Platform Float Drift (`Windows msvcrt` vs. `Linux glibc` vs. `wasm32`)** | **High** | Routes all simulation trig/quat/slerp transcendentals through `sag_kernel::math` (`libm`) and canonicalizes `-0.0` / `NaN` bit patterns before hashing or network quantization. |
+| **6** | **All `PlayerStart`s Obstructed or Possessed `Pawn` Destroyed Mid-Tick** | **High** | Blocked `PlayerStart`s fall back cleanly to `Spectator` + Message Board warning; entity despawn hooks invoke `Unpossess` (`possession_seq += 1`) before slot recycle so `PlayerController` never holds a dangling `EntityId`. |
+| **7** | **Corrupted `.sag_state/` Cell WAL on Power Loss or Node Crash** | **Medium** | Every WAL record in `WorldPersistenceBackend` carries a `CRC32C`/`BLAKE3` frame header and monotonic `AuthorityLeaseEpoch` + `tick`; truncated tail frames roll back cleanly to the last valid commit boundary. |
