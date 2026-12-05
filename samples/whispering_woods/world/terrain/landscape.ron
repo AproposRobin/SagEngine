@@ -157,9 +157,9 @@
         ),
     ],
     voxel_distance_config: (
-        transition_start_m: 46.0,
-        near_mesh_end_m: 66.0,
-        coarse_brick_start_m: 380.0,
+        transition_start_m: 54.0,
+        near_mesh_end_m: 76.0,
+        coarse_brick_start_m: 390.0,
         horizon_hlod_start_m: 1500.0,
         sse_threshold_px: 1.15,
         flutter_atten_px: 2.0,
@@ -188,8 +188,8 @@
         (center_xz: (0.0, -8.0), radius_m: 34.0, strength: 1.0, target_height_m: 2.0, splat_layer: 0, kind: Flatten),
         (center_xz: (0.0, -8.0), radius_m: 32.0, strength: 1.0, target_height_m: 0.0, splat_layer: 0, kind: PaintExclusionMask),
         // Ancient Mossy Waystone Shrine Knoll at y = 2.8m
-        (center_xz: (0.0, -24.0), radius_m: 9.0, strength: 1.0, target_height_m: 2.8, splat_layer: 1, kind: Flatten),
-        (center_xz: (0.0, -24.0), radius_m: 12.0, strength: 1.0, target_height_m: 0.0, splat_layer: 1, kind: PaintExclusionMask),
+        (center_xz: (0.0, -24.0), radius_m: 10.5, strength: 1.0, target_height_m: 2.8, splat_layer: 1, kind: Flatten),
+        (center_xz: (0.0, -24.0), radius_m: 16.5, strength: 1.0, target_height_m: 0.0, splat_layer: 1, kind: PaintExclusionMask),
     ],
     horizon_vista_cells: [
         (cell_xz: (-4, -6), base_elevation_m: 46.0, canopy_density: 1.0),

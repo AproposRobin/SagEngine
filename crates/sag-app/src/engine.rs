@@ -1123,11 +1123,33 @@ impl EngineRunner {
         rt.world.sync_hierarchy_with_pool(self.job_pool);
     }
 
-    /// Exposes the shared `ProjectRuntime` lock for `sag-director` UI & actions.
+    /// Exposes the shared `ProjectRuntime` lock for `sag-director` UI, actions, and integration tests.
     #[cfg(feature = "bus")]
     #[allow(dead_code)]
     pub fn shared_runtime(&self) -> Arc<RwLock<ProjectRuntime>> {
         Arc::clone(&self.runtime)
+    }
+
+    /// Borrows [`World`], [`PhysicsWorld`], and [`TerrainWorld`] mutably across both `dev` (`bus`) and `shipping-*` profiles.
+    #[allow(dead_code)]
+    pub fn with_world_physics_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut World, &mut PhysicsWorld, &mut TerrainWorld) -> R,
+    ) -> R {
+        #[cfg(feature = "bus")]
+        {
+            let mut rt = self.runtime.write();
+            let rt_ref = &mut *rt;
+            f(&mut rt_ref.world, &mut rt_ref.physics, &mut rt_ref.terrain)
+        }
+        #[cfg(not(feature = "bus"))]
+        {
+            f(
+                &mut self.runtime.world,
+                &mut self.runtime.physics,
+                &mut self.runtime.terrain,
+            )
+        }
     }
 
     /// Executes one deterministic fixed simulation step (`dt` seconds, typically `1/60`).
@@ -4916,14 +4938,24 @@ fn capture_phase3_vision_passes_from_parts(
                 far: far.max(4500.0),
             };
         }
-        let hide_player_raw = is_fps_view
-            .then(|| first_player_controlled_entity(world).map(EntityId::raw))
+        let player_ent = first_player_controlled_entity(world);
+        let cam_inside_player = player_ent
+            .and_then(|eid| world.get_local_transform(eid))
+            .is_some_and(|lt| {
+                let eye = lt.position + Vec3::new(0.0, 1.55, 0.0);
+                (p3_cam.position - eye).length() < 0.95
+            });
+        let hide_player_raw = (is_fps_view || cam_inside_player)
+            .then(|| player_ent.map(EntityId::raw))
             .flatten();
 
         let mut slot_batches: BTreeMap<String, u32> = BTreeMap::new();
         let mut opaque_instances = Vec::with_capacity(frame.instances.len());
         for inst in &frame.instances {
             if hide_player_raw == Some(inst.entity_id) {
+                continue;
+            }
+            if cam_inside_player && !is_fps_view && inst.slot_id.contains("crossbow") {
                 continue;
             }
             let batch_id = if let Some(&b) = slot_batches.get(&inst.slot_id) {
@@ -4950,12 +4982,16 @@ fn capture_phase3_vision_passes_from_parts(
                 bid
             };
             let skin_slot = classify_entity_skin_slot(&inst.slot_id);
-            let packed_flags = (skin_slot << 16) | (inst.highlight_mode & 0xFFFF);
-            let model = if is_fps_view && inst.slot_id.contains("crossbow") {
-                first_person_viewmodel_matrix(&p3_cam)
+            let (model, extra_flags) = if is_fps_view && inst.slot_id.contains("crossbow") {
+                (
+                    first_person_viewmodel_matrix(&p3_cam),
+                    sag_render::OBJ_FLAG_NO_SHADOW_CAST,
+                )
             } else {
-                inst.model
+                (inst.model, 0)
             };
+            let packed_flags =
+                (skin_slot << 16) | ((inst.highlight_mode | extra_flags) & 0xFFFF);
             opaque_instances.push((batch_id, model, packed_flags));
         }
 
@@ -5060,10 +5096,10 @@ pub fn first_person_viewmodel_matrix(cam: &CameraUniformData) -> glam::Mat4 {
     let right = fwd.cross(cam.up).try_normalize().unwrap_or(Vec3::X);
     let up = right.cross(fwd).try_normalize().unwrap_or(Vec3::Y);
     let cam_rot = glam::Mat3::from_cols(right, up, -fwd);
-    let aim_inward = glam::Mat3::from_euler(glam::EulerRot::YXZ, 0.08, 0.04, -0.03);
-    let vm_pos = cam.position + right * 0.25 - up * 0.27 + fwd * 0.56;
+    let aim_inward = glam::Mat3::from_euler(glam::EulerRot::YXZ, 0.07, 0.035, -0.04);
+    let vm_pos = cam.position + right * 0.24 - up * 0.23 + fwd * 0.54;
     glam::Mat4::from_cols_array_2d(&{
-        let m = cam_rot * aim_inward * 0.58;
+        let m = cam_rot * aim_inward * 0.56;
         [
             [m.x_axis.x, m.x_axis.y, m.x_axis.z, 0.0],
             [m.y_axis.x, m.y_axis.y, m.y_axis.z, 0.0],

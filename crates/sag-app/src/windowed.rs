@@ -685,12 +685,17 @@ impl WindowedApp {
                     continue;
                 };
                 let skin_slot = classify_entity_skin_slot(&inst.slot_id);
-                let packed_flags = (skin_slot << 16) | (inst.highlight_mode & 0xFFFF);
-                let model = if hide_entity_raw.is_some() && inst.slot_id.contains("crossbow") {
-                    crate::engine::first_person_viewmodel_matrix(&frame.camera)
-                } else {
-                    inst.model
-                };
+                let (model, extra_flags) =
+                    if hide_entity_raw.is_some() && inst.slot_id.contains("crossbow") {
+                        (
+                            crate::engine::first_person_viewmodel_matrix(&frame.camera),
+                            sag_render::OBJ_FLAG_NO_SHADOW_CAST,
+                        )
+                    } else {
+                        (inst.model, 0)
+                    };
+                let packed_flags =
+                    (skin_slot << 16) | ((inst.highlight_mode | extra_flags) & 0xFFFF);
                 opaque_instances.push((batch_id, model, packed_flags));
             }
             opaque_instances

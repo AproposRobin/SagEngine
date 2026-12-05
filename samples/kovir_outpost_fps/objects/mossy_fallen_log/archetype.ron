@@ -1,0 +1,49 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "mossy_fallen_log",
+    display_name: "Mossy Fallen Nurse Log",
+    semantic_role: Cover,
+    config_refs: [],
+    bounds_local: Aabb(
+        min: (
+            -0.58256066,
+            0.0,
+            -2.6550336,
+        ),
+        max: (
+            0.58256066,
+            0.86,
+            2.6550336,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Box(
+        half_extents: (
+            0.48,
+            0.45,
+            2.3,
+        ),
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://cover/mossy_fallen_log"),
+)

@@ -6,14 +6,14 @@ ObjectArchetypeManifest(
     config_refs: [],
     bounds_local: Aabb(
         min: (
-            -5.0074506,
+            -6.657151,
             0.0,
-            -5.078967,
+            -7.471562,
         ),
         max: (
-            5.0074506,
+            6.657151,
             19.5,
-            5.078967,
+            7.471562,
         ),
     ),
     pivot: BottomCenter,

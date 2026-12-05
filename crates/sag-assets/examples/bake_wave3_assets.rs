@@ -727,80 +727,164 @@ fn emit_bundle(
 
 fn build_kovir_watchtower() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let stone_top = [0.95, 0.94, 0.92, 1.0];
-    let stone_bot = [0.72, 0.72, 0.70, 1.0];
-    let wood_warm = [1.0, 0.92, 0.80, 1.0];
-    let wood_dark = [0.80, 0.70, 0.58, 1.0];
-    let slate_roof = [0.68, 0.74, 0.82, 1.0];
+    let stone_top = [0.78, 0.79, 0.82, 1.0];
+    let stone_bot = [0.48, 0.52, 0.48, 1.0];
+    let quoin_col = [0.66, 0.68, 0.72, 1.0];
+    let wood_warm = [0.76, 0.58, 0.40, 1.0];
+    let wood_dark = [0.46, 0.33, 0.22, 1.0];
+    let slate_roof = [0.34, 0.41, 0.50, 1.0];
+    let iron = [0.30, 0.33, 0.37, 1.0];
 
-    // Battered stone foundation plinth (`0 .. 3.4m`)
+    // Stepped battered mossy granite plinth (`0 .. 3.5m`) + projecting corner quoins
     mb.add_beveled_box(
-        Vec3::new(0.0, 1.7, 0.0),
-        Vec3::new(2.25, 1.7, 2.25),
+        Vec3::new(0.0, 0.45, 0.0),
+        Vec3::new(2.52, 0.45, 2.52),
+        Quat::IDENTITY,
+        stone_top,
+        stone_bot,
+        0.5,
+    );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 2.05, 0.0),
+        Vec3::new(2.22, 1.45, 2.22),
         Quat::IDENTITY,
         stone_top,
         stone_bot,
         0.45,
     );
-    // 4 heavy corner timber posts (`3.2 .. 9.6m`)
-    for &sx in &[-1.75f32, 1.75] {
-        for &sz in &[-1.75f32, 1.75] {
+    for &sx in &[-2.18f32, 2.18] {
+        for &sz in &[-2.18f32, 2.18] {
+            for q in 0..4 {
+                let qy = 0.85 + (q as f32) * 0.68;
+                mb.add_beveled_box(
+                    Vec3::new(sx, qy, sz),
+                    Vec3::new(0.24, 0.22, 0.24),
+                    Quat::IDENTITY,
+                    quoin_col,
+                    stone_bot,
+                    0.7,
+                );
+            }
+        }
+    }
+    // Stone stringcourse cornice capping foundation
+    mb.add_beveled_box(
+        Vec3::new(0.0, 3.48, 0.0),
+        Vec3::new(2.36, 0.14, 2.36),
+        Quat::IDENTITY,
+        stone_top,
+        quoin_col,
+        0.6,
+    );
+
+    // 4 heavy corner timber posts (`3.4 .. 9.6m`)
+    for &sx in &[-1.78f32, 1.78] {
+        for &sz in &[-1.78f32, 1.78] {
             mb.add_beveled_box(
-                Vec3::new(sx, 6.4, sz),
-                Vec3::new(0.22, 3.2, 0.22),
+                Vec3::new(sx, 6.5, sz),
+                Vec3::new(0.21, 3.1, 0.21),
                 Quat::IDENTITY,
                 wood_warm,
                 wood_dark,
-                0.6,
+                0.65,
             );
         }
     }
-    // Enclosed mid-shaft timber cabin (`3.4 .. 6.8m`) + diagonal wind braces
+    // Enclosed mid-shaft timber guard cabin (`3.55 .. 6.85m`) + timber framing studs & diagonal X-braces
     mb.add_beveled_box(
-        Vec3::new(0.0, 5.1, 0.0),
-        Vec3::new(1.68, 1.7, 1.68),
+        Vec3::new(0.0, 5.2, 0.0),
+        Vec3::new(1.64, 1.65, 1.64),
+        Quat::IDENTITY,
+        wood_warm,
+        wood_dark,
+        0.6,
+    );
+    for &(rot_y, fz) in &[
+        (0.0f32, -1.72f32),
+        (std::f32::consts::PI, 1.72),
+        (std::f32::consts::FRAC_PI_2, 1.72),
+        (-std::f32::consts::FRAC_PI_2, 1.72),
+    ] {
+        let face_rot = Quat::from_rotation_y(rot_y);
+        for &diag in &[-0.68f32, 0.68] {
+            mb.add_beveled_box(
+                face_rot * Vec3::new(0.0, 5.2, fz.abs()),
+                Vec3::new(1.55, 0.09, 0.08),
+                face_rot * Quat::from_rotation_z(diag),
+                wood_dark,
+                wood_dark,
+                0.8,
+            );
+        }
+        // Recessed dark lookout slit
+        mb.add_beveled_box(
+            face_rot * Vec3::new(0.0, 5.55, fz.abs() + 0.02),
+            Vec3::new(0.12, 0.42, 0.06),
+            face_rot,
+            iron,
+            [0.06, 0.07, 0.09, 1.0],
+            1.0,
+        );
+    }
+
+    // Angled timber corbel brackets supporting projecting lookout gallery (`6.3 .. 7.0m`)
+    for &s in &[-1.45f32, 0.0, 1.45] {
+        for &(pos, rot) in &[
+            (Vec3::new(s, 6.55, -2.05), Quat::from_rotation_x(0.62)),
+            (Vec3::new(s, 6.55, 2.05), Quat::from_rotation_x(-0.62)),
+            (Vec3::new(-2.05, 6.55, s), Quat::from_rotation_z(-0.62)),
+            (Vec3::new(2.05, 6.55, s), Quat::from_rotation_z(0.62)),
+        ] {
+            mb.add_beveled_box(pos, Vec3::new(0.10, 0.52, 0.10), rot, wood_dark, wood_dark, 0.8);
+        }
+    }
+
+    // Projecting lookout gallery deck + timber parapets & top rail (`6.9 .. 8.3m`)
+    mb.add_beveled_box(
+        Vec3::new(0.0, 7.02, 0.0),
+        Vec3::new(2.44, 0.20, 2.44),
         Quat::IDENTITY,
         wood_warm,
         wood_dark,
         0.55,
     );
-    // Projecting lookout gallery deck + timber parapets (`6.8 .. 8.2m`)
-    mb.add_beveled_box(
-        Vec3::new(0.0, 7.0, 0.0),
-        Vec3::new(2.38, 0.22, 2.38),
-        Quat::IDENTITY,
-        wood_warm,
-        wood_dark,
-        0.5,
-    );
     for &(cx, cz, hx, hz) in &[
-        (0.0f32, -2.22f32, 2.35f32, 0.14f32),
-        (0.0, 2.22, 2.35, 0.14),
-        (-2.22, 0.0, 0.14, 2.10),
-        (2.22, 0.0, 0.14, 2.10),
+        (0.0f32, -2.26f32, 2.40f32, 0.13f32),
+        (0.0, 2.26, 2.40, 0.13),
+        (-2.26, 0.0, 0.13, 2.15),
+        (2.26, 0.0, 0.13, 2.15),
     ] {
         mb.add_beveled_box(
             Vec3::new(cx, 7.72, cz),
-            Vec3::new(hx, 0.55, hz),
+            Vec3::new(hx, 0.52, hz),
             Quat::IDENTITY,
             wood_warm,
             wood_dark,
-            0.6,
+            0.65,
         );
     }
-    // Steep Kovir alpine gable roof (`9.4 .. 12.6m`) + spire finial
+
+    // Steep Kovir alpine slate gable roof (`9.4 .. 12.6m`) + ridge beam + wrought-iron finial
     mb.add_gable_roof(
-        Vec3::new(0.0, 9.45, 0.0),
-        2.55,
-        3.15,
-        2.55,
+        Vec3::new(0.0, 9.42, 0.0),
+        2.62,
+        3.22,
+        2.62,
         slate_roof,
         wood_dark,
     );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 12.64, 0.0),
+        Vec3::new(0.14, 0.14, 2.74),
+        Quat::IDENTITY,
+        wood_dark,
+        iron,
+        0.9,
+    );
     mb.add_lofted_spine(
         &[
-            (Vec3::new(0.0, 12.5, 0.0), Vec2::splat(0.14), slate_roof),
-            (Vec3::new(0.0, 13.4, 0.0), Vec2::splat(0.02), [0.82, 0.72, 0.42, 1.0]),
+            (Vec3::new(0.0, 12.6, 0.0), Vec2::splat(0.13), iron),
+            (Vec3::new(0.0, 13.5, 0.0), Vec2::splat(0.02), [0.76, 0.64, 0.34, 1.0]),
         ],
         8,
         1.0,
@@ -813,65 +897,236 @@ fn build_kovir_watchtower() -> MeshBuilder {
 
 fn build_fortified_gatehouse() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let granite_hi = [0.98, 0.97, 0.95, 1.0];
-    let granite_lo = [0.76, 0.76, 0.74, 1.0];
-    let timber = [0.95, 0.82, 0.66, 1.0];
-    let iron = [0.45, 0.47, 0.50, 1.0];
+    let granite_hi = [0.62, 0.64, 0.67, 1.0];
+    let granite_mid = [0.46, 0.48, 0.51, 1.0];
+    let granite_lo = [0.30, 0.34, 0.32, 1.0];
+    let timber_warm = [0.54, 0.39, 0.26, 1.0];
+    let timber_dark = [0.28, 0.19, 0.13, 1.0];
+    let slate_roof = [0.24, 0.29, 0.36, 1.0];
+    let iron = [0.20, 0.22, 0.25, 1.0];
+    let dark_slit = [0.05, 0.06, 0.08, 1.0];
 
-    // Twin flanking stone bastions (`x = -3.6` and `x = +3.6`, allowing a clear `3.8m` central road!)
-    for &sx in &[-3.65f32, 3.65] {
+    // Twin flanking Kovir granite bastions (`x = ±3.72`, keeping the `3.8m` central roadway 100% clear!)
+    for &sx in &[-3.72f32, 3.72] {
+        let sign_x = sx.signum();
+        // Battered lower plinth
         mb.add_beveled_box(
-            Vec3::new(sx, 3.5, 0.0),
-            Vec3::new(1.75, 3.5, 2.2),
+            Vec3::new(sx, 0.65, 0.0),
+            Vec3::new(1.92, 0.65, 2.42),
+            Quat::IDENTITY,
+            granite_mid,
+            granite_lo,
+            0.45,
+        );
+        // Main bastion masonry shaft
+        mb.add_beveled_box(
+            Vec3::new(sx, 3.75, 0.0),
+            Vec3::new(1.74, 2.95, 2.20),
             Quat::IDENTITY,
             granite_hi,
             granite_lo,
-            0.35,
+            0.40,
         );
-        // Battlement merlons
-        for &mx in &[-1.3f32, 0.0, 1.3] {
-            for &mz in &[-1.85f32, 1.85] {
+        // Stepped front/rear & outer corner buttresses + horizontal ashlar stringcourses
+        for &bz in &[-2.18f32, 2.18] {
+            mb.add_beveled_box(
+                Vec3::new(sx + sign_x * 1.48, 2.65, bz),
+                Vec3::new(0.36, 2.35, 0.34),
+                Quat::IDENTITY,
+                granite_mid,
+                granite_lo,
+                0.55,
+            );
+            // Recessed vertical arrow-slit embrasures on front & back bastion faces
+            mb.add_beveled_box(
+                Vec3::new(sx, 3.85, bz + bz.signum() * 0.03),
+                Vec3::new(0.11, 0.72, 0.08),
+                Quat::IDENTITY,
+                dark_slit,
+                dark_slit,
+                1.0,
+            );
+            mb.add_beveled_box(
+                Vec3::new(sx, 3.85, bz + bz.signum() * 0.01),
+                Vec3::new(0.28, 0.86, 0.06),
+                Quat::IDENTITY,
+                granite_mid,
+                granite_lo,
+                0.7,
+            );
+        }
+        for &cy in &[2.35f32, 5.15, 6.68] {
+            mb.add_beveled_box(
+                Vec3::new(sx, cy, 0.0),
+                Vec3::new(1.84, 0.12, 2.30),
+                Quat::IDENTITY,
+                granite_hi,
+                granite_mid,
+                0.55,
+            );
+        }
+        // Crenelated stone merlons + twin steep Kovir slate turret roofs crowning each bastion!
+        for &mx in &[-1.32f32, 0.0, 1.32] {
+            for &mz in &[-2.08f32, 2.08] {
                 mb.add_beveled_box(
-                    Vec3::new(sx + mx, 7.35, mz),
-                    Vec3::new(0.38, 0.42, 0.28),
+                    Vec3::new(sx + mx, 7.12, mz),
+                    Vec3::new(0.36, 0.36, 0.24),
                     Quat::IDENTITY,
                     granite_hi,
-                    granite_lo,
-                    0.5,
+                    granite_mid,
+                    0.6,
+                );
+            }
+        }
+        mb.add_gable_roof(
+            Vec3::new(sx, 6.82, 0.0),
+            1.68,
+            1.75,
+            2.12,
+            slate_roof,
+            timber_dark,
+        );
+        mb.add_beveled_box(
+            Vec3::new(sx, 8.58, 0.0),
+            Vec3::new(0.11, 0.11, 2.20),
+            Quat::IDENTITY,
+            timber_dark,
+            iron,
+            0.9,
+        );
+    }
+
+    // Segmented stone voussoir archway spanning `x = -1.98 .. +1.98`, `y = 3.55 .. 4.95m`
+    let arch_segs = 7i32;
+    for si in 0..arch_segs {
+        let t = (si as f32 + 0.5) / (arch_segs as f32);
+        let ang = std::f32::consts::PI * (1.0 - t); // pi -> 0
+        let ax = ang.cos() * 1.88;
+        let ay = 3.35 + ang.sin() * 1.28;
+        let is_keystone = si == arch_segs / 2;
+        let half_v = if is_keystone {
+            Vec3::new(0.32, 0.44, 2.08)
+        } else {
+            Vec3::new(0.30, 0.34, 1.98)
+        };
+        mb.add_beveled_box(
+            Vec3::new(ax, ay, 0.0),
+            half_v,
+            Quat::from_rotation_z(ang - std::f32::consts::FRAC_PI_2),
+            granite_hi,
+            granite_mid,
+            0.55,
+        );
+    }
+
+    // Heavy stone over-arch curtain bridge (`y = 4.65 .. 6.35m`)
+    mb.add_beveled_box(
+        Vec3::new(0.0, 5.50, 0.0),
+        Vec3::new(2.08, 0.88, 1.94),
+        Quat::IDENTITY,
+        granite_hi,
+        granite_lo,
+        0.40,
+    );
+
+    // Corbelled dark-timber machicolation hoarding gallery (`y = 6.35 .. 7.75m`) with X-bracing & slate roof!
+    for &kx in &[-1.55f32, -0.52, 0.52, 1.55] {
+        for &kz in &[-2.02f32, 2.02] {
+            mb.add_beveled_box(
+                Vec3::new(kx, 6.18, kz),
+                Vec3::new(0.11, 0.38, 0.18),
+                Quat::from_rotation_x(kz.signum() * -0.45),
+                timber_dark,
+                timber_dark,
+                0.8,
+            );
+        }
+    }
+    mb.add_beveled_box(
+        Vec3::new(0.0, 6.95, 0.0),
+        Vec3::new(2.15, 0.58, 2.26),
+        Quat::IDENTITY,
+        timber_warm,
+        timber_dark,
+        0.65,
+    );
+    for &kz in &[-2.28f32, 2.28] {
+        for &bx in &[-1.05f32, 1.05] {
+            for &diag in &[-0.62f32, 0.62] {
+                mb.add_beveled_box(
+                    Vec3::new(bx, 6.95, kz),
+                    Vec3::new(0.82, 0.07, 0.06),
+                    Quat::from_rotation_z(diag),
+                    timber_dark,
+                    timber_dark,
+                    0.9,
                 );
             }
         }
     }
-    // Elevated lintel arch bridge spanning `y = 4.3 .. 6.6m`
+    // Transverse pitched slate roof over central hoarding bridge
     mb.add_beveled_box(
-        Vec3::new(0.0, 5.45, 0.0),
-        Vec3::new(2.15, 1.15, 1.95),
-        Quat::IDENTITY,
-        granite_hi,
-        granite_lo,
-        0.35,
+        Vec3::new(0.0, 7.82, -1.12),
+        Vec3::new(2.12, 0.09, 1.28),
+        Quat::from_rotation_x(0.46),
+        slate_roof,
+        timber_dark,
+        0.7,
     );
-    // Timber hoarding gallery atop gatehouse (`y = 6.6 .. 7.6m`)
     mb.add_beveled_box(
-        Vec3::new(0.0, 6.95, 0.0),
-        Vec3::new(2.25, 0.48, 2.22),
-        Quat::IDENTITY,
-        timber,
-        [0.36, 0.26, 0.18, 1.0],
-        0.55,
+        Vec3::new(0.0, 7.82, 1.12),
+        Vec3::new(2.12, 0.09, 1.28),
+        Quat::from_rotation_x(-0.46),
+        slate_roof,
+        timber_dark,
+        0.7,
     );
-    // Raised iron portcullis teeth under the arch (`y = 3.5 .. 4.4m`)
+
+    // Raised wrought-iron portcullis grid (vertical spiked bars + horizontal cross-irons) & open oak gate leaves!
     for ix in -3..=3 {
+        let px = (ix as f32) * 0.48;
         mb.add_beveled_box(
-            Vec3::new((ix as f32) * 0.52, 4.05, 0.0),
-            Vec3::new(0.05, 0.45, 0.05),
+            Vec3::new(px, 4.02, 0.0),
+            Vec3::new(0.045, 0.58, 0.045),
             Quat::IDENTITY,
             iron,
-            iron,
+            dark_slit,
             1.0,
         );
     }
-    mb.normalize_bottom_center(Some(7.8));
+    for &hy in &[3.68f32, 4.18] {
+        mb.add_beveled_box(
+            Vec3::new(0.0, hy, 0.0),
+            Vec3::new(1.62, 0.045, 0.055),
+            Quat::IDENTITY,
+            iron,
+            dark_slit,
+            1.0,
+        );
+    }
+    // Iron-strapped oak gate doors swung open flush against the inner passage walls (`x = ±1.86`, clear road!)
+    for &gx in &[-1.86f32, 1.86] {
+        mb.add_beveled_box(
+            Vec3::new(gx, 1.75, 0.35),
+            Vec3::new(0.08, 1.72, 0.86),
+            Quat::from_rotation_y(gx.signum() * 0.10),
+            timber_warm,
+            timber_dark,
+            0.7,
+        );
+        for &sy in &[0.55f32, 1.75, 2.95] {
+            mb.add_beveled_box(
+                Vec3::new(gx - gx.signum() * 0.07, sy, 0.35),
+                Vec3::new(0.03, 0.06, 0.84),
+                Quat::from_rotation_y(gx.signum() * 0.10),
+                iron,
+                iron,
+                1.0,
+            );
+        }
+    }
+
+    mb.normalize_bottom_center(Some(8.2));
     mb.add_socket("arch_crest", Vec3::new(0.0, 4.8, -2.0));
     mb
 }
@@ -1135,100 +1390,276 @@ fn build_humanoid_warrior(is_sentinel: bool, is_ranger_kova: bool) -> MeshBuilde
 
 fn build_repeating_crossbow() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let walnut_hi = [0.52, 0.34, 0.19, 0.0];
-    let walnut_lo = [0.34, 0.21, 0.12, 0.0];
-    let steel = [0.68, 0.72, 0.78, 0.0];
-    let dark_steel = [0.28, 0.30, 0.34, 0.0];
-    let brass = [0.85, 0.68, 0.28, 0.0];
-    let string_col = [0.78, 0.74, 0.64, 0.0];
-    let rune_tip = [0.24, 0.96, 1.0, 1.0];
+    // True linear-space PBR materials (vertex alpha `0.0` masks emissive glow; only `rune_tip` `alpha = 1.0` glows!):
+    // Dark oiled walnut (`~0.26` sRGB -> `0.055` linear), blued steel (`0.05` linear), burnished brass (`0.42` linear)!
+    let walnut_hi = [0.082, 0.036, 0.015, 0.0];
+    let walnut_lo = [0.034, 0.015, 0.007, 0.0];
+    let leather = [0.048, 0.022, 0.011, 0.0];
+    let blued_steel = [0.052, 0.068, 0.096, 0.0];
+    let bright_steel = [0.34, 0.38, 0.44, 0.0];
+    let brass_hi = [0.46, 0.30, 0.08, 0.0];
+    let brass_lo = [0.22, 0.14, 0.04, 0.0];
+    let string_col = [0.44, 0.38, 0.26, 0.0];
+    let fletch_red = [0.42, 0.032, 0.024, 0.0];
+    let fletch_cream = [0.52, 0.46, 0.34, 0.0];
+    let rune_tip = [0.24, 0.98, 1.0, 1.0];
 
-    // Sculpted walnut tiller stock + pistol grip (`z: +0.38 -> -0.38`)
-    mb.add_beveled_box(
-        Vec3::new(0.0, 0.13, 0.02),
-        Vec3::new(0.038, 0.042, 0.38),
-        Quat::IDENTITY,
-        walnut_hi,
-        walnut_lo,
-        1.0,
-    );
-    mb.add_beveled_box(
-        Vec3::new(0.0, 0.05, 0.16),
-        Vec3::new(0.026, 0.055, 0.042),
-        Quat::from_rotation_x(-0.28),
-        walnut_lo,
-        walnut_lo,
-        1.0,
-    );
-    // Brass-bound repeating bolt magazine + iron rear peep sight
-    mb.add_beveled_box(
-        Vec3::new(0.0, 0.205, -0.04),
-        Vec3::new(0.032, 0.042, 0.20),
-        Quat::IDENTITY,
-        walnut_hi,
-        brass,
-        1.0,
-    );
-    mb.add_beveled_box(
-        Vec3::new(0.0, 0.252, -0.04),
-        Vec3::new(0.036, 0.008, 0.205),
-        Quat::IDENTITY,
-        brass,
-        brass,
-        1.0,
-    );
-    mb.add_beveled_box(
-        Vec3::new(0.0, 0.268, 0.14),
-        Vec3::new(0.022, 0.016, 0.008),
-        Quat::IDENTITY,
-        dark_steel,
-        dark_steel,
-        1.0,
-    );
-    // Curved spring-steel recurve bow prod facing -Z + taut bowstring
+    // 1. Contoured dark-walnut shoulder buttstock, cheek rest & tapered flight tiller (`z: +0.44 -> -0.38`)
     mb.add_lofted_spine(
         &[
-            (Vec3::new(-0.29, 0.15, -0.22), Vec2::new(0.010, 0.020), steel),
-            (Vec3::new(-0.15, 0.15, -0.34), Vec2::new(0.016, 0.026), steel),
-            (Vec3::new(0.0, 0.15, -0.38), Vec2::new(0.022, 0.032), brass),
-            (Vec3::new(0.15, 0.15, -0.34), Vec2::new(0.016, 0.026), steel),
-            (Vec3::new(0.29, 0.15, -0.22), Vec2::new(0.010, 0.020), steel),
+            (Vec3::new(0.0, 0.085, 0.44), Vec2::new(0.024, 0.068), brass_lo),
+            (Vec3::new(0.0, 0.098, 0.36), Vec2::new(0.028, 0.058), walnut_lo),
+            (Vec3::new(0.0, 0.122, 0.24), Vec2::new(0.032, 0.044), walnut_hi),
+            (Vec3::new(0.0, 0.135, 0.10), Vec2::new(0.036, 0.040), walnut_hi),
+            (Vec3::new(0.0, 0.138, -0.18), Vec2::new(0.034, 0.036), walnut_lo),
+            (Vec3::new(0.0, 0.136, -0.38), Vec2::new(0.030, 0.030), blued_steel),
+        ],
+        10,
+        2.2,
+        true,
+    );
+    // Polished steel bolt flight-track rail + side brass reinforcement plates
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.172, -0.10),
+        Vec3::new(0.016, 0.006, 0.28),
+        Quat::IDENTITY,
+        bright_steel,
+        blued_steel,
+        2.0,
+    );
+    for &sx in &[-0.036f32, 0.036] {
+        mb.add_beveled_box(
+            Vec3::new(sx, 0.142, 0.02),
+            Vec3::new(0.004, 0.022, 0.16),
+            Quat::IDENTITY,
+            brass_hi,
+            brass_lo,
+            2.0,
+        );
+    }
+
+    // 2. Sculpted pistol grip, brass pommel cap, curved trigger guard & steel trigger
+    mb.add_lofted_spine(
+        &[
+            (Vec3::new(0.0, 0.115, 0.16), Vec2::new(0.024, 0.034), walnut_hi),
+            (Vec3::new(0.0, 0.055, 0.185), Vec2::new(0.021, 0.030), leather),
+            (Vec3::new(0.0, 0.008, 0.215), Vec2::new(0.023, 0.032), brass_lo),
+        ],
+        8,
+        2.0,
+        true,
+    );
+    mb.add_lofted_spine(
+        &[
+            (Vec3::new(0.0, 0.102, 0.08), Vec2::splat(0.005), brass_hi),
+            (Vec3::new(0.0, 0.062, 0.11), Vec2::splat(0.005), brass_lo),
+            (Vec3::new(0.0, 0.064, 0.165), Vec2::splat(0.005), brass_hi),
+        ],
+        6,
+        1.0,
+        false,
+    );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.088, 0.125),
+        Vec3::new(0.004, 0.018, 0.006),
+        Quat::from_rotation_x(0.35),
+        bright_steel,
+        blued_steel,
+        1.0,
+    );
+
+    // 3. Cut-away brass & walnut repeating top magazine (`4` visible feathered quarrels!) + cocking lever!
+    // Lower magazine feed cradle & upper brass lid
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.262, -0.04),
+        Vec3::new(0.030, 0.009, 0.195),
+        Quat::IDENTITY,
+        brass_hi,
+        brass_lo,
+        2.0,
+    );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.222, 0.135),
+        Vec3::new(0.028, 0.038, 0.022),
+        Quat::IDENTITY,
+        walnut_hi,
+        walnut_lo,
+        2.0,
+    );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.222, -0.215),
+        Vec3::new(0.028, 0.038, 0.018),
+        Quat::IDENTITY,
+        brass_hi,
+        brass_lo,
+        2.0,
+    );
+    // Open side brass stanchions exposing stacked bolts inside the magazine!
+    for &sx in &[-0.026f32, 0.026] {
+        for &sz in &[-0.14f32, -0.04, 0.06] {
+            mb.add_beveled_box(
+                Vec3::new(sx, 0.222, sz),
+                Vec3::new(0.004, 0.036, 0.008),
+                Quat::IDENTITY,
+                brass_hi,
+                brass_lo,
+                1.0,
+            );
+        }
+    }
+    // 4 visible feathered bolts stacked inside the open brass hopper!
+    for bi in 0..4 {
+        let by = 0.190 + (bi as f32) * 0.017;
+        let fletch = if bi % 2 == 0 { fletch_red } else { fletch_cream };
+        mb.add_lofted_spine(
+            &[
+                (Vec3::new(0.0, by, 0.12), Vec2::splat(0.0048), walnut_hi),
+                (Vec3::new(0.0, by, -0.20), Vec2::splat(0.0048), bright_steel),
+                (Vec3::new(0.0, by, -0.245), Vec2::splat(0.0015), blued_steel),
+            ],
+            6,
+            1.0,
+            true,
+        );
+        // Twin angled goose-feather vanes at rear of each bolt
+        mb.add_beveled_box(
+            Vec3::new(0.0, by, 0.085),
+            Vec3::new(0.016, 0.002, 0.028),
+            Quat::from_rotation_z(0.35),
+            fletch,
+            fletch,
+            1.0,
+        );
+    }
+
+    // Mechanical side-mounted repeating cocking lever + turned walnut grip knob (visible on left & top!)
+    for &side in &[-1.0f32, 1.0] {
+        mb.add_beveled_box(
+            Vec3::new(side * 0.040, 0.178, 0.03),
+            Vec3::new(0.005, 0.012, 0.13),
+            Quat::from_rotation_x(0.18),
+            blued_steel,
+            bright_steel,
+            1.5,
+        );
+    }
+    mb.add_lofted_spine(
+        &[
+            (Vec3::new(-0.042, 0.196, 0.14), Vec2::splat(0.008), brass_hi),
+            (Vec3::new(-0.086, 0.204, 0.15), Vec2::splat(0.012), walnut_hi),
         ],
         8,
         1.0,
         true,
     );
+
+    // Hooded iron rear aperture sight & front post sight
     mb.add_lofted_spine(
         &[
-            (Vec3::new(-0.285, 0.155, -0.215), Vec2::splat(0.004), string_col),
-            (Vec3::new(0.0, 0.172, 0.08), Vec2::splat(0.004), string_col),
-            (Vec3::new(0.285, 0.155, -0.215), Vec2::splat(0.004), string_col),
+            (Vec3::new(0.0, 0.278, 0.12), Vec2::splat(0.016), blued_steel),
+            (Vec3::new(0.0, 0.278, 0.155), Vec2::splat(0.016), blued_steel),
         ],
-        5,
+        8,
         1.0,
         false,
     );
-    // Chambered steel-and-rune quarrel bolt ready to fire (`rune_tip` glows subtly!)
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.278, -0.21),
+        Vec3::new(0.004, 0.014, 0.006),
+        Quat::IDENTITY,
+        brass_hi,
+        brass_lo,
+        1.0,
+    );
+
+    // 4. Forged Blued-Steel Dual-Limb Recurve Prod (`z: -0.38`), Leather Bindings, Stirrup & Taut Bowstring
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.148, -0.365),
+        Vec3::new(0.048, 0.028, 0.032),
+        Quat::IDENTITY,
+        brass_hi,
+        brass_lo,
+        1.5,
+    );
+    for &side in &[-1.0f32, 1.0] {
+        mb.add_lofted_spine(
+            &[
+                (Vec3::new(side * 0.035, 0.152, -0.37), Vec2::new(0.016, 0.026), brass_lo),
+                (Vec3::new(side * 0.12, 0.152, -0.35), Vec2::new(0.014, 0.024), blued_steel),
+                (Vec3::new(side * 0.22, 0.154, -0.28), Vec2::new(0.011, 0.020), bright_steel),
+                (Vec3::new(side * 0.30, 0.158, -0.21), Vec2::new(0.008, 0.015), blued_steel),
+                (Vec3::new(side * 0.33, 0.162, -0.23), Vec2::new(0.006, 0.011), brass_hi),
+            ],
+            8,
+            1.5,
+            true,
+        );
+        // Leather cord prod lashing
+        mb.add_beveled_box(
+            Vec3::new(side * 0.068, 0.152, -0.362),
+            Vec3::new(0.014, 0.028, 0.022),
+            Quat::from_rotation_y(side * 0.18),
+            leather,
+            walnut_lo,
+            1.0,
+        );
+    }
+    // Forged steel front foot stirrup loop extending ahead of nose (`z: -0.38 -> -0.49`)
     mb.add_lofted_spine(
         &[
-            (Vec3::new(0.0, 0.174, 0.07), Vec2::splat(0.006), walnut_hi),
-            (Vec3::new(0.0, 0.174, -0.39), Vec2::splat(0.006), steel),
+            (Vec3::new(-0.028, 0.132, -0.38), Vec2::splat(0.0055), blued_steel),
+            (Vec3::new(-0.052, 0.118, -0.46), Vec2::splat(0.0055), bright_steel),
+            (Vec3::new(0.0, 0.112, -0.49), Vec2::splat(0.0060), bright_steel),
+            (Vec3::new(0.052, 0.118, -0.46), Vec2::splat(0.0055), bright_steel),
+            (Vec3::new(0.028, 0.132, -0.38), Vec2::splat(0.0055), blued_steel),
+        ],
+        6,
+        1.0,
+        false,
+    );
+    // Taut waxed bowstring drawn back to the brass string-nut claws!
+    mb.add_lofted_spine(
+        &[
+            (Vec3::new(-0.322, 0.162, -0.222), Vec2::splat(0.0038), string_col),
+            (Vec3::new(0.0, 0.176, 0.095), Vec2::splat(0.0042), string_col),
+            (Vec3::new(0.322, 0.162, -0.222), Vec2::splat(0.0038), string_col),
+        ],
+        6,
+        1.0,
+        false,
+    );
+
+    // 5. Chambered quarrel in flight groove with crimson fletching & glowing cyan Kovir rune bodkin tip!
+    mb.add_lofted_spine(
+        &[
+            (Vec3::new(0.0, 0.178, 0.09), Vec2::splat(0.0055), walnut_hi),
+            (Vec3::new(0.0, 0.178, -0.38), Vec2::splat(0.0055), bright_steel),
         ],
         6,
         1.0,
         true,
     );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 0.182, 0.055),
+        Vec3::new(0.018, 0.0025, 0.032),
+        Quat::IDENTITY,
+        fletch_red,
+        fletch_red,
+        1.0,
+    );
     mb.add_lofted_spine(
         &[
-            (Vec3::new(0.0, 0.174, -0.39), Vec2::splat(0.013), rune_tip),
-            (Vec3::new(0.0, 0.174, -0.46), Vec2::splat(0.002), rune_tip),
+            (Vec3::new(0.0, 0.178, -0.375), Vec2::splat(0.009), blued_steel),
+            (Vec3::new(0.0, 0.178, -0.395), Vec2::new(0.016, 0.012), rune_tip),
+            (Vec3::new(0.0, 0.178, -0.465), Vec2::splat(0.002), rune_tip),
         ],
         6,
         1.0,
         true,
     );
-    mb.normalize_bottom_center(Some(0.30));
-    mb.add_socket("muzzle", Vec3::new(0.0, 0.18, -0.46));
+
+    mb.normalize_bottom_center(Some(0.31));
+    mb.add_socket("muzzle", Vec3::new(0.0, 0.18, -0.47));
     mb
 }
 
@@ -1412,42 +1843,85 @@ fn build_waystone_shrine() -> MeshBuilder {
     let stone_ancient = [0.72, 0.74, 0.70, 0.0];
     let crystal = [0.22, 0.96, 0.84, 1.0];
 
-    // 2 stepped octagonal/chamfered moss-grown plinth tiers (`alpha = 0.0` -> non-emissive granite!)
+    // 2 stepped octagonal/chamfered moss-grown plinth tiers + corner monolith blocks (`alpha = 0.0` -> non-emissive granite!)
     mb.add_beveled_box(
-        Vec3::new(0.0, 0.28, 0.0),
-        Vec3::new(1.85, 0.28, 1.85),
+        Vec3::new(0.0, 0.26, 0.0),
+        Vec3::new(1.92, 0.26, 1.92),
         Quat::IDENTITY,
         stone_ancient,
         stone_moss,
         0.4,
     );
     mb.add_beveled_box(
-        Vec3::new(0.0, 0.72, 0.0),
-        Vec3::new(1.35, 0.22, 1.35),
+        Vec3::new(0.0, 0.70, 0.0),
+        Vec3::new(1.42, 0.22, 1.42),
         Quat::IDENTITY,
         stone_ancient,
         stone_moss,
         0.45,
     );
-    // Twin tapered monolith standing stones + carved arch lintel (`alpha = 0.0`)
-    for &sx in &[-0.92f32, 0.92] {
+    for &(cx, cz) in &[(-1.68f32, -1.68f32), (1.68, -1.68), (-1.68, 1.68), (1.68, 1.68)] {
+        mb.add_beveled_box(
+            Vec3::new(cx, 0.42, cz),
+            Vec3::new(0.32, 0.42, 0.32),
+            Quat::from_rotation_y(0.18),
+            stone_moss,
+            stone_moss,
+            0.6,
+        );
+    }
+    // Twin tapered monolith standing stones + carved capitals + stepped rune-inlaid arch lintel (`alpha = 0.0`)
+    for &sx in &[-0.94f32, 0.94] {
+        mb.add_beveled_box(
+            Vec3::new(sx, 1.08, 0.0),
+            Vec3::new(0.42, 0.18, 0.38),
+            Quat::IDENTITY,
+            stone_moss,
+            stone_moss,
+            0.6,
+        );
         mb.add_lofted_spine(
             &[
-                (Vec3::new(sx, 0.90, 0.0), Vec2::new(0.34, 0.28), stone_moss),
-                (Vec3::new(sx * 0.94, 2.85, 0.0), Vec2::new(0.28, 0.24), stone_ancient),
-                (Vec3::new(sx * 0.86, 4.35, 0.0), Vec2::new(0.20, 0.18), stone_ancient),
+                (Vec3::new(sx, 1.18, 0.0), Vec2::new(0.33, 0.27), stone_moss),
+                (Vec3::new(sx * 0.94, 2.85, 0.0), Vec2::new(0.27, 0.23), stone_ancient),
+                (Vec3::new(sx * 0.87, 4.22, 0.0), Vec2::new(0.21, 0.19), stone_ancient),
             ],
             8,
             0.5,
             true,
         );
+        mb.add_beveled_box(
+            Vec3::new(sx * 0.87, 4.30, 0.0),
+            Vec3::new(0.30, 0.12, 0.28),
+            Quat::IDENTITY,
+            stone_ancient,
+            stone_moss,
+            0.6,
+        );
+        // Glowing carved vertical rune channel on front face of each standing pillar!
+        mb.add_beveled_box(
+            Vec3::new(sx * 0.93, 2.65, 0.24),
+            Vec3::new(0.025, 0.72, 0.02),
+            Quat::IDENTITY,
+            crystal,
+            crystal,
+            1.0,
+        );
     }
     mb.add_beveled_box(
-        Vec3::new(0.0, 4.55, 0.0),
-        Vec3::new(1.32, 0.32, 0.36),
+        Vec3::new(0.0, 4.58, 0.0),
+        Vec3::new(1.38, 0.26, 0.38),
         Quat::IDENTITY,
         stone_ancient,
         stone_moss,
+        0.5,
+    );
+    mb.add_beveled_box(
+        Vec3::new(0.0, 4.90, 0.0),
+        Vec3::new(1.02, 0.14, 0.30),
+        Quat::IDENTITY,
+        stone_moss,
+        stone_ancient,
         0.5,
     );
     // Floating bioluminescent emerald-cyan rune crystal suspended inside the arch (`alpha = 1.0`)!
@@ -1468,36 +1942,274 @@ fn build_waystone_shrine() -> MeshBuilder {
 
 fn build_mossy_fallen_log() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let bark = [0.46, 0.34, 0.24, 1.0];
-    let moss = [0.24, 0.48, 0.18, 1.0];
-    mb.add_lofted_spine(
-        &[
-            (Vec3::new(0.0, 0.44, -2.3), Vec2::new(0.46, 0.42), bark),
-            (Vec3::new(0.08, 0.46, -0.8), Vec2::new(0.42, 0.40), moss),
-            (Vec3::new(-0.05, 0.42, 0.9), Vec2::new(0.38, 0.36), moss),
-            (Vec3::new(0.0, 0.36, 2.3), Vec2::new(0.30, 0.28), bark),
-        ],
-        12,
-        0.65,
-        true,
-    );
-    mb.normalize_bottom_center(Some(0.92));
+    let bark_dark = [0.16, 0.11, 0.075, 1.0];
+    let bark_mid = [0.25, 0.17, 0.115, 1.0];
+    let heartwood = [0.58, 0.42, 0.24, 1.0];
+    let moss_deep = [0.09, 0.22, 0.06, 1.0];
+    let moss_lush = [0.18, 0.38, 0.10, 1.0];
+
+    // Fluted gnarled nurse-log trunk (`7` stations, `14` fluted circumferential bark ridges, flat heartwood ends!)
+    let stations: [(Vec3, f32); 7] = [
+        (Vec3::new(-0.04, 0.34, -2.28), 0.45),
+        (Vec3::new(0.02, 0.35, -1.52), 0.41),
+        (Vec3::new(0.07, 0.36, -0.62), 0.39),
+        (Vec3::new(0.03, 0.35, 0.24), 0.37),
+        (Vec3::new(-0.04, 0.33, 1.08), 0.35),
+        (Vec3::new(-0.02, 0.31, 1.78), 0.32),
+        (Vec3::new(0.02, 0.29, 2.28), 0.29),
+    ];
+    let sides = 14u32;
+    let stride = sides + 1;
+    let start_v = mb.verts.len() as u32;
+    for (si, &(c, r)) in stations.iter().enumerate() {
+        let zf = si as f32 / (stations.len() - 1) as f32;
+        for s in 0..=sides {
+            let u = s as f32 / sides as f32;
+            let ang = u * std::f32::consts::TAU;
+            let (sa, ca) = ang.sin_cos();
+            let flute = 1.0 + 0.09 * (ang * 7.0 + zf * 4.2).cos() + 0.05 * (ang * 3.0 - zf * 2.5).sin();
+            let rx = r * 1.06 * flute;
+            let ry = r * 0.88 * flute;
+            // Flatten underside slightly so the log beds naturally into forest humus (`0` floating torpedo!)
+            let py = (c.y + sa * ry).max(0.02);
+            let px = c.x + ca * rx;
+            let n = Vec3::new(ca, sa * 1.12 + 0.12 * (ang * 7.0).sin(), 0.06 * (zf - 0.5)).normalize_or_zero();
+            let dorsal_moss = ((sa - 0.32) / 0.58).clamp(0.0, 1.0)
+                * (0.55 + 0.45 * (zf * 9.5 + ca * 2.0).sin().abs());
+            let ridge_t = (0.5 + 0.5 * (ang * 7.0 + zf * 4.2).cos()) * (0.45 + 0.55 * (sa * 0.5 + 0.5));
+            let bark_c = [
+                bark_dark[0] + (bark_mid[0] - bark_dark[0]) * ridge_t,
+                bark_dark[1] + (bark_mid[1] - bark_dark[1]) * ridge_t,
+                bark_dark[2] + (bark_mid[2] - bark_dark[2]) * ridge_t,
+                1.0,
+            ];
+            let moss_c = [
+                moss_deep[0] + (moss_lush[0] - moss_deep[0]) * ridge_t,
+                moss_deep[1] + (moss_lush[1] - moss_deep[1]) * ridge_t,
+                moss_deep[2] + (moss_lush[2] - moss_deep[2]) * ridge_t,
+                1.0,
+            ];
+            let col = [
+                bark_c[0] + (moss_c[0] - bark_c[0]) * dorsal_moss,
+                bark_c[1] + (moss_c[1] - bark_c[1]) * dorsal_moss,
+                bark_c[2] + (moss_c[2] - bark_c[2]) * dorsal_moss,
+                1.0,
+            ];
+            mb.verts.push(ProxyVertex {
+                position: [px, py, c.z],
+                normal: n.to_array(),
+                uv: [u * 2.0, zf * 3.0],
+                color: col,
+            });
+        }
+    }
+    for si in 0..(stations.len() as u32 - 1) {
+        let r0 = start_v + si * stride;
+        let r1 = r0 + stride;
+        for s in 0..sides {
+            // Checked outward normal: (p(r1) - p(r0)) x (p(s+1) - p(s)) = (+Z) x (-sin, cos, 0) = (-cos, -sin, 0) -> swap!
+            mb.indices.extend_from_slice(&[
+                r0 + s, r0 + s + 1, r1 + s,
+                r0 + s + 1, r1 + s + 1, r1 + s,
+            ]);
+        }
+    }
+    // Warm amber heartwood cut/splintered end-faces (eliminates black sausage capsule caps!)
+    for (end_si, nz) in [(0usize, -1.0f32), (stations.len() - 1, 1.0f32)] {
+        let (c, _) = stations[end_si];
+        let cv = mb.verts.len() as u32;
+        mb.verts.push(ProxyVertex {
+            position: [c.x, c.y * 0.95, c.z + nz * 0.02],
+            normal: [0.0, 0.12, nz],
+            uv: [0.5, 0.5],
+            color: heartwood,
+        });
+        let ring = start_v + (end_si as u32) * stride;
+        for s in 0..sides {
+            if nz < 0.0 {
+                mb.indices.extend_from_slice(&[cv, ring + s + 1, ring + s]);
+            } else {
+                mb.indices.extend_from_slice(&[cv, ring + s, ring + s + 1]);
+            }
+        }
+    }
+
+    // 3 broken weathered branch stubs & lush dorsal moss cushion tufts!
+    for &(bz, dir_x, dir_y, r0) in &[
+        (-1.15f32, -0.78f32, 0.62f32, 0.11f32),
+        (0.35, 0.82, 0.56, 0.095),
+        (1.42, -0.68, 0.72, 0.08),
+    ] {
+        let base = Vec3::new(0.0, 0.42, bz);
+        let tip = base + Vec3::new(dir_x, dir_y, 0.14).normalize_or_zero() * 0.44;
+        mb.add_lofted_spine(
+            &[
+                (base, Vec2::splat(r0), bark_dark),
+                (base.lerp(tip, 0.7), Vec2::splat(r0 * 0.68), bark_mid),
+                (tip, Vec2::splat(r0 * 0.45), heartwood),
+            ],
+            6,
+            1.0,
+            true,
+        );
+    }
+    for &(mx, my, mz, sx, sz) in &[
+        (0.05f32, 0.69f32, -1.05f32, 0.24f32, 0.42f32),
+        (0.02, 0.68, -0.15, 0.26, 0.48),
+        (-0.03, 0.64, 0.88, 0.22, 0.40),
+    ] {
+        mb.add_lofted_spine(
+            &[
+                (Vec3::new(mx, my - 0.04, mz - sz), Vec2::new(sx * 0.45, 0.03), moss_deep),
+                (Vec3::new(mx, my, mz), Vec2::new(sx, 0.075), moss_lush),
+                (Vec3::new(mx, my - 0.04, mz + sz), Vec2::new(sx * 0.45, 0.03), moss_deep),
+            ],
+            8,
+            1.0,
+            true,
+        );
+    }
+
+    mb.normalize_bottom_center(Some(0.86));
     mb
 }
 
 fn build_forest_fern() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let frond_hi = [0.28, 0.58, 0.18, 1.0];
-    let frond_lo = [0.12, 0.28, 0.09, 1.0];
-    for f in 0..9 {
-        let yaw = (f as f32) * std::f32::consts::TAU / 9.0;
-        let dir = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+    let stem_col = [0.08, 0.19, 0.045, 1.0];
+    let base_shadow = [0.06, 0.18, 0.035, 1.0];
+    let frond_mid = [0.15, 0.38, 0.070, 1.0];
+    let frond_tip = [0.26, 0.50, 0.105, 1.0];
+    let under_col = [0.10, 0.25, 0.055, 1.0];
+
+    // True pinnate botanical fern: `16` arching rachis stems (`10` outer + `6` inner), each bearing
+    // `8` pairs of individual narrow lanceolate pinnae leaflets + apical tip (`0` origami tent sheets or black creases!)
+    for tier in 0..2u32 {
+        let count = if tier == 0 { 10u32 } else { 6u32 };
+        let reach = if tier == 0 { 0.88f32 } else { 0.56f32 };
+        let peak_y = if tier == 0 { 0.52f32 } else { 0.68f32 };
+        let tip_y = if tier == 0 { 0.22f32 } else { 0.48f32 };
+        let max_pinna_len = if tier == 0 { 0.22f32 } else { 0.15f32 };
+
+        for f in 0..count {
+            let yaw = (f as f32 / count as f32) * std::f32::consts::TAU
+                + (tier as f32) * 0.44
+                + ((f * 7 + tier * 3) as f32).sin() * 0.14;
+            let dir = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+            let side = Vec3::new(-dir.z, 0.0, dir.x);
+
+            let spine_at = |t: f32| -> Vec3 {
+                let r = reach * t;
+                let y = 0.05 + peak_y * (t * std::f32::consts::PI * 0.76).sin() - (1.0 - tip_y) * t * t * 0.34;
+                dir * r + Vec3::Y * y.max(0.04)
+            };
+
+            // 1. Slender curved dark-green rachis stem
+            mb.add_lofted_spine(
+                &[
+                    (spine_at(0.0), Vec2::splat(0.011), stem_col),
+                    (spine_at(0.35), Vec2::splat(0.008), stem_col),
+                    (spine_at(0.70), Vec2::splat(0.005), frond_mid),
+                    (spine_at(1.0), Vec2::splat(0.002), frond_tip),
+                ],
+                4,
+                1.0,
+                false,
+            );
+
+            // 2. Push a single double-sided lanceolate pinna leaflet with guaranteed upward CCW winding
+            let mut push_pinna = |p_root: Vec3, p_dir: Vec3, plen: f32, pwid: f32, shade_t: f32| {
+                let ortho = Vec3::new(-p_dir.z, 0.0, p_dir.x).normalize_or_zero();
+                let p_mid_l = p_root + p_dir * (plen * 0.36) - ortho * pwid + Vec3::Y * (pwid * 0.22);
+                let p_mid_r = p_root + p_dir * (plen * 0.36) + ortho * pwid + Vec3::Y * (pwid * 0.22);
+                let p_tip = p_root + p_dir * plen - Vec3::Y * (plen * 0.08);
+
+                let c_base = [
+                    base_shadow[0] + (frond_mid[0] - base_shadow[0]) * shade_t,
+                    base_shadow[1] + (frond_mid[1] - base_shadow[1]) * shade_t,
+                    base_shadow[2] + (frond_mid[2] - base_shadow[2]) * shade_t,
+                    1.0,
+                ];
+                let c_tip = [
+                    frond_mid[0] + (frond_tip[0] - frond_mid[0]) * shade_t,
+                    frond_mid[1] + (frond_tip[1] - frond_mid[1]) * shade_t,
+                    frond_mid[2] + (frond_tip[2] - frond_mid[2]) * shade_t,
+                    1.0,
+                ];
+                let n_top = (Vec3::Y * 0.88 + dir * 0.24 + p_dir * 0.22).normalize_or_zero();
+                let n_bot = (Vec3::Y * 0.52 + p_dir * 0.36 - dir * 0.12).normalize_or_zero();
+
+                let bv = mb.verts.len() as u32;
+                for (pt, col, uv) in [
+                    (p_root, c_base, [0.5f32, 0.0f32]),
+                    (p_mid_l, c_base, [0.0, 0.4]),
+                    (p_mid_r, c_base, [1.0, 0.4]),
+                    (p_tip, c_tip, [0.5, 1.0]),
+                ] {
+                    mb.verts.push(ProxyVertex {
+                        position: pt.to_array(),
+                        normal: n_top.to_array(),
+                        uv,
+                        color: col,
+                    });
+                }
+                for (pt, uv) in [
+                    (p_root - Vec3::Y * 0.003, [0.5f32, 0.0f32]),
+                    (p_mid_l - Vec3::Y * 0.003, [0.0, 0.4]),
+                    (p_mid_r - Vec3::Y * 0.003, [1.0, 0.4]),
+                    (p_tip - Vec3::Y * 0.003, [0.5, 1.0]),
+                ] {
+                    mb.verts.push(ProxyVertex {
+                        position: pt.to_array(),
+                        normal: n_bot.to_array(),
+                        uv,
+                        color: under_col,
+                    });
+                }
+                let flip = (p_mid_l - p_root).cross(p_mid_r - p_root).y < 0.0;
+                if !flip {
+                    mb.indices.extend_from_slice(&[
+                        bv, bv + 1, bv + 2, bv + 1, bv + 3, bv + 2,
+                        bv + 4, bv + 6, bv + 5, bv + 5, bv + 6, bv + 7,
+                    ]);
+                } else {
+                    mb.indices.extend_from_slice(&[
+                        bv, bv + 2, bv + 1, bv + 2, bv + 3, bv + 1,
+                        bv + 4, bv + 5, bv + 6, bv + 6, bv + 5, bv + 7,
+                    ]);
+                }
+            };
+
+            let pairs = 8u32;
+            for pi in 0..pairs {
+                let pf = (pi as f32 + 0.5) / (pairs as f32);
+                let t = 0.14 + pf * 0.78;
+                let root_p = spine_at(t);
+                let tang = (spine_at((t + 0.05).min(1.0)) - spine_at((t - 0.05).max(0.0))).normalize_or_zero();
+                let env = (pf * std::f32::consts::PI).sin().powf(0.58) * (1.08 - 0.35 * pf);
+                let plen = (max_pinna_len * env).max(0.055);
+                let pwid = plen * 0.21;
+                for &sgn in &[-1.0f32, 1.0] {
+                    let p_dir = (side * sgn * 0.84 + tang * 0.50 + Vec3::Y * 0.14).normalize_or_zero();
+                    push_pinna(root_p, p_dir, plen, pwid, t.powf(0.75));
+                }
+            }
+            // Terminal apical leaflet
+            let tip_root = spine_at(0.92);
+            let tip_tang = (spine_at(1.0) - tip_root).normalize_or_zero();
+            push_pinna(tip_root, tip_tang, max_pinna_len * 0.48, max_pinna_len * 0.12, 1.0);
+        }
+    }
+
+    // 4 curled central fiddlehead shoots
+    for fh in 0..4 {
+        let ang = (fh as f32) * std::f32::consts::FRAC_PI_2 + 0.3;
+        let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
         mb.add_lofted_spine(
             &[
-                (Vec3::new(0.0, 0.05, 0.0), Vec2::new(0.04, 0.02), frond_lo),
-                (dir * 0.28 + Vec3::new(0.0, 0.46, 0.0), Vec2::new(0.14, 0.018), frond_hi),
-                (dir * 0.56 + Vec3::new(0.0, 0.62, 0.0), Vec2::new(0.11, 0.014), frond_hi),
-                (dir * 0.72 + Vec3::new(0.0, 0.48, 0.0), Vec2::new(0.02, 0.008), frond_hi),
+                (Vec3::new(0.0, 0.02, 0.0), Vec2::splat(0.016), base_shadow),
+                (dir * 0.05 + Vec3::new(0.0, 0.28, 0.0), Vec2::splat(0.012), frond_mid),
+                (dir * 0.09 + Vec3::new(0.0, 0.42, 0.0), Vec2::splat(0.022), frond_tip),
             ],
             6,
             1.0,
@@ -1802,12 +2514,46 @@ fn main() {
         ColliderSpec::None,
         vec!["combat"],
         &build_repeating_crossbow(),
-        0.52,
-        0.36,
-        [0.25, 1.35, 1.55],
+        0.28,
+        0.38,
+        [0.35, 2.4, 2.8],
         None,
         None,
         Some(("bolt", AudioFallbackSynth::LaserZap, -3.0, 36.0)),
+    );
+    emit_bundle(
+        &kovir_root,
+        "forest_fern",
+        "Alpine Woodland Fern Cluster",
+        "slot://foliage/forest_fern",
+        SemanticRole::Environment,
+        ColliderSpec::None,
+        vec![],
+        &build_forest_fern(),
+        0.02,
+        0.78,
+        [0.0; 3],
+        None,
+        None,
+        None,
+    );
+    emit_bundle(
+        &kovir_root,
+        "mossy_fallen_log",
+        "Mossy Fallen Nurse Log",
+        "slot://cover/mossy_fallen_log",
+        SemanticRole::Cover,
+        ColliderSpec::Box {
+            half_extents: [0.48, 0.45, 2.3],
+        },
+        vec![],
+        &build_mossy_fallen_log(),
+        0.02,
+        0.84,
+        [0.0; 3],
+        None,
+        None,
+        None,
     );
     emit_bundle(
         &kovir_root,
@@ -2046,9 +2792,9 @@ fn main() {
         vec![],
         &build_mossy_fallen_log(),
         0.02,
-        0.86,
+        0.84,
         [0.0; 3],
-        Some(("pine_bark", 2.2)),
+        None,
         None,
         None,
     );

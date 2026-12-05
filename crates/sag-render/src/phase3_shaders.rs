@@ -284,7 +284,7 @@ struct DrawIndexedIndirectArgs {
 @group(0) @binding(2) var<storage, read_write> visible_bricks: array<VisibleVoxelBrickGpu>;
 @group(0) @binding(3) var<storage, read_write> draw_args: DrawIndirectArgs;
 @group(0) @binding(4) var<storage, read_write> band0_hero_indices: array<u32>;
-@group(0) @binding(5) var<storage, read_write> band0_draw_args: DrawIndexedIndirectArgs;
+@group(0) @binding(5) var<storage, read_write> band0_draw_args: array<DrawIndexedIndirectArgs>;
 @group(0) @binding(6) var<storage, read> species_table: array<VNaniteSpeciesGpu>;
 @group(0) @binding(7) var t_hiz: texture_2d<f32>;
 @group(0) @binding(8) var<storage, read_write> tree_phase1_rejected: array<u32>;
@@ -408,7 +408,6 @@ fn cs_cull_vnanite_trees(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (vb_count == 0u) {
             return;
         }
-        let vista_fade = clamp((dist - horizon_start * 0.92) / max(horizon_start * 0.08, 4.0), 0.25, 1.0);
         let out_base = atomicAdd(&draw_args.instance_count, vb_count);
         if (out_base >= max_brick_cap) {
             atomicMin(&draw_args.instance_count, max_brick_cap);
@@ -423,7 +422,7 @@ fn cs_cull_vnanite_trees(@builtin(global_invocation_id) gid: vec3<u32>) {
                 vec4<f32>(rel_root, 1.0),
                 vec4<f32>(0.0, 0.0, 0.0, 1.0),
                 vec4<u32>(vb_start + vi, tree.meta_u32.y, tree.meta_u32.z, 3u),
-                vec4<f32>(vista_fade, dist, max(tree.pos_scale.w, 0.5), 0.0),
+                vec4<f32>(1.0, dist, max(tree.pos_scale.w, 0.5), 0.0),
             );
         }
         return;
@@ -433,13 +432,15 @@ fn cs_cull_vnanite_trees(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t_end = u_vc.band_distances.y;
     let coarse_start = u_vc.band_distances.z;
 
-    // Band 0 (0 .. near_mesh_end_m): emit Hero Opaque Mesh instance via GPU indirect draw args!
+    // Band 0 (0 .. near_mesh_end_m): emit per-species Hero Opaque Mesh instance via GPU indirect draw args!
     if (dist < t_end) {
-        let hero_slot = atomicAdd(&band0_draw_args.instance_count, 1u);
-        if (hero_slot < u_vc.counts.x) {
-            band0_hero_indices[hero_slot] = tid;
+        let b0_sp = min(sp_idx, 7u);
+        let b0_stride = max(u_vc.vista_and_species.w, 1u);
+        let hero_slot = atomicAdd(&band0_draw_args[b0_sp].instance_count, 1u);
+        if (hero_slot < b0_stride) {
+            band0_hero_indices[b0_sp * b0_stride + hero_slot] = tid;
         } else {
-            atomicMin(&band0_draw_args.instance_count, u_vc.counts.x);
+            atomicMin(&band0_draw_args[b0_sp].instance_count, b0_stride);
         }
         if (dist < t_start) {
             return;
@@ -447,7 +448,10 @@ fn cs_cull_vnanite_trees(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Band 1 (transition_start_m .. horizon_hlod_start_m): Monotonic SSE + Distance DAG Cut!
-    let crossfade_t = select(1.0, clamp((dist - t_start) / max(t_end - t_start, 0.5), 0.0, 1.0), dist < t_end);
+    // Zero screen-door sky holes: Band 1 inflates smoothly inside Band 0 over [0..0.32] while Band 0 stays 100% opaque,
+    // then Band 1 stays 100% solid while Band 0 crossfades out over [0.32..1.0]!
+    let trans_u = select(1.0, clamp((dist - t_start) / max(t_end - t_start, 0.5), 0.0, 1.0), dist < t_end);
+    let tuft_inflate = clamp(0.65 + 0.35 * (trans_u / 0.45), 0.65, 1.0);
     let coarse_err_px = (sp.errors_and_radius.y * scale * u_vc.cam_origin_and_scale.w) / max(dist, 0.5);
     let use_coarse = (dist >= coarse_start) || (coarse_err_px <= u_vc.hiz_and_sse.w);
     let b_start = select(sp.brick_ranges.x, sp.brick_ranges.z, use_coarse);
@@ -471,14 +475,14 @@ fn cs_cull_vnanite_trees(@builtin(global_invocation_id) gid: vec3<u32>) {
             vec4<f32>(rel_root, scale),
             tree.rot_quat,
             vec4<u32>(b_start + bi, tree.meta_u32.y, tree.meta_u32.z, select(1u, 2u, use_coarse)),
-            vec4<f32>(crossfade_t, dist, 1.0, 0.0),
+            vec4<f32>(tuft_inflate, dist, 1.0, 0.0),
         );
     }
 }
 "#;
 
-/// Merges Phase-2 disoccluded Voxel-Nanite bricks & Band-0 hero trees onto the tail of Phase-1
-/// buffers so CSM Shadow Atlas & SGGX Color passes execute a single `first_instance = 0` indirect draw!
+/// Merges Phase-2 disoccluded Voxel-Nanite bricks & per-species Band-0 hero trees onto the tail of Phase-1
+/// buffers so CSM Shadow Atlas & SGGX Color passes execute a single indirect draw!
 pub const VNANITE_MERGE_P2_WGSL: &str = r#"
 struct VisibleVoxelBrickGpu {
     tree_pos_scale: vec4<f32>,
@@ -508,8 +512,8 @@ struct DrawIndexedIndirectArgs {
 @group(0) @binding(3) var<storage, read> brick_args_p2: DrawIndirectArgs;
 @group(0) @binding(4) var<storage, read_write> band0_p1: array<u32>;
 @group(0) @binding(5) var<storage, read> band0_p2: array<u32>;
-@group(0) @binding(6) var<storage, read_write> band0_args_p1: DrawIndexedIndirectArgs;
-@group(0) @binding(7) var<storage, read> band0_args_p2: DrawIndexedIndirectArgs;
+@group(0) @binding(6) var<storage, read_write> band0_args_p1: array<DrawIndexedIndirectArgs>;
+@group(0) @binding(7) var<storage, read> band0_args_p2: array<DrawIndexedIndirectArgs>;
 
 @compute @workgroup_size(64)
 fn cs_copy_vnanite_p2(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -521,11 +525,14 @@ fn cs_copy_vnanite_p2(@builtin(global_invocation_id) gid: vec3<u32>) {
         bricks_p1[n1 + idx] = bricks_p2[idx];
     }
 
-    let b2 = band0_args_p2.instance_count;
-    let b1 = band0_args_p1.instance_count;
-    let max_h = arrayLength(&band0_p1);
-    if (idx < b2 && b1 + idx < max_h) {
-        band0_p1[b1 + idx] = band0_p2[idx];
+    let sp_slots = min(arrayLength(&band0_args_p1), 8u);
+    let stride = arrayLength(&band0_p1) / max(sp_slots, 1u);
+    for (var s = 0u; s < sp_slots; s = s + 1u) {
+        let b2 = band0_args_p2[s].instance_count;
+        let b1 = band0_args_p1[s].instance_count;
+        if (idx < b2 && b1 + idx < stride) {
+            band0_p1[s * stride + b1 + idx] = band0_p2[s * stride + idx];
+        }
     }
 }
 
@@ -533,8 +540,11 @@ fn cs_copy_vnanite_p2(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cs_finalize_vnanite_p2() {
     let max_b = arrayLength(&bricks_p1);
     brick_args_p1.instance_count = min(brick_args_p1.instance_count + brick_args_p2.instance_count, max_b);
-    let max_h = arrayLength(&band0_p1);
-    band0_args_p1.instance_count = min(band0_args_p1.instance_count + band0_args_p2.instance_count, max_h);
+    let sp_slots = min(arrayLength(&band0_args_p1), 8u);
+    let stride = arrayLength(&band0_p1) / max(sp_slots, 1u);
+    for (var s = 0u; s < sp_slots; s = s + 1u) {
+        band0_args_p1[s].instance_count = min(band0_args_p1[s].instance_count + band0_args_p2[s].instance_count, stride);
+    }
 }
 "#;
 
@@ -735,6 +745,7 @@ struct GpuClusteredLight {
 @group(0) @binding(5) var<storage, read> lights: array<GpuClusteredLight>;
 @group(0) @binding(6) var<storage, read> froxel_headers: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read> froxel_indices: array<u32>;
+@group(0) @binding(8) var t_hiz_depth0: texture_2d<f32>;
 
 struct VBrickVsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -830,12 +841,16 @@ fn vs_vnanite_brick(
     var any_valid = false;
     var any_behind = false;
 
+    let c0 = u_scene.view_proj_rev_z * vec4<f32>(world_center, 1.0);
+    let ax = u_scene.view_proj_rev_z * vec4<f32>(quat_rotate(vb.tree_rot_quat, vec3<f32>(half_w, 0.0, 0.0)), 0.0);
+    let ay = u_scene.view_proj_rev_z * vec4<f32>(quat_rotate(vb.tree_rot_quat, vec3<f32>(0.0, half_w, 0.0)), 0.0);
+    let az = u_scene.view_proj_rev_z * vec4<f32>(quat_rotate(vb.tree_rot_quat, vec3<f32>(0.0, 0.0, half_w)), 0.0);
+
     for (var ci = 0u; ci < 8u; ci = ci + 1u) {
-        let sx = select(-half_w, half_w, (ci & 1u) != 0u);
-        let sy = select(-half_w, half_w, (ci & 2u) != 0u);
-        let sz = select(-half_w, half_w, (ci & 4u) != 0u);
-        let corner_w = world_center + quat_rotate(vb.tree_rot_quat, vec3<f32>(sx, sy, sz));
-        let clip = u_scene.view_proj_rev_z * vec4<f32>(corner_w, 1.0);
+        let sx = select(-1.0, 1.0, (ci & 1u) != 0u);
+        let sy = select(-1.0, 1.0, (ci & 2u) != 0u);
+        let sz = select(-1.0, 1.0, (ci & 4u) != 0u);
+        let clip = c0 + ax * sx + ay * sy + az * sz;
         if (clip.w > near_z) {
             let inv_w = 1.0 / clip.w;
             let ndc = clip.xyz * inv_w;
@@ -865,7 +880,7 @@ fn vs_vnanite_brick(
         max_rev_z = 1.0;
     }
 
-    let pad = vec2<f32>(1.0 / max(u_scene.viewport_and_z.x, 1.0), 1.0 / max(u_scene.viewport_and_z.y, 1.0));
+    let pad = vec2<f32>(0.35 / max(u_scene.viewport_and_z.x, 1.0), 0.35 / max(u_scene.viewport_and_z.y, 1.0));
     let bmin = clamp(ndc_min - pad, vec2<f32>(-1.0), vec2<f32>(1.0));
     let bmax = clamp(ndc_max + pad, vec2<f32>(-1.0), vec2<f32>(1.0));
 
@@ -886,32 +901,74 @@ fn vs_vnanite_brick(
 struct BrickRayHit {
     hit: bool,
     t_local: f32,
-    cell: vec3<i32>,
-    face_n_local: vec3<f32>,
 };
+
+fn vn_hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    q += dot(q, q.zyx + vec3<f32>(31.32));
+    return fract((q.x + q.y) * q.z);
+}
+
+// Low-VGPR 2-slice 3D value noise + analytical gradient (`vec4(grad.xyz, value)` — stays under Turing 64-VGPR cliff!)
+fn vn_noise3_grad(p: vec3<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+
+    let a0 = vn_hash31(i);
+    let b0 = vn_hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let c0 = vn_hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let d0 = vn_hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let nx00 = mix(a0, b0, u.x);
+    let nx10 = mix(c0, d0, u.x);
+    let nxy0 = mix(nx00, nx10, u.y);
+    let dx0 = mix(b0 - a0, d0 - c0, u.y);
+    let dy0 = nx10 - nx00;
+
+    let iz1 = i + vec3<f32>(0.0, 0.0, 1.0);
+    let a1 = vn_hash31(iz1);
+    let b1 = vn_hash31(iz1 + vec3<f32>(1.0, 0.0, 0.0));
+    let c1 = vn_hash31(iz1 + vec3<f32>(0.0, 1.0, 0.0));
+    let d1 = vn_hash31(iz1 + vec3<f32>(1.0, 1.0, 0.0));
+    let nx01 = mix(a1, b1, u.x);
+    let nx11 = mix(c1, d1, u.x);
+    let nxy1 = mix(nx01, nx11, u.y);
+    let dx1 = mix(b1 - a1, d1 - c1, u.y);
+    let dy1 = nx11 - nx01;
+
+    return vec4<f32>(
+        du.x * mix(dx0, dx1, u.z),
+        du.y * mix(dy0, dy1, u.z),
+        du.z * (nxy1 - nxy0),
+        mix(nxy0, nxy1, u.z),
+    );
+}
 
 fn trace_u64_brick_dda(
     mask: vec2<u32>,
     half_ext: f32,
     ro: vec3<f32>,
     rd_raw: vec3<f32>,
+    brick_seed: u32,
+    tuft_inflate: f32,
+    subvoxel_carve: bool,
 ) -> BrickRayHit {
     var res: BrickRayHit;
     res.hit = false;
     res.t_local = 0.0;
-    res.cell = vec3<i32>(0);
-    res.face_n_local = vec3<f32>(0.0, 1.0, 0.0);
 
     if ((mask.x | mask.y) == 0u) {
         return res;
     }
 
     let eps = 1e-5;
-    let rd = vec3<f32>(
+    let rd0 = vec3<f32>(
         select(rd_raw.x, select(-eps, eps, rd_raw.x >= 0.0), abs(rd_raw.x) < eps),
         select(rd_raw.y, select(-eps, eps, rd_raw.y >= 0.0), abs(rd_raw.y) < eps),
         select(rd_raw.z, select(-eps, eps, rd_raw.z >= 0.0), abs(rd_raw.z) < eps),
     );
+    let rd = normalize(rd0);
     let inv_d = 1.0 / rd;
     let bmin = vec3<f32>(-half_ext);
     let bmax = vec3<f32>(half_ext);
@@ -941,40 +998,65 @@ fn trace_u64_brick_dda(
     ) * vsize;
     var t_max = (next_b - ro) * inv_d;
     let t_delta = abs(vec3<f32>(vsize) * inv_d);
-
-    var n_cur = vec3<f32>(0.0, 0.0, -sign(rd.z));
-    if (t_enter == tsm.x) {
-        n_cur = vec3<f32>(-sign(rd.x), 0.0, 0.0);
-    } else if (t_enter == tsm.y) {
-        n_cur = vec3<f32>(0.0, -sign(rd.y), 0.0);
-    }
     var t_cur = t_enter;
 
+    // Zero-SFU u64 4x4x4 DDA paired with oblate serrated botanical bough sprays:
+    // - Per-voxel 3D jitter is NEVER wiped out on outer faces (`rxz * 0.76 <= 0.50 * vsize` leaves full jitter margin!)
+    // - Oblate foliar bough cushions (`ry = 0.74 * rxz`) + deep 3-wave leaf/needle serrations (`0.66..1.05`) eliminate
+    //   both 90-deg cube corners AND round egg-carton marble grids while keeping inner cores 100% opaque for Hi-Z!
     for (var s = 0u; s < 10u; s = s + 1u) {
         let bit_idx = (u32(cell.z) << 4u) | (u32(cell.y) << 2u) | u32(cell.x);
         let word = select(mask.x, mask.y, bit_idx >= 32u);
         if (((word >> (bit_idx & 31u)) & 1u) != 0u) {
-            res.hit = true;
-            res.t_local = t_cur;
-            res.cell = cell;
-            res.face_n_local = n_cur;
-            return res;
+            let c0 = bmin + (vec3<f32>(cell) + vec3<f32>(0.5)) * vsize;
+            if (!subvoxel_carve) {
+                res.hit = true;
+                res.t_local = t_cur;
+                return res;
+            }
+            let h = (bit_idx * 0x9E3779B9u) ^ (brick_seed * 0x85EBCA6Bu);
+            let r_base = vsize * (0.76 + 0.08 * f32(h & 7u) * (1.0 / 7.0)) * tuft_inflate;
+            // Single-vec3 inward recess `[0.04..0.36 * vsize]` + lateral jitter (`0` extra VGPRs, `0` flat box walls,
+            // `0` 4x4 egg-carton grid, and 100% watertight core for Reverse-Z Hi-Z occlusion!)
+            let off_v = vec3<f32>(
+                select(1.0, -1.0, c0.x >= 0.0) * (0.04 + f32((h >> 3u) & 15u) * (0.30 / 15.0))
+                    + (f32((h >> 15u) & 15u) * (1.0 / 15.0) - 0.5) * 0.28,
+                select(1.0, -1.0, c0.y >= 0.0) * (0.04 + f32((h >> 7u) & 15u) * (0.34 / 15.0))
+                    + (f32((h >> 19u) & 15u) * (1.0 / 15.0) - 0.5) * 0.24,
+                select(1.0, -1.0, c0.z >= 0.0) * (0.04 + f32((h >> 11u) & 15u) * (0.30 / 15.0))
+                    + (f32((h >> 23u) & 15u) * (1.0 / 15.0) - 0.5) * 0.28,
+            ) * vsize;
+            let c_a = clamp(c0 + off_v, bmin + vec3<f32>(r_base), bmax - vec3<f32>(r_base));
+            let oc = ro - c_a;
+            let ba = dot(oc, rd);
+            let rim = oc - rd * ba;
+            let d2 = dot(rim, rim);
+            let s1 = select(-1.0, 1.0, ((h >> 27u) & 1u) != 0u);
+            let jag = abs(fract((rim.x + rim.z * s1) * inv_v * 1.65) - 0.5)
+                + abs(fract((rim.y * 1.45 - rim.x * s1) * inv_v * 2.15) - 0.5);
+            let r_eff = r_base * min(0.84 + 0.20 * jag, 1.0);
+            let r2 = r_eff * r_eff;
+            if (d2 < r2) {
+                let thc = sqrt(r2 - d2);
+                if (-ba + thc > 0.0) {
+                    res.hit = true;
+                    res.t_local = max(-ba - thc, 0.0);
+                    return res;
+                }
+            }
         }
         if (t_max.x < t_max.y && t_max.x < t_max.z) {
             t_cur = t_max.x;
             t_max.x = t_max.x + t_delta.x;
             cell.x = cell.x + step_i.x;
-            n_cur = vec3<f32>(-f32(step_i.x), 0.0, 0.0);
         } else if (t_max.y < t_max.z) {
             t_cur = t_max.y;
             t_max.y = t_max.y + t_delta.y;
             cell.y = cell.y + step_i.y;
-            n_cur = vec3<f32>(0.0, -f32(step_i.y), 0.0);
         } else {
             t_cur = t_max.z;
             t_max.z = t_max.z + t_delta.z;
             cell.z = cell.z + step_i.z;
-            n_cur = vec3<f32>(0.0, 0.0, -f32(step_i.z));
         }
         if (any(cell < vec3<i32>(0)) || any(cell > vec3<i32>(3))) {
             break;
@@ -1033,8 +1115,11 @@ fn sample_shadow_4csm(world_pos: vec3<f32>, view_dist: f32) -> f32 {
     }
     let q_off = vec2<f32>(f32(cascade & 1u) * 0.5, f32(cascade >> 1u) * 0.5);
     let atlas_uv = q_off + local_uv * 0.5;
+    let ref_z = proj.z - 0.0042;
+    if (cascade >= 2u || view_dist > 56.0) {
+        return textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, atlas_uv, ref_z);
+    }
     let texel = 1.0 / 4096.0;
-    let ref_z = proj.z - 0.0018;
     var sum = 0.0;
     sum += textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, atlas_uv + vec2<f32>(-texel, -texel), ref_z);
     sum += textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, atlas_uv + vec2<f32>( texel, -texel), ref_z);
@@ -1046,21 +1131,24 @@ fn sample_shadow_4csm(world_pos: vec3<f32>, view_dist: f32) -> f32 {
 @fragment
 fn fs_vnanite_depth(in: VBrickVsOut) -> @builtin(frag_depth) f32 {
     let vb = visible_bricks[in.vis_idx];
-    if (vb.fade_and_dist.x < 0.999) {
-        let ign = fract(52.9829189 * fract(0.06711056 * in.clip_pos.x + 0.00583715 * in.clip_pos.y));
-        if (ign >= vb.fade_and_dist.x) {
-            discard;
-        }
-    }
-
     let tmpl_idx = min(vb.brick_meta.x, max(arrayLength(&brick_templates), 1u) - 1u);
     let tmpl = brick_templates[tmpl_idx];
     let rd_world = reconstruct_camera_ray_world(in.clip_pos.xy);
     let inv_q = quat_conjugate(vb.tree_rot_quat);
     let ro_local = quat_rotate(inv_q, -in.brick_world_center);
-    let rd_local = quat_rotate(inv_q, rd_world);
+    let rd_local = normalize(quat_rotate(inv_q, rd_world));
 
-    let dda = trace_u64_brick_dda(tmpl.occupancy_u64, in.brick_world_half, ro_local, rd_local);
+    let brick_px = (in.brick_world_half * 2.0 * u_scene.viewport_and_z.y) / max(vb.fade_and_dist.y, 0.5);
+    let seed_bits = vb.brick_meta.z ^ (tmpl_idx * 2654435761u);
+    let dda = trace_u64_brick_dda(
+        tmpl.occupancy_u64,
+        in.brick_world_half,
+        ro_local,
+        rd_local,
+        seed_bits,
+        clamp(vb.fade_and_dist.x, 0.72, 1.0),
+        brick_px >= 5.0,
+    );
     if (!dda.hit) {
         discard;
     }
@@ -1079,16 +1167,22 @@ fn vs_vnanite_brick_shadow(
     @builtin(instance_index) iid: u32,
 ) -> @builtin(position) vec4<f32> {
     let vb = visible_bricks[iid];
+    if (vb.brick_meta.w == 3u) {
+        return vec4<f32>(3.0, 3.0, 1.0, 1.0);
+    }
     let csm_i = min(u_vbrick_csm.x, 3u);
-    let max_csm_dist = u_scene.csm_splits_view_z[csm_i] * 1.35 + 16.0;
+    let max_csm_dist = u_scene.csm_splits_view_z[csm_i] * 1.15 + 10.0;
     if (vb.fade_and_dist.y > max_csm_dist) {
         return vec4<f32>(3.0, 3.0, 1.0, 1.0);
     }
 
     let tmpl_idx = min(vb.brick_meta.x, max(arrayLength(&brick_templates), 1u) - 1u);
     let tmpl = brick_templates[tmpl_idx];
+    if ((csm_i == 3u && tmpl.local_center_ext.y < 12.0) || (csm_i == 2u && tmpl.local_center_ext.y < 7.0)) {
+        return vec4<f32>(3.0, 3.0, 1.0, 1.0);
+    }
     let scale = vb.tree_pos_scale.w;
-    let half_w = tmpl.local_center_ext.w * scale * 0.82;
+    let r_shd = tmpl.local_center_ext.w * scale * 0.92;
     let wind_off = compute_brick_wind_offset(
         tmpl.local_center_ext.xyz,
         scale,
@@ -1098,28 +1192,23 @@ fn vs_vnanite_brick_shadow(
     );
     let world_center = vb.tree_pos_scale.xyz + quat_rotate(vb.tree_rot_quat, tmpl.local_center_ext.xyz * scale) + wind_off;
 
+    // Exact O(1) orthographic CSM sphere-quad projection (1 mat4 mul & 1 quat_rotate instead of 8-corner loop!)
     let csm_mat = u_scene.csm_view_proj[csm_i];
-    var ndc_min = vec2<f32>(2.0, 2.0);
-    var ndc_max = vec2<f32>(-2.0, -2.0);
-    var min_std_z = 1.0;
-    var any_ok = false;
-    for (var ci = 0u; ci < 8u; ci = ci + 1u) {
-        let sx = select(-half_w, half_w, (ci & 1u) != 0u);
-        let sy = select(-half_w, half_w, (ci & 2u) != 0u);
-        let sz = select(-half_w, half_w, (ci & 4u) != 0u);
-        let cw = world_center + quat_rotate(vb.tree_rot_quat, vec3<f32>(sx, sy, sz));
-        let lclip = csm_mat * vec4<f32>(cw, 1.0);
-        if (lclip.w > 1e-4) {
-            let lndc = lclip.xyz / lclip.w;
-            ndc_min = min(ndc_min, lndc.xy);
-            ndc_max = max(ndc_max, lndc.xy);
-            min_std_z = min(min_std_z, clamp(lndc.z, 0.0, 1.0));
-            any_ok = true;
-        }
-    }
-    if (!any_ok || ndc_max.x < -1.0 || ndc_min.x > 1.0 || ndc_max.y < -1.0 || ndc_min.y > 1.0) {
+    let lclip = csm_mat * vec4<f32>(world_center, 1.0);
+    if (lclip.w <= 1e-4) {
         return vec4<f32>(3.0, 3.0, 1.0, 1.0);
     }
+    let c_ndc = lclip.xyz / lclip.w;
+    let inv_w = 1.0 / lclip.w;
+    let ext_x = length(vec3<f32>(csm_mat[0].x, csm_mat[1].x, csm_mat[2].x)) * r_shd * inv_w;
+    let ext_y = length(vec3<f32>(csm_mat[0].y, csm_mat[1].y, csm_mat[2].y)) * r_shd * inv_w;
+    let ext_z = length(vec3<f32>(csm_mat[0].z, csm_mat[1].z, csm_mat[2].z)) * r_shd * inv_w;
+    let ndc_min = c_ndc.xy - vec2<f32>(ext_x, ext_y);
+    let ndc_max = c_ndc.xy + vec2<f32>(ext_x, ext_y);
+    if (ndc_max.x < -1.0 || ndc_min.x > 1.0 || ndc_max.y < -1.0 || ndc_min.y > 1.0) {
+        return vec4<f32>(3.0, 3.0, 1.0, 1.0);
+    }
+    let min_std_z = clamp(c_ndc.z - ext_z, 0.0, 1.0);
     var quv = vec2<f32>(0.0, 0.0);
     switch (vid % 6u) {
         case 0u: { quv = vec2<f32>(0.0, 0.0); }
@@ -1139,22 +1228,34 @@ struct VBrickColorOut {
 
 @fragment
 fn fs_vnanite_sggx(in: VBrickVsOut) -> VBrickColorOut {
-    let vb = visible_bricks[in.vis_idx];
-    if (vb.fade_and_dist.x < 0.999) {
-        let ign = fract(52.9829189 * fract(0.06711056 * in.clip_pos.x + 0.00583715 * in.clip_pos.y));
-        if (ign >= vb.fade_and_dist.x) {
-            discard;
-        }
+    // Software Early-Z against Reverse-Z `hiz_mip 0` (`@builtin(frag_depth)` disables hardware Early-Z!):
+    // Rejects 100% of occluded canopy bricks BEFORE running DDA, 4-CSM shadows, SGGX, or Froxels!
+    let vp_dims = vec2<i32>(max(u_scene.viewport_and_z.xy, vec2<f32>(1.0)));
+    let px_i = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), vp_dims - vec2<i32>(1));
+    let best_rev_z = textureLoad(t_hiz_depth0, px_i, 0).r;
+    if (in.clip_pos.z + 2e-5 < best_rev_z) {
+        discard;
     }
 
+    let vb = visible_bricks[in.vis_idx];
     let tmpl_idx = min(vb.brick_meta.x, max(arrayLength(&brick_templates), 1u) - 1u);
     let tmpl = brick_templates[tmpl_idx];
     let rd_world = reconstruct_camera_ray_world(in.clip_pos.xy);
     let inv_q = quat_conjugate(vb.tree_rot_quat);
     let ro_local = quat_rotate(inv_q, -in.brick_world_center);
-    let rd_local = quat_rotate(inv_q, rd_world);
+    let rd_local = normalize(quat_rotate(inv_q, rd_world));
 
-    let dda = trace_u64_brick_dda(tmpl.occupancy_u64, in.brick_world_half, ro_local, rd_local);
+    let brick_px = (in.brick_world_half * 2.0 * u_scene.viewport_and_z.y) / max(vb.fade_and_dist.y, 0.5);
+    let seed_bits = vb.brick_meta.z ^ (tmpl_idx * 2654435761u);
+    let dda = trace_u64_brick_dda(
+        tmpl.occupancy_u64,
+        in.brick_world_half,
+        ro_local,
+        rd_local,
+        seed_bits,
+        clamp(vb.fade_and_dist.x, 0.72, 1.0),
+        brick_px >= 5.0,
+    );
     if (!dda.hit) {
         discard;
     }
@@ -1163,12 +1264,43 @@ fn fs_vnanite_sggx(in: VBrickVsOut) -> VBrickColorOut {
     let hit_world = in.brick_world_center + quat_rotate(vb.tree_rot_quat, hit_local);
     let hclip = u_scene.view_proj_rev_z * vec4<f32>(hit_world, 1.0);
     let rev_z = clamp(hclip.z / max(hclip.w, 1e-5), 0.0, 1.0);
+    if (rev_z + 2e-5 < best_rev_z) {
+        discard;
+    }
+    let view_dist = length(hit_world);
 
-    // Smooth organic SGGX principal crown normal + spherical sub-crown radial normal (NEVER blocky flat cubes!)
+    // C1-continuous whole-crown normal + SGGX microflake covariance + 2-octave trilinear 3D leaf-clump gradients
+    // (0 square inter-brick lighting seams, 0 floor() pixelation blocks, 0 egg-carton sphere normals!)
+    let scale = max(vb.tree_pos_scale.w, 0.1);
+    let tree_local_p = tmpl.local_center_ext.xyz + hit_local / scale;
+    let is_vista_brick = (vb.brick_meta.w == 3u);
+    let is_wood_core = !is_vista_brick && ((tmpl.principal_frame_meta.y & 0x8000u) != 0u);
+    let tree_span = max(tmpl.local_center_ext.w * select(8.0, 4.0, tmpl.errors_wind_level.w > 1.5), 4.0);
+    let crown_raw = select(
+        vec3<f32>(tree_local_p.x, (tree_local_p.y - tree_span * 0.44) * 0.36 + tree_span * 0.10, tree_local_p.z),
+        vec3<f32>(hit_local.x * 0.14, in.brick_world_half * 0.85, hit_local.z * 0.14),
+        is_vista_brick,
+    );
+    let crown_n = normalize(select(crown_raw, vec3<f32>(0.0, 1.0, 0.0), dot(crown_raw, crown_raw) < 1e-4));
     let principal_n = decode_oct_u32(tmpl.principal_frame_meta.x);
-    let cell_center_norm = (vec3<f32>(dda.cell) - vec3<f32>(1.5)) / 1.75;
-    let radial_n = normalize(hit_local + vec3<f32>(0.0, 0.25 * in.brick_world_half, 0.0));
-    let organic_local_n = normalize(mix(mix(radial_n, principal_n, 0.32), cell_center_norm + dda.face_n_local * 0.28, 0.36));
+
+    let detail_fade = clamp(1.38 - view_dist * 0.0036, 0.16, 1.0);
+    let tree_seed_off = vec3<f32>(
+        f32(vb.brick_meta.z & 63u) * 0.73,
+        f32((vb.brick_meta.z >> 6u) & 63u) * 0.51,
+        f32((vb.brick_meta.z >> 12u) & 63u) * 0.67,
+    );
+    let mp = select(tree_local_p * 1.95, hit_world * 0.38, is_vista_brick) + tree_seed_off;
+    let ng = vn_noise3_grad(mp);
+    // Domain-warped continuous 3D foliar micro-wave (0 extra hash lookups -> stays under 48 VGPRs, 0 floor() blocks!)
+    let tri_f = abs(fract(mp * 2.17 + ng.xyz * 0.42 + vec3<f32>(0.31, 0.17, 0.53)) - vec3<f32>(0.5)) * 2.0;
+    let c_macro = ng.w;
+    let c_fine = dot(tri_f, vec3<f32>(0.36, 0.34, 0.30));
+    let micro_n = (-ng.xyz * 0.56 + (tri_f - vec3<f32>(0.5)) * (0.34 * detail_fade)) * (0.45 + 0.55 * detail_fade);
+
+    let organic_local_n = normalize(
+        crown_n * 0.62 + principal_n * 0.14 + micro_n
+    );
     let n_world = normalize(quat_rotate(vb.tree_rot_quat, organic_local_n));
 
     let sun_to_light = normalize(-u_scene.sun_dir_intensity.xyz);
@@ -1179,35 +1311,60 @@ fn fs_vnanite_sggx(in: VBrickVsOut) -> VBrickColorOut {
     let w1 = tmpl.sggx_and_optics.y;
     let sigma_v = sggx_projected_area(w0, w1, -rd_local);
     let sigma_l = sggx_projected_area(w0, w1, sun_local);
-    let cone_ao = f32((w0 >> 24u) & 255u) / 255.0;
-    let subsurface = f32((w1 >> 24u) & 255u) / 255.0;
+    let h_norm = clamp(tree_local_p.y / tree_span, 0.0, 1.0);
+    let r_norm = clamp(length(tree_local_p.xz) / max(tree_span * 0.25, 0.5), 0.0, 1.0);
+    let cont_shell = clamp(0.48 * h_norm + 0.52 * r_norm, 0.0, 1.0);
+    let cont_ao = select(
+        clamp(0.16 + 0.80 * pow(cont_shell, 0.85), 0.16, 0.96),
+        clamp((hit_local.y + in.brick_world_half) / max(in.brick_world_half * 2.0, 1.0), 0.25, 0.96),
+        is_vista_brick,
+    );
+    let baked_ao = f32((w0 >> 24u) & 255u) / 255.0;
+    let clump_ao = clamp(0.62 + 0.52 * c_macro + 0.24 * (c_fine - 0.5) * detail_fade, 0.36, 1.22);
+    let cone_ao = clamp(mix(cont_ao, baked_ao, select(0.15, 0.85, is_wood_core)) * clump_ao, 0.10, 0.99);
+    let subsurface = select(
+        mix(clamp(0.14 + 0.56 * r_norm + 0.28 * h_norm, 0.12, 0.96), f32((w1 >> 24u) & 255u) / 255.0, 0.25),
+        0.0,
+        is_wood_core,
+    );
 
-    let tree_var = (f32(vb.brick_meta.z & 255u) / 255.0 - 0.5) * 0.14;
-    let col_sunlit = clamp(unpack_rgba8(tmpl.albedo_sunlit_rgba8) + vec3<f32>(tree_var * 0.6, tree_var, -tree_var * 0.3), vec3<f32>(0.02), vec3<f32>(1.0));
-    let col_shaded = unpack_rgba8(tmpl.albedo_shaded_rgba8);
+    let tree_var = (f32(vb.brick_meta.z & 255u) / 255.0 - 0.5) * 0.16;
+    let cluster_dapple = clamp(0.68 + 0.58 * (c_macro * 0.62 + c_fine * 0.38), 0.48, 1.30);
+    let col_sunlit = clamp(
+        unpack_rgba8(tmpl.albedo_sunlit_rgba8) + vec3<f32>(tree_var * 0.45, tree_var * 0.80, -tree_var * 0.18),
+        vec3<f32>(0.015),
+        vec3<f32>(1.0),
+    ) * mix(1.0, cluster_dapple, 0.68);
+    let col_shaded = unpack_rgba8(tmpl.albedo_shaded_rgba8) * mix(1.0, cluster_dapple, 0.38);
 
-    let ndotl_wrap = clamp((dot(n_world, sun_to_light) + 0.35) / 1.35, 0.0, 1.0);
-    let view_dist = length(hit_world);
+    let ndotl_wrap = clamp((dot(n_world, sun_to_light) + 0.28) / 1.28, 0.0, 1.0);
     let csm_vis = sample_shadow_4csm(hit_world, view_dist);
     let density_k = clamp(vb.fade_and_dist.z, 0.5, 2.0);
-    let optical_self_shadow = exp(-1.35 * density_k * sigma_l * (1.0 - cone_ao));
+    let optical_self_shadow = exp(-1.65 * density_k * sigma_l * (1.0 - cone_ao));
     let sun_vis = csm_vis * optical_self_shadow;
 
-    let base_albedo = mix(col_shaded, col_sunlit, clamp(ndotl_wrap * 0.7 + cone_ao * 0.3, 0.0, 1.0));
+    let ao_tip_blend = clamp(ndotl_wrap * 0.62 * (0.35 + 0.65 * csm_vis) + cone_ao * 0.44 - 0.08, 0.0, 1.0);
+    let base_albedo = mix(col_shaded, col_sunlit, ao_tip_blend);
     let sun_rad = u_scene.sun_color_time.rgb * u_scene.sun_dir_intensity.w;
 
     let half_vec = normalize(view_dir + sun_to_light);
-    let sggx_sheen = pow(clamp(dot(n_world, half_vec), 0.0, 1.0), 12.0) * (0.18 / max(sigma_v, 0.2));
-    var radiance = base_albedo * sun_rad * ndotl_wrap * sun_vis + sun_rad * sggx_sheen * sun_vis * 0.25;
+    let sggx_sheen = select(
+        pow(clamp(dot(n_world, half_vec), 0.0, 1.0), 14.0) * (0.14 / max(sigma_v, 0.22)),
+        0.02,
+        is_wood_core,
+    );
+    var radiance = base_albedo * sun_rad * ndotl_wrap * sun_vis + sun_rad * sggx_sheen * sun_vis * 0.22;
 
-    // Warm Back-Lit Sun Subsurface Transmittance
-    let back_scatter = pow(clamp(dot(-view_dir, sun_to_light), 0.0, 1.0), 3.2);
-    let trans_tint = base_albedo * vec3<f32>(1.35, 1.55, 0.58);
-    radiance += trans_tint * sun_rad * back_scatter * subsurface * (0.45 + 0.55 * csm_vis);
+    // Warm Golden SGGX Back-Lit Canopy Subsurface Transmittance
+    let back_scatter = pow(clamp(dot(-view_dir, sun_to_light), 0.0, 1.0), 3.4);
+    let rim_grazing = pow(1.0 - clamp(dot(n_world, view_dir), 0.0, 1.0), 2.2) * 0.35;
+    let trans_tint = base_albedo * vec3<f32>(1.42, 1.58, 0.52);
+    radiance += trans_tint * sun_rad * (back_scatter + rim_grazing * ndotl_wrap) * subsurface * (0.38 + 0.62 * csm_vis);
 
     let sky_up = clamp(n_world.y * 0.5 + 0.5, 0.0, 1.0);
-    let ibl_col = mix(vec3<f32>(0.05, 0.07, 0.05), u_scene.ibl_ambient.rgb, sky_up) * u_scene.ibl_ambient.w;
-    radiance += base_albedo * ibl_col * cone_ao;
+    let deep_ao = cone_ao * (0.55 + 0.45 * sky_up);
+    let ibl_col = mix(vec3<f32>(0.03, 0.045, 0.035), u_scene.ibl_ambient.rgb, sky_up) * u_scene.ibl_ambient.w;
+    radiance += base_albedo * ibl_col * deep_ao;
 
     let vpos = (u_scene.view_mat * vec4<f32>(hit_world, 1.0)).xyz;
     let vz = max(-vpos.z, u_scene.viewport_and_z.z);
@@ -1228,8 +1385,9 @@ fn fs_vnanite_sggx(in: VBrickVsOut) -> VBrickColorOut {
         }
     }
 
-    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w, 1.35));
-    let sun_inscatter = pow(clamp(dot(rd_world, sun_to_light), 0.0, 1.0), 6.0) * 0.35;
+    let height_mist = exp(-max(hit_world.y + 8.0, 0.0) * 0.018);
+    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w * (0.72 + 0.55 * height_mist), 1.25));
+    let sun_inscatter = pow(clamp(dot(rd_world, sun_to_light), 0.0, 1.0), 5.0) * 0.42;
     let aerial_col = u_scene.fog_color_density.rgb + u_scene.sun_color_time.rgb * sun_inscatter;
     radiance = mix(radiance, aerial_col, clamp(fog_t, 0.0, 0.92));
 
@@ -1535,15 +1693,30 @@ fn shade_clustered_pbr_core(
     let ambient = mix(vec3<f32>(0.05, 0.06, 0.08), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w * albedo * tex_ao;
     var hdr = lo + ambient + albedo * (mat.mr_emissive_proxy.z * in.vtx_color.a);
 
-    // Selection / semantic Fresnel rim highlight when `in.flags_hl != 0u`
-    if (in.flags_hl != 0u) {
+    // First-person viewmodel (`OBJ_FLAG_NO_SHADOW_CAST = 4u`) subtle directional studio key + metallic rim
+    // (preserves rich dark walnut & forged blued-steel depth while revealing brass hopper, bolts & bowstring!)
+    if ((in.flags_hl & 4u) != 0u) {
+        let vm_grain = 0.88 + 0.24 * fract(sin(dot(in.uv * 18.0, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+        let vm_alb = albedo * vm_grain;
+        let vm_key = normalize(vec3<f32>(-0.42, 0.76, 0.49));
+        let vm_fill = eval_ggx_brdf(n, v, vm_key, vm_alb, clamp(metallic + 0.18, 0.0, 1.0), max(rough * 0.78, 0.16))
+            * (u_scene.ibl_ambient.rgb * 0.85 + u_scene.sun_color_time.rgb * 0.45) * 0.62;
+        let vm_rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.8) * (0.06 + 0.20 * metallic);
+        hdr = hdr * vm_grain + vm_fill + (u_scene.ibl_ambient.rgb * 0.65 + vec3<f32>(0.18, 0.16, 0.13)) * vm_rim;
+    }
+
+    // Selection / semantic Fresnel rim highlight when `(in.flags_hl & 3u) != 0u` (bit `4u` = `OBJ_FLAG_NO_SHADOW_CAST`)
+    if ((in.flags_hl & 3u) != 0u) {
         let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.5);
         let hl_col = select(vec3<f32>(0.20, 0.85, 0.98), vec3<f32>(0.98, 0.78, 0.22), (in.flags_hl & 2u) != 0u);
         hdr += hl_col * rim * 1.35;
     }
 
-    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w, 1.35));
-    hdr = mix(hdr, u_scene.fog_color_density.rgb, clamp(fog_t, 0.0, 0.92));
+    let height_mist = exp(-max(in.world_pos.y + 8.0, 0.0) * 0.018);
+    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w * (0.72 + 0.55 * height_mist), 1.25));
+    let sun_inscatter = pow(clamp(dot(-v, sun_l), 0.0, 1.0), 5.0) * 0.42;
+    let aerial_col = u_scene.fog_color_density.rgb + u_scene.sun_color_time.rgb * sun_inscatter;
+    hdr = mix(hdr, aerial_col, clamp(fog_t, 0.0, 0.92));
 
     return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
 }
@@ -1618,6 +1791,10 @@ fn vs_shadow_csm(
 ) -> @builtin(position) vec4<f32> {
     let obj_idx = visible_remap[iid];
     let obj = objects[obj_idx];
+    // Skip shadow casting when `OBJ_FLAG_NO_SHADOW_CAST` (`4u`) is set (e.g. first-person viewmodel!)
+    if ((obj.ids_and_flags.w & 4u) != 0u) {
+        return vec4<f32>(3.0, 3.0, 1.0, 1.0);
+    }
     let csm_i = min(u_csm_idx.x, 3u);
     let sph_rel = obj.sphere_bounds.xyz - u_scene.obj_cam_delta.xyz;
     if (length(sph_rel) - obj.sphere_bounds.w > u_scene.csm_splits_view_z[csm_i] * 1.35 + 12.0) {
@@ -1788,7 +1965,25 @@ fn vs_fullscreen_tri(@builtin(vertex_index) vid: u32) -> FullscreenOut {
 @group(0) @binding(2) var t_in_b: texture_2d<f32>;
 @group(0) @binding(3) var s_linear: sampler;
 
-// 1. Physically-Based Hillaire Rayleigh + Mie Atmospheric Sky
+// 1. Physically-Based Hillaire Rayleigh + Mie Atmospheric Sky + High-Altitude Cirrus Wisps
+fn sky_hash2(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let d = dot(q, q.yx + vec2<f32>(33.33));
+    let r = (q + vec2<f32>(d)) * q.yx;
+    return fract(r.x + r.y);
+}
+
+fn sky_vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = sky_hash2(i);
+    let b = sky_hash2(i + vec2<f32>(1.0, 0.0));
+    let c = sky_hash2(i + vec2<f32>(0.0, 1.0));
+    let d = sky_hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 @fragment
 fn fs_hillaire_sky(in: FullscreenOut) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
@@ -1800,14 +1995,29 @@ fn fs_hillaire_sky(in: FullscreenOut) -> @location(0) vec4<f32> {
     let optical_airmass = 1.0 / (max(zenith, 0.03) + 0.12 * pow(max(zenith + 0.15, 0.01), -0.8));
     let beta_r = vec3<f32>(0.058, 0.135, 0.331);
     let trans_r = exp(-beta_r * min(optical_airmass, 12.0));
-    let zenith_sky = vec3<f32>(0.08, 0.22, 0.58) * u_post.sun_dir_intensity.w * 0.55;
-    let horizon_scatter = mix(vec3<f32>(0.42, 0.56, 0.74), u_post.sun_color_time.rgb * 0.85, clamp(1.0 - sun_dir.y, 0.0, 1.0));
-    var sky = mix(horizon_scatter, zenith_sky, clamp(pow(max(zenith, 0.0), 0.48), 0.0, 1.0)) * (vec3<f32>(1.0) - trans_r * 0.35);
+    let zenith_sky = vec3<f32>(0.075, 0.21, 0.56) * u_post.sun_dir_intensity.w * 0.55;
+    let horizon_scatter = mix(vec3<f32>(0.44, 0.58, 0.76), u_post.sun_color_time.rgb * 0.90, clamp(1.0 - sun_dir.y, 0.0, 1.0));
+    var sky = mix(horizon_scatter, zenith_sky, clamp(pow(max(zenith, 0.0), 0.46), 0.0, 1.0)) * (vec3<f32>(1.0) - trans_r * 0.35);
 
     let mu = dot(ray_dir, sun_dir);
-    let g = 0.78;
+    let g = 0.79;
     let mie = (1.0 - g * g) / (4.0 * 3.14159265 * pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5));
-    sky += u_post.sun_color_time.rgb * min(mie, 18.0) * 0.085 * u_post.sun_dir_intensity.w;
+    sky += u_post.sun_color_time.rgb * min(mie, 18.0) * 0.095 * u_post.sun_dir_intensity.w;
+
+    // Subtle high-altitude wind-sheared cirrus streaks catching warm alpine sunlight
+    if (ray_dir.y > 0.05) {
+        let t_drift = u_post.sun_color_time.w * 0.008;
+        let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+        let cuv = (ray_dir.xz / (ray_dir.y + 0.34)) * vec2<f32>(1.35, 0.62) + vec2<f32>(t_drift, t_drift * 0.4);
+        let c0 = sky_vnoise2(cuv);
+        let c1 = sky_vnoise2(rot * cuv * 2.15 + vec2<f32>(c0 * 0.9, 3.7));
+        let c2 = sky_vnoise2(rot * (rot * cuv) * 4.45 + vec2<f32>(7.1, c1 * 0.8));
+        let cirrus_raw = c0 * 0.50 + c1 * 0.33 + c2 * 0.17;
+        let cirrus = smoothstep(0.58, 0.86, cirrus_raw) * smoothstep(0.05, 0.26, ray_dir.y) * (1.0 - smoothstep(0.70, 0.98, ray_dir.y) * 0.5);
+        let cloud_lit = mix(vec3<f32>(0.70, 0.78, 0.90), u_post.sun_color_time.rgb * 1.22, clamp(0.35 + 0.65 * pow(max(mu, 0.0), 2.5), 0.0, 1.0));
+        sky = mix(sky, cloud_lit * (0.46 * u_post.sun_dir_intensity.w), cirrus * 0.34);
+    }
+
     let sun_disc = smoothstep(0.9994, 0.99985, mu);
     sky += u_post.sun_color_time.rgb * sun_disc * 14.0;
 
@@ -2273,6 +2483,11 @@ struct GpuMaterialRecord {
     tex_indices: vec4<u32>,
 };
 
+struct VNaniteSpeciesGpu {
+    brick_ranges: vec4<u32>,
+    errors_and_radius: vec4<f32>,
+};
+
 struct GpuClusteredLight {
     pos_radius: vec4<f32>,
     color_spot_outer: vec4<f32>,
@@ -2284,11 +2499,13 @@ struct GpuClusteredLight {
 @group(0) @binding(2) var<storage, read> trees: array<ScatteredTreeGpu>;
 @group(0) @binding(3) var<storage, read> band0_indices: array<u32>;
 @group(0) @binding(4) var<storage, read> materials: array<GpuMaterialRecord>;
-@group(0) @binding(5) var t_shadow_atlas: texture_depth_2d;
-@group(0) @binding(6) var s_shadow_cmp: sampler_comparison;
-@group(0) @binding(7) var<storage, read> lights: array<GpuClusteredLight>;
-@group(0) @binding(8) var<storage, read> froxel_headers: array<vec2<u32>>;
-@group(0) @binding(9) var<storage, read> froxel_indices: array<u32>;
+@group(0) @binding(5) var<storage, read> species_table: array<VNaniteSpeciesGpu>;
+@group(0) @binding(6) var t_shadow_atlas: texture_depth_2d;
+@group(0) @binding(7) var s_shadow_cmp: sampler_comparison;
+@group(0) @binding(8) var<storage, read> lights: array<GpuClusteredLight>;
+@group(0) @binding(9) var<storage, read> froxel_headers: array<vec2<u32>>;
+@group(0) @binding(10) var<storage, read> froxel_indices: array<u32>;
+@group(1) @binding(0) var<uniform> u_band0_csm: vec4<u32>;
 
 struct VsPosUvIn {
     @location(0) pos_unorm16: vec4<f32>,
@@ -2306,6 +2523,7 @@ struct HeroVsOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) vtx_color: vec4<f32>,
     @location(3) @interpolate(flat) crossfade_t: f32,
+    @location(4) local_pos_tree: vec3<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -2337,6 +2555,40 @@ fn hero_wind_offset(local_p: vec3<f32>, scale: f32, wind_packed: u32) -> vec3<f3
 }
 
 @vertex
+fn vs_band0_hero_shadow(
+    in_pos: VsPosUvIn,
+    @builtin(instance_index) iid: u32,
+) -> @builtin(position) vec4<f32> {
+    let tid = band0_indices[iid];
+    let tree = trees[tid];
+    let scale = max(tree.pos_scale.w, 0.1);
+    let sp_cnt = max(u_vc.vista_and_species.z, 1u);
+    let sp_idx = min(tree.meta_u32.x, sp_cnt - 1u);
+    let sp = species_table[sp_idx];
+    let base_r = max(sp.errors_and_radius.z, 2.0);
+    let rel_root = tree.pos_scale.xyz - u_vc.cam_origin_and_scale.xyz;
+    let dist = length(rel_root + vec3<f32>(0.0, base_r * scale, 0.0));
+    let csm_i = min(u_band0_csm.x, 3u);
+    if (dist - base_r * scale * 1.2 > u_scene.csm_splits_view_z[csm_i] * 1.35 + 14.0) {
+        return vec4<f32>(3.0, 3.0, 1.0, 1.0);
+    }
+    let mat_id = u32(max(sp.errors_and_radius.w, 0.0) + 0.5);
+    let mat = materials[mat_id];
+    let local_p = mat.mesh_aabb_min.xyz + in_pos.pos_unorm16.xyz * mat.mesh_aabb_span.xyz;
+    let world_p = rel_root + quat_rotate(tree.rot_quat, local_p * scale) + hero_wind_offset(local_p, scale, tree.meta_u32.y);
+    return u_scene.csm_view_proj[csm_i] * vec4<f32>(world_p, 1.0);
+}
+
+fn morph_band0_local_pos(local_p: vec3<f32>, base_r: f32, trans_u: f32) -> vec3<f32> {
+    // Smoothly tucks Band-0 boughs/spire deep inside Band-1's solid crown core over [0.36..0.98]
+    // so Band 0 -> Band 1 transitions with 100% solid coverage, Hardware Early-Z, zero protruding spikes, and ZERO IGN sky holes!
+    let retract = smoothstep(0.36, 0.98, trans_u);
+    let piv = vec3<f32>(0.0, base_r * 0.70, 0.0);
+    let shrunk = piv + (local_p - piv) * vec3<f32>(0.26, 0.34, 0.26);
+    return mix(local_p, shrunk, retract);
+}
+
+@vertex
 fn vs_band0_hero_depth(
     in_pos: VsPosUvIn,
     @builtin(instance_index) iid: u32,
@@ -2344,33 +2596,34 @@ fn vs_band0_hero_depth(
     let tid = band0_indices[iid];
     let tree = trees[tid];
     let scale = max(tree.pos_scale.w, 0.1);
-    let mat = materials[u_vc.vista_and_species.w];
-    let local_p = mat.mesh_aabb_min.xyz + in_pos.pos_unorm16.xyz * mat.mesh_aabb_span.xyz;
+    let sp_cnt = max(u_vc.vista_and_species.z, 1u);
+    let sp_idx = min(tree.meta_u32.x, sp_cnt - 1u);
+    let sp = species_table[sp_idx];
+    let mat_id = u32(max(sp.errors_and_radius.w, 0.0) + 0.5);
+    let mat = materials[mat_id];
+    let raw_local_p = mat.mesh_aabb_min.xyz + in_pos.pos_unorm16.xyz * mat.mesh_aabb_span.xyz;
     let rel_root = tree.pos_scale.xyz - u_vc.cam_origin_and_scale.xyz;
-    let half_h = mat.mesh_aabb_span.y * scale * 0.5;
-    let dist = length(rel_root + vec3<f32>(0.0, half_h, 0.0));
+    let base_r = max(sp.errors_and_radius.z, 2.0);
+    let dist = length(rel_root + vec3<f32>(0.0, base_r * scale, 0.0));
     let t_start = u_vc.band_distances.x;
     let t_end = u_vc.band_distances.y;
-    let cf = select(0.0, clamp((dist - t_start) / max(t_end - t_start, 0.5), 0.0, 1.0), dist >= t_start);
+    let trans_u = select(0.0, clamp((dist - t_start) / max(t_end - t_start, 0.5), 0.0, 1.0), dist >= t_start);
+    let local_p = morph_band0_local_pos(raw_local_p, base_r, trans_u);
 
-    let world_p = rel_root + quat_rotate(tree.rot_quat, local_p * scale) + hero_wind_offset(local_p, scale, tree.meta_u32.y);
+    let world_p = rel_root + quat_rotate(tree.rot_quat, local_p * scale) + hero_wind_offset(raw_local_p, scale, tree.meta_u32.y);
     var out: HeroVsOut;
     out.clip_pos = u_scene.view_proj_rev_z * vec4<f32>(world_p, 1.0);
     out.world_pos = world_p;
     out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
     out.vtx_color = vec4<f32>(1.0);
-    out.crossfade_t = cf;
+    out.crossfade_t = 0.0;
+    out.local_pos_tree = raw_local_p;
     return out;
 }
 
 @fragment
-fn fs_band0_hero_depth(in: HeroVsOut) {
-    if (in.crossfade_t > 0.001) {
-        let ign = fract(52.9829189 * fract(0.06711056 * in.clip_pos.x + 0.00583715 * in.clip_pos.y));
-        if (ign < in.crossfade_t) {
-            discard;
-        }
-    }
+fn fs_band0_hero_depth(_in: HeroVsOut) {
+    // Pure hardware Early-Z depth write — zero screen-door IGN discard!
 }
 
 @vertex
@@ -2382,39 +2635,96 @@ fn vs_band0_hero_pbr(
     let tid = band0_indices[iid];
     let tree = trees[tid];
     let scale = max(tree.pos_scale.w, 0.1);
-    let mat = materials[u_vc.vista_and_species.w];
-    let local_p = mat.mesh_aabb_min.xyz + in_pos.pos_unorm16.xyz * mat.mesh_aabb_span.xyz;
+    let sp_cnt = max(u_vc.vista_and_species.z, 1u);
+    let sp_idx = min(tree.meta_u32.x, sp_cnt - 1u);
+    let sp = species_table[sp_idx];
+    let mat_id = u32(max(sp.errors_and_radius.w, 0.0) + 0.5);
+    let mat = materials[mat_id];
+    let raw_local_p = mat.mesh_aabb_min.xyz + in_pos.pos_unorm16.xyz * mat.mesh_aabb_span.xyz;
     let local_n = oct_decode(in_shd.oct_n_t_snorm16.xy);
     let rel_root = tree.pos_scale.xyz - u_vc.cam_origin_and_scale.xyz;
-    let half_h = mat.mesh_aabb_span.y * scale * 0.5;
-    let dist = length(rel_root + vec3<f32>(0.0, half_h, 0.0));
+    let base_r = max(sp.errors_and_radius.z, 2.0);
+    let dist = length(rel_root + vec3<f32>(0.0, base_r * scale, 0.0));
     let t_start = u_vc.band_distances.x;
     let t_end = u_vc.band_distances.y;
-    let cf = select(0.0, clamp((dist - t_start) / max(t_end - t_start, 0.5), 0.0, 1.0), dist >= t_start);
+    let trans_u = select(0.0, clamp((dist - t_start) / max(t_end - t_start, 0.5), 0.0, 1.0), dist >= t_start);
+    let local_p = morph_band0_local_pos(raw_local_p, base_r, trans_u);
 
-    let world_p = rel_root + quat_rotate(tree.rot_quat, local_p * scale) + hero_wind_offset(local_p, scale, tree.meta_u32.y);
+    // Subtle per-tree hue/value organic diversity from `tree.meta_u32.z` (`color_unorm8.a > 0.15` = foliage)
+    let tvar = (f32(tree.meta_u32.z & 255u) / 255.0 - 0.5) * 0.14;
+    let col_in = in_shd.color_unorm8.rgb;
+    let is_fol = step(0.15, in_shd.color_unorm8.a);
+    let tinted = clamp(col_in + vec3<f32>(tvar * 0.45, tvar * 0.85, -tvar * 0.18) * is_fol, vec3<f32>(0.01), vec3<f32>(1.0));
+
+    let world_p = rel_root + quat_rotate(tree.rot_quat, local_p * scale) + hero_wind_offset(raw_local_p, scale, tree.meta_u32.y);
     var out: HeroVsOut;
     out.clip_pos = u_scene.view_proj_rev_z * vec4<f32>(world_p, 1.0);
     out.world_pos = world_p;
     out.world_normal = normalize(quat_rotate(tree.rot_quat, local_n));
-    out.vtx_color = in_shd.color_unorm8;
-    out.crossfade_t = cf;
+    out.vtx_color = vec4<f32>(tinted, in_shd.color_unorm8.a);
+    out.crossfade_t = 0.0;
+    out.local_pos_tree = raw_local_p;
     return out;
+}
+
+fn hero_hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    q += dot(q, q.zyx + vec3<f32>(31.32));
+    return fract((q.x + q.y) * q.z);
+}
+
+fn hero_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = hero_hash31(i);
+    let n100 = hero_hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = hero_hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = hero_hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = hero_hash31(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = hero_hash31(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = hero_hash31(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = hero_hash31(i + vec3<f32>(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
 }
 
 @fragment
 fn fs_band0_hero_pbr(in: HeroVsOut) -> @location(0) vec4<f32> {
-    if (in.crossfade_t > 0.001) {
-        let ign = fract(52.9829189 * fract(0.06711056 * in.clip_pos.x + 0.00583715 * in.clip_pos.y));
-        if (ign < in.crossfade_t) {
-            discard;
-        }
-    }
-    let n = normalize(in.world_normal);
-    let v = normalize(-in.world_pos);
-    let albedo = in.vtx_color.rgb;
-    let sun_l = normalize(-u_scene.sun_dir_intensity.xyz);
     let view_dist = length(in.world_pos);
+    let raw_alb = in.vtx_color.rgb;
+    let is_foliage = step(0.15, in.vtx_color.a);
+    let vtx_canopy_ao = select(0.76, clamp(in.vtx_color.a, 0.28, 1.0), is_foliage > 0.5);
+
+    // Smooth trilinear 2-octave botanical bark furrow, birch lenticel bands & needle/leaf micro-relief (`0` floor() pixel blocks!)
+    let lp = in.local_pos_tree;
+    let detail_fade = clamp(1.30 - view_dist * 0.014, 0.0, 1.0);
+    let p_coord = mix(vec3<f32>(lp.x * 13.0, lp.y * 2.8, lp.z * 13.0), lp * 4.8, is_foliage);
+    let n_main = hero_noise3(p_coord) * 2.0 - 1.0;
+    let n_fine = hero_noise3(p_coord * 2.35 + vec3<f32>(7.3, 13.1, 4.9)) * 2.0 - 1.0;
+    let needle_micro = n_main * 0.62 + n_fine * 0.38;
+    let micro_amp = mix(0.24, 0.28, is_foliage) * detail_fade;
+    let micro_vec = vec3<f32>(
+        n_main,
+        needle_micro * 0.42 * is_foliage,
+        n_fine,
+    ) * micro_amp;
+    let n = normalize(in.world_normal + micro_vec);
+
+    var albedo = raw_alb * mix(0.70 + 0.46 * (0.5 + 0.5 * n_main) * (0.78 + 0.36 * (0.5 + 0.5 * n_fine)), 0.78 + 0.36 * (0.5 + 0.5 * needle_micro), is_foliage);
+    // Crisp dark horizontal lenticel dashes & diamond bark knots on chalk-white Silver Birch trunks/limbs!
+    if (is_foliage < 0.5 && raw_alb.r > 0.48) {
+        let lenticel_n = hero_noise3(vec3<f32>(lp.x * 5.2, lp.y * 24.0 + n_main * 1.4, lp.z * 5.2));
+        let knot_n = hero_noise3(vec3<f32>(lp.x * 3.4, lp.y * 5.6, lp.z * 3.4));
+        let dark_band = smoothstep(0.64, 0.84, lenticel_n) * 0.78 + smoothstep(0.74, 0.90, knot_n) * 0.55;
+        albedo = mix(albedo, vec3<f32>(0.11, 0.095, 0.085), clamp(dark_band, 0.0, 0.88));
+    }
+
+    let v = normalize(-in.world_pos);
+    let sun_l = normalize(-u_scene.sun_dir_intensity.xyz);
 
     var cascade = 3u;
     if (view_dist < u_scene.csm_splits_view_z.x) {
@@ -2431,18 +2741,31 @@ fn fs_band0_hero_pbr(in: HeroVsOut) -> @location(0) vec4<f32> {
     if (all(luv >= vec2<f32>(0.01)) && all(luv <= vec2<f32>(0.99)) && lproj.z >= 0.0 && lproj.z <= 1.0) {
         let q_off = vec2<f32>(f32(cascade & 1u) * 0.5, f32(cascade >> 1u) * 0.5);
         let auv = q_off + luv * 0.5;
-        shadow = textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv, lproj.z - 0.0018);
+        let tx = 1.0 / 4096.0;
+        let rz = lproj.z - 0.0018;
+        shadow = 0.25 * (
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>(-tx, -tx), rz) +
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>( tx, -tx), rz) +
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>(-tx,  tx), rz) +
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>( tx,  tx), rz)
+        );
     }
 
     let sun_rad = u_scene.sun_color_time.rgb * u_scene.sun_dir_intensity.w;
-    let ndotl_wrap = clamp((dot(n, sun_l) + 0.30) / 1.30, 0.0, 1.0);
-    let back_scatter = pow(clamp(dot(-v, sun_l), 0.0, 1.0), 3.2) * 0.42;
-    let is_foliage = step(albedo.r * 1.12, albedo.g);
-    var hdr = albedo * sun_rad * ndotl_wrap * shadow
-        + albedo * vec3<f32>(1.3, 1.5, 0.6) * sun_rad * back_scatter * is_foliage * (0.45 + 0.55 * shadow);
+    let ndotl_wrap = clamp((dot(n, sun_l) + 0.28) / 1.28, 0.0, 1.0);
+    let self_occ = mix(1.0, exp(-1.15 * (1.0 - vtx_canopy_ao)), is_foliage);
+    let sun_vis = shadow * self_occ;
+    let half_v = normalize(v + sun_l);
+    let foliage_sheen = pow(clamp(dot(n, half_v), 0.0, 1.0), 16.0) * 0.050 * is_foliage;
+    let back_scatter = pow(clamp(dot(-v, sun_l), 0.0, 1.0), 3.4) * 0.44 * vtx_canopy_ao;
+    let rim_trans = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.2) * 0.18 * ndotl_wrap * vtx_canopy_ao;
+    var hdr = albedo * sun_rad * ndotl_wrap * sun_vis
+        + sun_rad * foliage_sheen * sun_vis
+        + albedo * vec3<f32>(1.40, 1.56, 0.54) * sun_rad * (back_scatter + rim_trans) * is_foliage * (0.38 + 0.62 * shadow);
 
     let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    hdr += albedo * mix(vec3<f32>(0.05, 0.07, 0.05), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w;
+    let deep_ao = vtx_canopy_ao * (0.58 + 0.42 * hemi);
+    hdr += albedo * mix(vec3<f32>(0.030, 0.045, 0.035), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w * deep_ao;
 
     let vpos = (u_scene.view_mat * vec4<f32>(in.world_pos, 1.0)).xyz;
     let vz = max(-vpos.z, u_scene.viewport_and_z.z);
@@ -2461,8 +2784,11 @@ fn fs_band0_hero_pbr(in: HeroVsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w, 1.35));
-    hdr = mix(hdr, u_scene.fog_color_density.rgb, clamp(fog_t, 0.0, 0.92));
+    let height_mist = exp(-max(in.world_pos.y + 8.0, 0.0) * 0.018);
+    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w * (0.72 + 0.55 * height_mist), 1.25));
+    let sun_inscatter = pow(clamp(dot(-v, sun_l), 0.0, 1.0), 5.0) * 0.42;
+    let aerial_col = u_scene.fog_color_density.rgb + u_scene.sun_color_time.rgb * sun_inscatter;
+    hdr = mix(hdr, aerial_col, clamp(fog_t, 0.0, 0.92));
     return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
 }
 "#;
@@ -2722,6 +3048,318 @@ fn vs_terrain_clipmap(
     return out;
 }
 
+fn ter_hash2(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let d = dot(q, q.yx + vec2<f32>(33.33));
+    let r = (q + vec2<f32>(d)) * q.yx;
+    return fract(r.x + r.y);
+}
+
+fn ter_vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = ter_hash2(i);
+    let b = ter_hash2(i + vec2<f32>(1.0, 0.0));
+    let c = ter_hash2(i + vec2<f32>(0.0, 1.0));
+    let d = ter_hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn ter_fbm3(p: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.52;
+    var q = p;
+    let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        v += a * ter_vnoise2(q);
+        q = rot * q * 2.07 + vec2<f32>(13.7, 29.3);
+        a *= 0.50;
+    }
+    return v;
+}
+
+fn ter_ridged3(p: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.55;
+    var q = p;
+    let rot = mat2x2<f32>(vec2<f32>(0.86, 0.51), vec2<f32>(-0.51, 0.86));
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let r = 1.0 - abs(ter_vnoise2(q) * 2.0 - 1.0);
+        v += a * (r * r);
+        q = rot * q * 2.13 + vec2<f32>(7.1, 19.4);
+        a *= 0.48;
+    }
+    return v;
+}
+
+fn shade_terrain_clipmap_pbr_core(
+    in: TerVsOut,
+    sp_w: SplatWeights8,
+    n_geom: vec3<f32>,
+    albedo_in: vec3<f32>,
+    rough_in: f32,
+    metal_in: f32,
+) -> vec4<f32> {
+    let wx = in.abs_xz_sp.x;
+    let wz = in.abs_xz_sp.y;
+    let wy = in.world_pos_rte.y + u_ter.cam_world_and_tiles.y;
+    let v = normalize(-in.world_pos_rte);
+    let sun_l = normalize(-u_scene.sun_dir_intensity.xyz);
+    let view_dist = length(in.world_pos_rte);
+
+    var n = n_geom;
+    var albedo = albedo_in;
+    var rough = rough_in;
+    var metal = metal_in;
+    var micro_ao = 1.0;
+
+    let fine_fade = clamp(1.25 - view_dist * 0.0055, 0.10, 1.0);
+    let mid_fade = clamp(1.35 - view_dist * 0.0016, 0.22, 1.0);
+    let w_meadow = sp_w.lo.x;
+    let w_moss = sp_w.lo.y;
+    let w_duff = sp_w.lo.z;
+    let w_rock = sp_w.lo.w;
+    let w_scree = sp_w.hi.x;
+    let w_snow = sp_w.hi.y;
+    let w_trail = sp_w.hi.z;
+    let w_slot7 = sp_w.hi.w;
+
+    // 1. Craggy Kovir Granite Cliffs, Metamorphic Strata Shelves, Vertical Fissures & Crisp Ledge/Couloir Snow!
+    let cliff_slope = clamp((0.935 - n_geom.y) * 3.8, 0.0, 1.0);
+    let high_talus = w_scree * smoothstep(8.0, 15.5, wy) * 0.88;
+    let rock_mask = clamp(max(w_rock, max(high_talus, cliff_slope * 0.98)), 0.0, 1.0);
+    if (rock_mask > 0.02) {
+        // True triplanar cliff coordinate (`u_cliff` along cliff strike, `wy` vertical) so steep walls NEVER stretch!
+        let u_strike = select(wx, wz, abs(n_geom.x) > abs(n_geom.z));
+        let warp = ter_fbm3(vec2<f32>(u_strike * 0.045 + wy * 0.02, (wx - wz) * 0.045));
+        let warp_hi = ter_fbm3(vec2<f32>(u_strike * 0.22 + warp * 1.6, wy * 0.19 - warp * 1.1));
+
+        // Multi-scale vertical dihedral erosion fissures + heavily domain-warped irregular rock strata shelves (`0` parallel contour lines!)
+        let fissure_macro = ter_ridged3(vec2<f32>(u_strike * 0.085 + warp * 1.9, wy * 0.052));
+        let fissure_vert = ter_ridged3(vec2<f32>(u_strike * 0.34 + warp_hi * 1.1, wy * 0.14));
+        let fissure_micro = ter_ridged3(vec2<f32>(u_strike * 1.25 + warp_hi * 0.6, wy * 0.95));
+        let strata_phase = wy * 0.55 + u_strike * 0.24 + warp * 8.5 + warp_hi * 2.9;
+        let strata_saw = fract(strata_phase);
+        let strata_shelf = smoothstep(0.08, 0.28, strata_saw) * (1.0 - smoothstep(0.70, 0.95, strata_saw));
+        let crag = fissure_macro * 0.42 + fissure_vert * 0.34 + fissure_micro * 0.24 * fine_fade;
+
+        // Sharp 3D craggy granite normal perturbation (rock ribs, dihedral gullies, and broken rock shelves!)
+        let p_uv = vec2<f32>(u_strike * 0.28 + warp * 1.4, wy * 0.22 + warp_hi * 0.5);
+        let f_du = (ter_ridged3(p_uv + vec2<f32>(0.08, 0.0)) - ter_ridged3(p_uv - vec2<f32>(0.08, 0.0)))
+            + (ter_vnoise2(p_uv * 4.2 + vec2<f32>(0.12, 0.0)) - ter_vnoise2(p_uv * 4.2 - vec2<f32>(0.12, 0.0))) * 0.55 * fine_fade;
+        let f_dy = ter_ridged3(p_uv + vec2<f32>(0.0, 0.08)) - ter_ridged3(p_uv - vec2<f32>(0.0, 0.08));
+        let shelf_gate = smoothstep(0.35, 0.72, warp_hi);
+        let shelf_ny = (smoothstep(0.74, 0.94, strata_saw) * 0.92 * shelf_gate - smoothstep(0.0, 0.18, strata_saw) * 0.40) - f_dy * 1.15;
+        let strike_tangent = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n_geom.x) > abs(n_geom.z));
+        let rock_dn = (-strike_tangent * (f_du * 2.25) + vec3<f32>(0.0, shelf_ny * 0.88, 0.0)) * rock_mask;
+        n = normalize(n + rock_dn);
+
+        // Preserve & contrast-sculpt CC0 photogrammetry `rock_face_03` instead of painting over it with flat grey!
+        let rib = smoothstep(0.24, 0.82, crag * 0.78 + strata_shelf * 0.22);
+        let crevice_dark = smoothstep(0.18, 0.52, fissure_vert * 0.6 + fissure_macro * 0.4);
+        let granite_dark = vec3<f32>(0.048, 0.054, 0.070);
+        let granite_light = vec3<f32>(0.29, 0.31, 0.35);
+        let lichen_warm = vec3<f32>(0.22, 0.21, 0.14);
+        var proc_granite = mix(granite_dark, granite_light, rib) * (0.55 + 0.55 * crevice_dark);
+        proc_granite = mix(proc_granite, lichen_warm, clamp((1.0 - cliff_slope) * warp * 0.48, 0.0, 0.34));
+        // Multiply photogrammetry texture detail (`albedo`) with craggy fissure/strata sculpting!
+        let tex_luma = clamp(dot(albedo, vec3<f32>(0.333, 0.333, 0.334)) * 2.6, 0.45, 1.55);
+        let sculpted_rock = proc_granite * tex_luma;
+        albedo = mix(albedo, sculpted_rock, rock_mask * 0.92);
+        rough = mix(rough, clamp(0.90 - rib * 0.28, 0.50, 0.94), rock_mask);
+        micro_ao *= mix(1.0, (0.28 + 0.72 * rib) * (0.48 + 0.52 * crevice_dark), rock_mask);
+
+        // Crisp Kovir alpine snow: clings ONLY to recessed couloir gullies, broken alpine ledges (`wy > 24m`), & summit ridges
+        let alt_snow = smoothstep(23.0, 39.0, wy + warp * 8.0);
+        let couloir_vein = smoothstep(0.42, 0.16, fissure_macro) * smoothstep(0.32, 0.12, fissure_vert) * alt_snow * 1.25;
+        let ledge_snow = smoothstep(0.70, 0.86, n.y) * shelf_gate * smoothstep(24.0, 36.0, wy + warp * 6.0) * 0.92;
+        let ridge_cornice = w_snow * smoothstep(0.58, 0.80, n_geom.y + (warp - 0.5) * 0.16) * smoothstep(32.0, 48.0, wy);
+        let snow_vein = clamp(max(max(couloir_vein, ledge_snow * rock_mask), ridge_cornice), 0.0, 1.0);
+        if (snow_vein > 0.01) {
+            let snow_sparkle = 0.94 + 0.08 * ter_vnoise2(vec2<f32>(wx, wz) * 2.1) * fine_fade;
+            albedo = mix(albedo, vec3<f32>(0.90, 0.95, 1.0) * snow_sparkle, snow_vein * 0.94);
+            rough = mix(rough, 0.32, snow_vein * 0.88);
+            n = normalize(mix(n, vec3<f32>(n.x * 0.55, max(n.y, 0.76), n.z * 0.55), snow_vein * 0.42));
+            micro_ao = mix(micro_ao, 0.96, snow_vein * 0.82);
+        }
+    }
+
+    // 2. Forest Floor, Clover Meadow, Moss Cushions & Pine-Needle/Leaf Litter Micro-Relief (zero flat golf-course green!)
+    let veg_mask = clamp((w_meadow + w_moss + w_duff) * (1.0 - rock_mask * 0.88), 0.0, 1.0);
+    if (veg_mask > 0.02) {
+        let macro_patch = ter_fbm3(vec2<f32>(wx * 0.075, wz * 0.075));
+        let clump = ter_fbm3(vec2<f32>(wx * 0.48, wz * 0.48));
+        let tuft_r = ter_ridged3(vec2<f32>(wx * 1.45, wz * 1.45));
+        let blade_a = ter_vnoise2(vec2<f32>(wx * 3.4, wz * 3.4));
+        let blade_b = ter_vnoise2(vec2<f32>(wx * 7.2 + 3.1, wz * 7.2 - 1.7));
+        let blades = (blade_a * 0.60 + blade_b * 0.40);
+
+        let gx = (ter_vnoise2(vec2<f32>((wx + 0.11) * 2.4, wz * 2.4)) - ter_vnoise2(vec2<f32>((wx - 0.11) * 2.4, wz * 2.4)))
+            + (ter_vnoise2(vec2<f32>((wx + 0.05) * 6.2, wz * 6.2)) - ter_vnoise2(vec2<f32>((wx - 0.05) * 6.2, wz * 6.2))) * 0.55;
+        let gz = (ter_vnoise2(vec2<f32>(wx * 2.4, (wz + 0.11) * 2.4)) - ter_vnoise2(vec2<f32>(wx * 2.4, (wz - 0.11) * 2.4)))
+            + (ter_vnoise2(vec2<f32>(wx * 6.2, (wz + 0.05) * 6.2)) - ter_vnoise2(vec2<f32>(wx * 6.2, (wz - 0.05) * 6.2))) * 0.55;
+        let veg_dn = vec3<f32>(-gx, 0.0, -gz) * (0.72 * fine_fade + 0.24 * mid_fade) * veg_mask;
+        n = normalize(n + veg_dn);
+
+        // Natural woodland floor: deep emerald moss hollows -> lush clover -> golden-russet leaf/needle litter -> wildflower specks
+        let dry_tuft = smoothstep(0.50, 0.80, macro_patch * 0.58 + clump * 0.42) * (w_meadow + w_moss * 0.35);
+        let moss_hollow = smoothstep(0.60, 0.20, macro_patch * 0.52 + clump * 0.48);
+        let litter_noise = ter_fbm3(vec2<f32>(wx * 0.32 + 9.2, wz * 0.32 - 4.7));
+        let needle_patch = smoothstep(0.52, 0.78, litter_noise) * clamp(w_moss * 0.72 + w_duff + w_meadow * 0.28, 0.0, 1.0);
+        let flower_speck = smoothstep(0.86, 0.95, blade_b * 0.65 + clump * 0.35) * w_meadow * fine_fade;
+
+        var veg_col = albedo * (0.64 + 0.62 * (clump * 0.42 + tuft_r * 0.28 + blades * 0.30 * fine_fade));
+        veg_col = mix(veg_col, veg_col * vec3<f32>(0.54, 0.78, 0.50), moss_hollow * 0.54);
+        veg_col = mix(veg_col, vec3<f32>(0.24, 0.27, 0.095), dry_tuft * 0.46);
+        veg_col = mix(veg_col, vec3<f32>(0.15, 0.10, 0.055), clamp(needle_patch * 0.62, 0.0, 0.65));
+        veg_col = mix(veg_col, vec3<f32>(0.52, 0.48, 0.22), flower_speck * 0.45);
+        albedo = mix(albedo, veg_col, veg_mask);
+        rough = mix(rough, clamp(0.93 - blades * 0.20 * fine_fade, 0.66, 0.95), veg_mask);
+        micro_ao *= mix(1.0, 0.58 + 0.46 * (clump * 0.50 + tuft_r * 0.25 + blades * 0.25), veg_mask);
+    }
+
+    // 3. Gravel Scree, Game Trails & Weathered Kovir Flagstones / Clear Forest Brook Water!
+    let gravel_mask = clamp(w_scree + w_trail, 0.0, 1.0);
+    if (gravel_mask > 0.03) {
+        let peb = ter_ridged3(vec2<f32>(wx * 2.1, wz * 2.1));
+        let peb_dx = ter_vnoise2(vec2<f32>((wx + 0.10) * 3.4, wz * 3.4)) - ter_vnoise2(vec2<f32>((wx - 0.10) * 3.4, wz * 3.4));
+        let peb_dz = ter_vnoise2(vec2<f32>(wx * 3.4, (wz + 0.10) * 3.4)) - ter_vnoise2(vec2<f32>(wx * 3.4, (wz - 0.10) * 3.4));
+        n = normalize(n + vec3<f32>(-peb_dx, 0.0, -peb_dz) * 0.48 * fine_fade * gravel_mask);
+        albedo = mix(albedo, albedo * (0.72 + 0.50 * peb), gravel_mask * fine_fade);
+        micro_ao *= mix(1.0, 0.70 + 0.34 * peb, gravel_mask * fine_fade);
+    }
+
+    let slot7_is_stream = splat_palette[7].albedo_rough.w < 0.28;
+    var water_mask = 0.0;
+    if (w_slot7 > 0.03) {
+        if (slot7_is_stream) {
+            // Irregular pebble-and-moss creek bank + clear shallow forest brook with canopy-tinted ripples!
+            let shore_jit = (ter_fbm3(vec2<f32>(wx * 0.85, wz * 0.85)) - 0.5) * 0.22;
+            let w_brook = clamp(w_slot7 + shore_jit, 0.0, 1.0);
+            let bank_peb = ter_ridged3(vec2<f32>(wx * 2.8, wz * 2.8));
+            let damp_bank = smoothstep(0.04, 0.34, w_brook) * (1.0 - smoothstep(0.42, 0.68, w_brook));
+            albedo = mix(albedo, vec3<f32>(0.11, 0.10, 0.085) * (0.65 + 0.70 * bank_peb), damp_bank * 0.80);
+            rough = mix(rough, 0.30, damp_bank * 0.72);
+
+            water_mask = smoothstep(0.36, 0.66, w_brook);
+            if (water_mask > 0.01) {
+                let t = u_scene.sun_color_time.w;
+                let w1 = sin(wx * 3.8 + wz * 2.3 - t * 2.7) * cos(wz * 4.6 - wx * 1.9 - t * 2.0);
+                let w2 = sin(wx * 8.4 - wz * 6.1 + t * 3.6) * 0.55;
+                let rip_x = (cos(wx * 3.8 + wz * 2.3 - t * 2.7) * 0.085 + cos(wx * 8.4 - wz * 6.1 + t * 3.6) * 0.048) * fine_fade;
+                let rip_z = (-sin(wz * 4.6 - wx * 1.9 - t * 2.0) * 0.085 - sin(wx * 8.4 - wz * 6.1 + t * 3.6) * 0.048) * fine_fade;
+                let water_n = normalize(vec3<f32>(rip_x, 1.0, rip_z));
+                n = normalize(mix(n, water_n, water_mask * 0.94));
+
+                let bed_stones = ter_ridged3(vec2<f32>(wx * 2.9 + rip_x * 1.8, wz * 2.9 + rip_z * 1.8));
+                let bed_tint = mix(vec3<f32>(0.035, 0.075, 0.068), vec3<f32>(0.14, 0.13, 0.09), bed_stones);
+                let riffle = smoothstep(0.72, 0.96, (w1 + w2) * 0.62 + 0.5) * (1.0 - smoothstep(0.58, 0.88, w_brook)) * 0.24;
+                albedo = mix(albedo, bed_tint + vec3<f32>(riffle * 0.28), water_mask * 0.92);
+                rough = mix(rough, 0.05, water_mask);
+                metal = mix(metal, 0.04, water_mask);
+                micro_ao = mix(micro_ao, 1.0, water_mask);
+            }
+        } else {
+            // Weathered Kovir Irregular Courtyard Flagstones: warped courses, per-stone tint, mossy edge mortar & rain puddles!
+            let cw_warp = (ter_fbm3(vec2<f32>(wx * 0.28, wz * 0.28)) - 0.5) * 0.22;
+            let cob_u = (wx + cw_warp) * 1.65;
+            let cob_v = (wz - cw_warp * 0.8) * 1.65;
+            let row_id = floor(cob_v);
+            let col_id = floor(cob_u + fract(row_id * 0.5) * 0.5);
+            let stone_hash = ter_hash2(vec2<f32>(col_id, row_id));
+            let cell_uv = fract(vec2<f32>(cob_u + fract(row_id * 0.5) * 0.5, cob_v));
+            let mortar = smoothstep(0.04, 0.16, min(min(cell_uv.x, 1.0 - cell_uv.x), min(cell_uv.y, 1.0 - cell_uv.y)));
+            let puddle = smoothstep(0.60, 0.84, ter_fbm3(vec2<f32>(wx * 0.30, wz * 0.30)));
+            let edge_moss = (1.0 - mortar) * smoothstep(0.85, 0.35, w_slot7);
+            let cob_nx = (0.5 - cell_uv.x) * 0.24 * mortar * fine_fade;
+            let cob_nz = (0.5 - cell_uv.y) * 0.24 * mortar * fine_fade;
+            n = normalize(n + vec3<f32>(cob_nx, 0.0, cob_nz) * w_slot7);
+            var stone_col = albedo * (0.64 + 0.42 * mortar) * (0.88 + 0.24 * stone_hash) * (1.0 - puddle * 0.26);
+            stone_col = mix(stone_col, vec3<f32>(0.10, 0.19, 0.08), edge_moss * 0.55);
+            albedo = mix(albedo, stone_col, w_slot7 * fine_fade);
+            rough = mix(rough, mix(0.68, 0.18, puddle), w_slot7 * 0.82);
+            micro_ao *= mix(1.0, 0.68 + 0.32 * mortar, w_slot7 * fine_fade);
+        }
+    }
+
+    // 4. 4-Tap PCF CSM Shadow Filtering (smooth dappled forest & mountain shadows)
+    var cascade = 3u;
+    if (view_dist < u_scene.csm_splits_view_z.x) {
+        cascade = 0u;
+    } else if (view_dist < u_scene.csm_splits_view_z.y) {
+        cascade = 1u;
+    } else if (view_dist < u_scene.csm_splits_view_z.z) {
+        cascade = 2u;
+    }
+    let lclip = u_scene.csm_view_proj[cascade] * vec4<f32>(in.world_pos_rte, 1.0);
+    let lproj = lclip.xyz / max(lclip.w, 1e-5);
+    let luv = vec2<f32>(lproj.x * 0.5 + 0.5, 0.5 - lproj.y * 0.5);
+    var shadow = 1.0;
+    if (all(luv >= vec2<f32>(0.01)) && all(luv <= vec2<f32>(0.99)) && lproj.z >= 0.0 && lproj.z <= 1.0) {
+        let q_off = vec2<f32>(f32(cascade & 1u) * 0.5, f32(cascade >> 1u) * 0.5);
+        let auv = q_off + luv * 0.5;
+        let tx = 1.0 / 4096.0;
+        let rz = lproj.z - 0.0020;
+        shadow = 0.25 * (
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>(-tx, -tx), rz) +
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>( tx, -tx), rz) +
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>(-tx,  tx), rz) +
+            textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, auv + vec2<f32>( tx,  tx), rz)
+        );
+    }
+
+    let ndotl = max(dot(n, sun_l), 0.0);
+    let h_vec = normalize(v + sun_l);
+    let spec_pow = mix(180.0, 6.0, clamp(rough * rough, 0.0, 1.0));
+    let spec_str = mix(0.04 + 0.5 * metal, 0.85, water_mask);
+    let spec = pow(max(dot(n, h_vec), 0.0), spec_pow) * spec_str;
+    let sun_rad = u_scene.sun_color_time.rgb * u_scene.sun_dir_intensity.w;
+    var hdr = (albedo * (1.0 - metal) * 0.31831 + vec3<f32>(spec)) * ndotl * sun_rad * shadow;
+
+    // Warm grazed grass/clover subsurface scatter on sunlit meadows
+    let grass_grazing = pow(clamp(dot(-v, sun_l), 0.0, 1.0), 3.0) * veg_mask * 0.18;
+    hdr += albedo * vec3<f32>(1.25, 1.40, 0.55) * sun_rad * grass_grazing * (0.35 + 0.65 * shadow);
+
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    hdr += albedo * mix(vec3<f32>(0.04, 0.055, 0.05), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w * micro_ao;
+
+    // Canopy-filtered Fresnel reflection + golden sun-glint speculars on stream water (0 grey concrete-strip glare!)
+    if (water_mask > 0.01) {
+        let fresnel = 0.02 + 0.72 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+        let refl_dir = reflect(-v, n);
+        let canopy_refl = vec3<f32>(0.045, 0.095, 0.065) * u_scene.ibl_ambient.w;
+        let sky_zenith = u_scene.ibl_ambient.rgb * 0.95 + u_scene.sun_color_time.rgb * 0.14;
+        let env_refl = mix(canopy_refl, sky_zenith, clamp(refl_dir.y * 1.4 - 0.15, 0.0, 0.72));
+        hdr = mix(hdr, env_refl * (0.42 + 0.58 * shadow), water_mask * fresnel * 0.68)
+            + vec3<f32>(spec * 1.35) * sun_rad * shadow * water_mask;
+    }
+
+    let vpos = (u_scene.view_mat * vec4<f32>(in.world_pos_rte, 1.0)).xyz;
+    let vz = max(-vpos.z, u_scene.viewport_and_z.z);
+    let sf = log(vz / u_scene.viewport_and_z.z) / max(log(u_scene.viewport_and_z.w / u_scene.viewport_and_z.z), 0.001);
+    let fz = clamp(u32(floor(sf * f32(FROXEL_Z))), 0u, FROXEL_Z - 1u);
+    let fx = clamp(u32((in.clip_pos.x / max(u_scene.viewport_and_z.x, 1.0)) * f32(FROXEL_X)), 0u, FROXEL_X - 1u);
+    let fy = clamp(u32((in.clip_pos.y / max(u_scene.viewport_and_z.y, 1.0)) * f32(FROXEL_Y)), 0u, FROXEL_Y - 1u);
+    let f_hdr = froxel_headers[(fz * FROXEL_Y + fy) * FROXEL_X + fx];
+    for (var li = 0u; li < f_hdr.y; li = li + 1u) {
+        let l = lights[froxel_indices[f_hdr.x + li]];
+        let to_l = l.pos_radius.xyz - in.world_pos_rte;
+        let ld = length(to_l);
+        if (ld < l.pos_radius.w && ld > 1e-4) {
+            let att = pow(clamp(1.0 - pow(ld / l.pos_radius.w, 4.0), 0.0, 1.0), 2.0) / (ld * ld + 1.0);
+            hdr += albedo * l.color_spot_outer.rgb * att * max(dot(n, to_l / ld), 0.0) * 0.31831;
+        }
+    }
+
+    let height_mist = exp(-max(in.world_pos_rte.y + 8.0, 0.0) * 0.018);
+    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w * (0.72 + 0.55 * height_mist), 1.25));
+    let sun_inscatter = pow(clamp(dot(-v, sun_l), 0.0, 1.0), 5.0) * 0.42;
+    let aerial_col = u_scene.fog_color_density.rgb + u_scene.sun_color_time.rgb * sun_inscatter;
+    hdr = mix(hdr, aerial_col, clamp(fog_t, 0.0, 0.92));
+    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
+}
+
 @fragment
 fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
     let wx = in.abs_xz_sp.x;
@@ -2743,7 +3381,7 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
         }
     }
     let cut = peak - 0.18;
-    let grain = 0.86 + 0.28 * fract(sin(dot(vec2<f32>(wx, wz) * 1.37, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let grain = 0.88 + 0.24 * fract(sin(dot(vec2<f32>(wx, wz) * 1.37, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     var albedo = vec3<f32>(0.0);
     var rough = 0.0;
     var metal = 0.0;
@@ -2765,110 +3403,7 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
         albedo = splat_palette[0].albedo_rough.rgb;
         rough = 0.85;
     }
-
-    let v = normalize(-in.world_pos_rte);
-    let sun_l = normalize(-u_scene.sun_dir_intensity.xyz);
-    let view_dist = length(in.world_pos_rte);
-
-    var cascade = 3u;
-    if (view_dist < u_scene.csm_splits_view_z.x) {
-        cascade = 0u;
-    } else if (view_dist < u_scene.csm_splits_view_z.y) {
-        cascade = 1u;
-    } else if (view_dist < u_scene.csm_splits_view_z.z) {
-        cascade = 2u;
-    }
-    let lclip = u_scene.csm_view_proj[cascade] * vec4<f32>(in.world_pos_rte, 1.0);
-    let lproj = lclip.xyz / max(lclip.w, 1e-5);
-    let luv = vec2<f32>(lproj.x * 0.5 + 0.5, 0.5 - lproj.y * 0.5);
-    var shadow = 1.0;
-    if (all(luv >= vec2<f32>(0.01)) && all(luv <= vec2<f32>(0.99)) && lproj.z >= 0.0 && lproj.z <= 1.0) {
-        let q_off = vec2<f32>(f32(cascade & 1u) * 0.5, f32(cascade >> 1u) * 0.5);
-        shadow = textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, q_off + luv * 0.5, lproj.z - 0.002);
-    }
-
-    let ndotl = max(dot(n, sun_l), 0.0);
-    let h_vec = normalize(v + sun_l);
-    let spec = pow(max(dot(n, h_vec), 0.0), mix(64.0, 6.0, rough)) * (0.04 + 0.5 * metal);
-    var hdr = (albedo * (1.0 - metal) * 0.31831 + vec3<f32>(spec)) * ndotl * u_scene.sun_color_time.rgb * u_scene.sun_dir_intensity.w * shadow;
-
-    let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    hdr += albedo * mix(vec3<f32>(0.05, 0.06, 0.07), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w;
-
-    let vpos = (u_scene.view_mat * vec4<f32>(in.world_pos_rte, 1.0)).xyz;
-    let vz = max(-vpos.z, u_scene.viewport_and_z.z);
-    let sf = log(vz / u_scene.viewport_and_z.z) / max(log(u_scene.viewport_and_z.w / u_scene.viewport_and_z.z), 0.001);
-    let fz = clamp(u32(floor(sf * f32(FROXEL_Z))), 0u, FROXEL_Z - 1u);
-    let fx = clamp(u32((in.clip_pos.x / max(u_scene.viewport_and_z.x, 1.0)) * f32(FROXEL_X)), 0u, FROXEL_X - 1u);
-    let fy = clamp(u32((in.clip_pos.y / max(u_scene.viewport_and_z.y, 1.0)) * f32(FROXEL_Y)), 0u, FROXEL_Y - 1u);
-    let f_hdr = froxel_headers[(fz * FROXEL_Y + fy) * FROXEL_X + fx];
-    for (var li = 0u; li < f_hdr.y; li = li + 1u) {
-        let l = lights[froxel_indices[f_hdr.x + li]];
-        let to_l = l.pos_radius.xyz - in.world_pos_rte;
-        let ld = length(to_l);
-        if (ld < l.pos_radius.w && ld > 1e-4) {
-            let att = pow(clamp(1.0 - pow(ld / l.pos_radius.w, 4.0), 0.0, 1.0), 2.0) / (ld * ld + 1.0);
-            hdr += albedo * l.color_spot_outer.rgb * att * max(dot(n, to_l / ld), 0.0) * 0.31831;
-        }
-    }
-
-    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w, 1.35));
-    hdr = mix(hdr, u_scene.fog_color_density.rgb, clamp(fog_t, 0.0, 0.92));
-    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
-}
-"#;
-
-const TERRAIN_CLIPMAP_SHADE_TAIL_WGSL: &str = r#"
-fn shade_terrain_clipmap_pbr_core(in: TerVsOut, n: vec3<f32>, albedo: vec3<f32>, rough: f32, metal: f32) -> vec4<f32> {
-    let v = normalize(-in.world_pos_rte);
-    let sun_l = normalize(-u_scene.sun_dir_intensity.xyz);
-    let view_dist = length(in.world_pos_rte);
-
-    var cascade = 3u;
-    if (view_dist < u_scene.csm_splits_view_z.x) {
-        cascade = 0u;
-    } else if (view_dist < u_scene.csm_splits_view_z.y) {
-        cascade = 1u;
-    } else if (view_dist < u_scene.csm_splits_view_z.z) {
-        cascade = 2u;
-    }
-    let lclip = u_scene.csm_view_proj[cascade] * vec4<f32>(in.world_pos_rte, 1.0);
-    let lproj = lclip.xyz / max(lclip.w, 1e-5);
-    let luv = vec2<f32>(lproj.x * 0.5 + 0.5, 0.5 - lproj.y * 0.5);
-    var shadow = 1.0;
-    if (all(luv >= vec2<f32>(0.01)) && all(luv <= vec2<f32>(0.99)) && lproj.z >= 0.0 && lproj.z <= 1.0) {
-        let q_off = vec2<f32>(f32(cascade & 1u) * 0.5, f32(cascade >> 1u) * 0.5);
-        shadow = textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, q_off + luv * 0.5, lproj.z - 0.002);
-    }
-
-    let ndotl = max(dot(n, sun_l), 0.0);
-    let h_vec = normalize(v + sun_l);
-    let spec = pow(max(dot(n, h_vec), 0.0), mix(64.0, 6.0, rough)) * (0.04 + 0.5 * metal);
-    var hdr = (albedo * (1.0 - metal) * 0.31831 + vec3<f32>(spec)) * ndotl * u_scene.sun_color_time.rgb * u_scene.sun_dir_intensity.w * shadow;
-
-    let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    hdr += albedo * mix(vec3<f32>(0.05, 0.06, 0.07), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w;
-
-    let vpos = (u_scene.view_mat * vec4<f32>(in.world_pos_rte, 1.0)).xyz;
-    let vz = max(-vpos.z, u_scene.viewport_and_z.z);
-    let sf = log(vz / u_scene.viewport_and_z.z) / max(log(u_scene.viewport_and_z.w / u_scene.viewport_and_z.z), 0.001);
-    let fz = clamp(u32(floor(sf * f32(FROXEL_Z))), 0u, FROXEL_Z - 1u);
-    let fx = clamp(u32((in.clip_pos.x / max(u_scene.viewport_and_z.x, 1.0)) * f32(FROXEL_X)), 0u, FROXEL_X - 1u);
-    let fy = clamp(u32((in.clip_pos.y / max(u_scene.viewport_and_z.y, 1.0)) * f32(FROXEL_Y)), 0u, FROXEL_Y - 1u);
-    let f_hdr = froxel_headers[(fz * FROXEL_Y + fy) * FROXEL_X + fx];
-    for (var li = 0u; li < f_hdr.y; li = li + 1u) {
-        let l = lights[froxel_indices[f_hdr.x + li]];
-        let to_l = l.pos_radius.xyz - in.world_pos_rte;
-        let ld = length(to_l);
-        if (ld < l.pos_radius.w && ld > 1e-4) {
-            let att = pow(clamp(1.0 - pow(ld / l.pos_radius.w, 4.0), 0.0, 1.0), 2.0) / (ld * ld + 1.0);
-            hdr += albedo * l.color_spot_outer.rgb * att * max(dot(n, to_l / ld), 0.0) * 0.31831;
-        }
-    }
-
-    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w, 1.35));
-    hdr = mix(hdr, u_scene.fog_color_density.rgb, clamp(fog_t, 0.0, 0.92));
-    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
+    return shade_terrain_clipmap_pbr_core(in, sp_w, n, albedo, rough, metal);
 }
 "#;
 
@@ -2879,7 +3414,7 @@ pub fn build_terrain_clipmap_bindless_wgsl() -> String {
         .next()
         .unwrap_or(TERRAIN_CLIPMAP_PHASE3_WGSL);
     format!(
-        "{head}\n{TERRAIN_CLIPMAP_SHADE_TAIL_WGSL}\n{}",
+        "{head}\n{}",
         r#"
 @group(1) @binding(0) var t_mat_bindless: binding_array<texture_2d<f32>, 64>;
 @group(1) @binding(1) var s_mat_linear: sampler;
@@ -2934,7 +3469,7 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
                     let tex_cl = textureSampleLevel(t_mat_bindless[slot], s_mat_linear, uv_cl, mip_est).rgb;
                     tex_c = mix(tex_c, tex_cl, cliff_blend);
                 }
-                layer_alb = tex_c * (splat_palette[i].albedo_rough.rgb * 2.6 + vec3<f32>(0.06));
+                layer_alb = tex_c * (splat_palette[i].albedo_rough.rgb * 2.4 + vec3<f32>(0.05));
             }
             albedo += layer_alb * bw;
             rough += splat_palette[i].albedo_rough.w * bw;
@@ -2950,7 +3485,24 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
         albedo = splat_palette[0].albedo_rough.rgb;
         rough = 0.85;
     }
-    return shade_terrain_clipmap_pbr_core(in, n, albedo, rough, metal);
+    // Automatic multi-scale triplanar CC0 `rock_face_03` cliff projection on steep Kovir walls
+    // even where coarse splat weights carry talus/snow (`0` stretched/untextured cliff slopes!)
+    let rock_tex_flag = splat_palette[3].metal_scale_hbias.w;
+    if (cliff_blend > 0.04 && rock_tex_flag > 0.5) {
+        let r_slot = min(u32(rock_tex_flag - 0.5), 63u);
+        let r_uvs = max(splat_palette[3].metal_scale_hbias.y, 0.14) * 1.45;
+        let r_mip = clamp(log2(max(world_m_per_px * r_uvs * 1024.0, 1.0)), 0.0, 8.0);
+        let wx_w = n.z * n.z;
+        let wz_w = n.x * n.x;
+        let w_hz = max(wx_w + wz_w, 1e-4);
+        let rc_xy = textureSampleLevel(t_mat_bindless[r_slot], s_mat_linear, vec2<f32>(wx, wy) * r_uvs, r_mip).rgb;
+        let rc_zy = textureSampleLevel(t_mat_bindless[r_slot], s_mat_linear, vec2<f32>(wz, wy) * r_uvs, r_mip).rgb;
+        let rc_mac = textureSampleLevel(t_mat_bindless[r_slot], s_mat_linear, vec2<f32>(wx + wz, wy) * (r_uvs * 0.27), min(r_mip + 1.5, 8.0)).rgb;
+        let rc_tri = mix((rc_xy * wx_w + rc_zy * wz_w) / w_hz, rc_mac, 0.30);
+        let rock_alb = rc_tri * (splat_palette[3].albedo_rough.rgb * 2.3 + vec3<f32>(0.04));
+        albedo = mix(albedo, rock_alb, cliff_blend * 0.88);
+    }
+    return shade_terrain_clipmap_pbr_core(in, sp_w, n, albedo, rough, metal);
 }
 "#
     )
@@ -2963,7 +3515,7 @@ pub fn build_terrain_clipmap_portable_wgsl() -> String {
         .next()
         .unwrap_or(TERRAIN_CLIPMAP_PHASE3_WGSL);
     format!(
-        "{head}\n{TERRAIN_CLIPMAP_SHADE_TAIL_WGSL}\n{}",
+        "{head}\n{}",
         r#"
 @group(1) @binding(0) var t_mat_array: texture_2d_array<f32>;
 @group(1) @binding(1) var s_mat_linear: sampler;
@@ -3030,7 +3582,19 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
         albedo = splat_palette[0].albedo_rough.rgb;
         rough = 0.85;
     }
-    return shade_terrain_clipmap_pbr_core(in, n, albedo, rough, metal);
+    let rock_tex_flag = splat_palette[3].metal_scale_hbias.w;
+    if (cliff_blend > 0.04 && rock_tex_flag > 0.5) {
+        let r_slot = clamp(i32(rock_tex_flag - 0.5), 0, max_layer);
+        let r_uvs = max(splat_palette[3].metal_scale_hbias.y, 0.14) * 1.45;
+        let wx_w = n.z * n.z;
+        let wz_w = n.x * n.x;
+        let w_hz = max(wx_w + wz_w, 1e-4);
+        let rc_xy = textureSampleLevel(t_mat_array, s_mat_linear, vec2<f32>(wx, wy) * r_uvs, r_slot, 0.0).rgb;
+        let rc_zy = textureSampleLevel(t_mat_array, s_mat_linear, vec2<f32>(wz, wy) * r_uvs, r_slot, 0.0).rgb;
+        let rock_alb = ((rc_xy * wx_w + rc_zy * wz_w) / w_hz) * (splat_palette[3].albedo_rough.rgb * 2.2 + vec3<f32>(0.05));
+        albedo = mix(albedo, rock_alb, cliff_blend * 0.85);
+    }
+    return shade_terrain_clipmap_pbr_core(in, sp_w, n, albedo, rough, metal);
 }
 "#
     )

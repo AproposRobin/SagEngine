@@ -8,14 +8,14 @@ ObjectArchetypeManifest(
     ],
     bounds_local: Aabb(
         min: (
-            -0.29866123,
+            -0.34078464,
             0.0,
-            -0.4328932,
+            -0.48377156,
         ),
         max: (
-            0.29866123,
-            0.3,
-            0.4328932,
+            0.34078464,
+            0.31,
+            0.48377156,
         ),
     ),
     pivot: BottomCenter,
@@ -52,7 +52,7 @@ ObjectArchetypeManifest(
             translation: (
                 0.0,
                 0.18,
-                -0.46,
+                -0.47,
             ),
             rotation_quat: (
                 0.0,

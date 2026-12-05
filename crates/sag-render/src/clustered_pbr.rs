@@ -44,6 +44,9 @@ pub const MAT_TEXTURE_SLOTS: usize = 64;
 const MAT_PORTABLE_DIM: u32 = 64;
 const TERRAIN_HASH_CAP: usize = 512;
 const VNANITE_P2_BRICK_CAP: usize = 65_536;
+const MAX_VNANITE_SPECIES: usize = 8;
+/// Object flag bit (`ids_and_flags.w`) skipping CSM directional shadow casting (e.g. first-person viewmodels).
+pub const OBJ_FLAG_NO_SHADOW_CAST: u32 = 4;
 
 /// Dynamic Spot Light input complementing [`PointLightInput`] in the `16x9x24` 3D Froxel Light Culler.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -560,6 +563,7 @@ pub struct ClusteredPhase3Engine {
     vista_brick_range: [u32; 2],
     first_dag_uploaded: bool,
     hero_tree_mesh_idx: Option<u32>,
+    species_hero_meshes: Vec<Option<u32>>,
 
     // O(1) Spatial-Hashed GPU Clipmap Terrain resident tile buffers
     terrain_u_buf: wgpu::Buffer,
@@ -672,6 +676,7 @@ pub struct ClusteredPhase3Engine {
     band0_depth_bgl: wgpu::BindGroupLayout,
     band0_pbr_bgl: wgpu::BindGroupLayout,
     band0_depth_pipe: wgpu::RenderPipeline,
+    band0_shadow_pipe: wgpu::RenderPipeline,
     band0_pbr_pipe: wgpu::RenderPipeline,
 
     terrain_depth_bgl: wgpu::BindGroupLayout,
@@ -880,26 +885,27 @@ impl ClusteredPhase3Engine {
                 }),
                 usage: ind_usage,
             });
+        let init_b0_stride = init_tree_cap.div_ceil(4).max(1024);
         let band0_hero_indices_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sag_vnanite_band0_hero_p1"),
-            size: (init_tree_cap * 4) as u64,
+            size: (MAX_VNANITE_SPECIES * init_b0_stride * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let band0_hero_indices_p2_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sag_vnanite_band0_hero_p2"),
-            size: (init_tree_cap * 4) as u64,
+            size: (MAX_VNANITE_SPECIES * init_b0_stride * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let band0_draw_args_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sag_vnanite_band0_draw_args_p1"),
-            contents: bytemuck::bytes_of(&DrawIndexedIndirectPod::default()),
+            contents: bytemuck::cast_slice(&[DrawIndexedIndirectPod::default(); MAX_VNANITE_SPECIES]),
             usage: ind_usage,
         });
         let band0_draw_args_p2_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sag_vnanite_band0_draw_args_p2"),
-            contents: bytemuck::bytes_of(&DrawIndexedIndirectPod::default()),
+            contents: bytemuck::cast_slice(&[DrawIndexedIndirectPod::default(); MAX_VNANITE_SPECIES]),
             usage: ind_usage,
         });
 
@@ -1656,6 +1662,16 @@ impl ClusteredPhase3Engine {
                 sb_entry(5, fs, true),
                 sb_entry(6, fs, true),
                 sb_entry(7, fs, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: fs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let vnanite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1751,7 +1767,7 @@ impl ClusteredPhase3Engine {
             cache,
         });
 
-        // Band-0 Hero 3D Tree (`meshopt` opaque triangles + complementary IGN crossfade)
+        // Band-0 Hero 3D Tree (`meshopt` multi-species opaque botanical boughs + hole-free transition + CSM shadows)
         let band0_depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sag_band0_depth_bgl"),
             entries: &[
@@ -1760,11 +1776,17 @@ impl ClusteredPhase3Engine {
                 sb_entry(2, vs, true),
                 sb_entry(3, vs, true),
                 sb_entry(4, vs, true),
+                sb_entry(5, vs, true),
             ],
         });
         let band0_depth_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sag_band0_depth_pl"),
             bind_group_layouts: &[&band0_depth_bgl],
+            push_constant_ranges: &[],
+        });
+        let band0_shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sag_band0_shadow_pl"),
+            bind_group_layouts: &[&band0_depth_bgl, &csm_cascade_bgl],
             push_constant_ranges: &[],
         });
         let band0_depth_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1783,7 +1805,7 @@ impl ClusteredPhase3Engine {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1792,6 +1814,35 @@ impl ClusteredPhase3Engine {
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
                 stencil: Default::default(),
                 bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache,
+        });
+        let band0_shadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sag_band0_shadow_pipe"),
+            layout: Some(&band0_shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &band0_mod,
+                entry_point: Some("vs_band0_hero_shadow"),
+                buffers: std::slice::from_ref(&pos_uv_layout),
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
             }),
             multisample: Default::default(),
             multiview: None,
@@ -1806,8 +1857,9 @@ impl ClusteredPhase3Engine {
                 sb_entry(2, vs, true),
                 sb_entry(3, vs, true),
                 sb_entry(4, vs, true),
+                sb_entry(5, vs, true),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 5,
+                    binding: 6,
                     visibility: fs,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
@@ -1817,14 +1869,14 @@ impl ClusteredPhase3Engine {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 6,
+                    binding: 7,
                     visibility: fs,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
-                sb_entry(7, fs, true),
                 sb_entry(8, fs, true),
                 sb_entry(9, fs, true),
+                sb_entry(10, fs, true),
             ],
         });
         let band0_pbr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1852,7 +1904,7 @@ impl ClusteredPhase3Engine {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -2361,6 +2413,7 @@ impl ClusteredPhase3Engine {
             vista_brick_range: [0, vista_count],
             first_dag_uploaded: false,
             hero_tree_mesh_idx: None,
+            species_hero_meshes: vec![None],
             terrain_u_buf,
             terrain_rings_buf,
             terrain_tile_metas_buf,
@@ -2457,6 +2510,7 @@ impl ClusteredPhase3Engine {
             band0_depth_bgl,
             band0_pbr_bgl,
             band0_depth_pipe,
+            band0_shadow_pipe,
             band0_pbr_pipe,
             terrain_depth_bgl,
             terrain_pbr_bgl,
@@ -2925,16 +2979,22 @@ impl ClusteredPhase3Engine {
             .fold(0.36f32, f32::max);
         let span = Vec3::from(dag.bounds.max) - Vec3::from(dag.bounds.min);
         let bound_r = (span * 0.5).length().max(2.0);
+        let hero_mat_id = hero_id
+            .and_then(|id| self.registered_meshes.get(id as usize))
+            .map(|m| m.material_id)
+            .unwrap_or(0);
         let sp_entry = VNaniteSpeciesGpu {
             brick_ranges: [fine_start, fine_count, coarse_start, coarse_count],
-            errors_and_radius: [fine_err_m, coarse_err_m, bound_r, hero_id.unwrap_or(0) as f32],
+            errors_and_radius: [fine_err_m, coarse_err_m, bound_r, hero_mat_id as f32],
         };
         if !self.first_dag_uploaded {
             self.species_cpu[0] = sp_entry;
+            self.species_hero_meshes[0] = hero_id;
             self.first_dag_uploaded = true;
             self.hero_tree_mesh_idx = hero_id;
         } else {
             self.species_cpu.push(sp_entry);
+            self.species_hero_meshes.push(hero_id);
             if self.hero_tree_mesh_idx.is_none() {
                 self.hero_tree_mesh_idx = hero_id;
             }
@@ -3124,23 +3184,27 @@ impl ClusteredPhase3Engine {
 
     /// Reads back `(band0_hero_instances, band1_and_band2_visible_bricks)` written by GPU `cs_cull_vnanite_trees`!
     pub fn readback_vnanite_cull_counts(&self, ctx: &SharedGpuContext) -> (u32, u32) {
+        let b0_bytes = (MAX_VNANITE_SPECIES * 20) as u64;
         let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sag_vnanite_counts_readback"),
-            size: 36,
+            size: b0_bytes + 16,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mut enc = ctx.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.band0_draw_args_buf, 0, &staging, 0, 20);
-        enc.copy_buffer_to_buffer(&self.vnanite_draw_args_buf, 0, &staging, 20, 16);
+        enc.copy_buffer_to_buffer(&self.band0_draw_args_buf, 0, &staging, 0, b0_bytes);
+        enc.copy_buffer_to_buffer(&self.vnanite_draw_args_buf, 0, &staging, b0_bytes, 16);
         ctx.queue.submit(std::iter::once(enc.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         ctx.device.poll(wgpu::Maintain::Wait);
         let mapped = slice.get_mapped_range();
         let words: &[u32] = bytemuck::cast_slice(&mapped);
-        let band0 = words[1];
-        let band1 = words[6];
+        let mut band0 = 0u32;
+        for s in 0..MAX_VNANITE_SPECIES {
+            band0 = band0.saturating_add(words[s * 5 + 1]);
+        }
+        let band1 = words[MAX_VNANITE_SPECIES * 5 + 1];
         drop(mapped);
         staging.unmap();
         (band0, band1)
@@ -3297,15 +3361,16 @@ impl ClusteredPhase3Engine {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let b0_stride = self.trees_cap.div_ceil(4).max(1024);
             self.band0_hero_indices_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sag_vnanite_band0_hero_p1"),
-                size: (self.trees_cap * 4) as u64,
+                size: (MAX_VNANITE_SPECIES * b0_stride * 4) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             self.band0_hero_indices_p2_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sag_vnanite_band0_hero_p2"),
-                size: (self.trees_cap * 4) as u64,
+                size: (MAX_VNANITE_SPECIES * b0_stride * 4) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -3530,15 +3595,16 @@ impl ClusteredPhase3Engine {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let b0_stride = self.trees_cap.div_ceil(4).max(1024);
             self.band0_hero_indices_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sag_vnanite_band0_hero_p1"),
-                size: (self.trees_cap * 4) as u64,
+                size: (MAX_VNANITE_SPECIES * b0_stride * 4) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             self.band0_hero_indices_p2_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sag_vnanite_band0_hero_p2"),
-                size: (self.trees_cap * 4) as u64,
+                size: (MAX_VNANITE_SPECIES * b0_stride * 4) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -3606,28 +3672,42 @@ impl ClusteredPhase3Engine {
                 bytemuck::bytes_of(&zero_vbrick_args),
             );
         }
-        let (hero_ic, hero_fi, hero_bv, hero_mat_id) = self
-            .hero_tree_mesh_idx
-            .and_then(|id| self.registered_meshes.get(id as usize))
-            .map(|m| (m.lods[0].0, m.lods[0].1, m.base_vertex, m.material_id))
-            .unwrap_or((0, 0, 0, 0));
-        let zero_band0_args = DrawIndexedIndirectPod {
-            index_count: hero_ic,
-            instance_count: 0,
-            first_index: hero_fi,
-            base_vertex: hero_bv,
-            first_instance: 0,
-        };
+        let b0_stride = self.trees_cap.div_ceil(4).max(1024) as u32;
+        let active_b0_draws = self.species_cpu.len().clamp(1, MAX_VNANITE_SPECIES);
+        let mut any_band0_mesh = false;
+        let zero_band0_args: [DrawIndexedIndirectPod; MAX_VNANITE_SPECIES] =
+            std::array::from_fn(|s| {
+                let mesh_opt = self
+                    .species_hero_meshes
+                    .get(s)
+                    .copied()
+                    .flatten()
+                    .or(if s == 0 { self.hero_tree_mesh_idx } else { None });
+                let (ic, fi, bv) = mesh_opt
+                    .and_then(|id| self.registered_meshes.get(id as usize))
+                    .map(|m| (m.lods[0].0, m.lods[0].1, m.base_vertex))
+                    .unwrap_or((0, 0, 0));
+                if ic > 0 {
+                    any_band0_mesh = true;
+                }
+                DrawIndexedIndirectPod {
+                    index_count: ic,
+                    instance_count: 0,
+                    first_index: fi,
+                    base_vertex: bv,
+                    first_instance: (s as u32) * b0_stride,
+                }
+            });
         queue.write_buffer(
             &self.band0_draw_args_buf,
             0,
-            bytemuck::bytes_of(&zero_band0_args),
+            bytemuck::cast_slice(&zero_band0_args),
         );
         if self.has_valid_prev_hiz && tree_count > 0 {
             queue.write_buffer(
                 &self.band0_draw_args_p2_buf,
                 0,
-                bytemuck::bytes_of(&zero_band0_args),
+                bytemuck::cast_slice(&zero_band0_args),
             );
         }
 
@@ -3870,7 +3950,7 @@ impl ClusteredPhase3Engine {
                 self.vista_brick_range[0],
                 self.vista_brick_range[1],
                 self.species_cpu.len() as u32,
-                hero_mat_id,
+                b0_stride,
             ],
             hiz_cam_shift_and_phase: [hiz_shift_p1.x, hiz_shift_p1.y, hiz_shift_p1.z, 1.0],
         };
@@ -4317,6 +4397,10 @@ impl ClusteredPhase3Engine {
                     binding: 4,
                     resource: self.materials_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.species_buf.as_entire_binding(),
+                },
             ],
         });
         let band0_depth_bg_p2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4342,6 +4426,10 @@ impl ClusteredPhase3Engine {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: self.materials_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.species_buf.as_entire_binding(),
                 },
             ],
         });
@@ -4371,22 +4459,26 @@ impl ClusteredPhase3Engine {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.shadow_atlas_view),
+                    resource: self.species_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&self.shadow_cmp_sampler),
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_atlas_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: self.lights_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_cmp_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: self.froxel_headers_buf.as_entire_binding(),
+                    resource: self.lights_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
+                    resource: self.froxel_headers_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
                     resource: self.froxel_indices_buf.as_entire_binding(),
                 },
             ],
@@ -4505,6 +4597,10 @@ impl ClusteredPhase3Engine {
                     binding: 7,
                     resource: self.froxel_indices_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.hiz_mip_read_views[0]),
+                },
             ],
         });
 
@@ -4597,13 +4693,27 @@ impl ClusteredPhase3Engine {
                 }
             }
             if run_two_phase && tree_count > 0 {
-                if hero_ic > 0 {
+                if any_band0_mesh {
                     dpass.set_pipeline(&self.band0_depth_pipe);
                     dpass.set_bind_group(0, &band0_depth_bg, &[]);
                     dpass.set_vertex_buffer(0, self.pos_uv_mega.slice(..));
                     dpass.set_index_buffer(self.index_mega.slice(..), wgpu::IndexFormat::Uint32);
-                    dpass.draw_indexed_indirect(&self.band0_draw_args_buf, 0);
-                    indirect_draws += 1;
+                    if can_mdi {
+                        dpass.multi_draw_indexed_indirect(
+                            &self.band0_draw_args_buf,
+                            0,
+                            active_b0_draws as u32,
+                        );
+                        indirect_draws += 1;
+                    } else {
+                        for s in 0..active_b0_draws {
+                            dpass.draw_indexed_indirect(
+                                &self.band0_draw_args_buf,
+                                (s * 20) as u64,
+                            );
+                            indirect_draws += 1;
+                        }
+                    }
                 }
                 dpass.set_pipeline(&self.vnanite_depth_pipe);
                 dpass.set_bind_group(0, &vnanite_shadow_bg, &[]);
@@ -4672,7 +4782,7 @@ impl ClusteredPhase3Engine {
                         }
                     }
                     if tree_count > 0 {
-                        if hero_ic > 0 {
+                        if any_band0_mesh {
                             dpass.set_pipeline(&self.band0_depth_pipe);
                             dpass.set_bind_group(0, &band0_depth_bg_p2, &[]);
                             dpass.set_vertex_buffer(0, self.pos_uv_mega.slice(..));
@@ -4680,7 +4790,20 @@ impl ClusteredPhase3Engine {
                                 self.index_mega.slice(..),
                                 wgpu::IndexFormat::Uint32,
                             );
-                            dpass.draw_indexed_indirect(&self.band0_draw_args_p2_buf, 0);
+                            if can_mdi {
+                                dpass.multi_draw_indexed_indirect(
+                                    &self.band0_draw_args_p2_buf,
+                                    0,
+                                    active_b0_draws as u32,
+                                );
+                            } else {
+                                for s in 0..active_b0_draws {
+                                    dpass.draw_indexed_indirect(
+                                        &self.band0_draw_args_p2_buf,
+                                        (s * 20) as u64,
+                                    );
+                                }
+                            }
                         }
                         dpass.set_pipeline(&self.vnanite_depth_pipe);
                         dpass.set_bind_group(0, &vnanite_shadow_bg_p2, &[]);
@@ -4741,13 +4864,27 @@ impl ClusteredPhase3Engine {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                if hero_ic > 0 {
+                if any_band0_mesh {
                     dpass.set_pipeline(&self.band0_depth_pipe);
                     dpass.set_bind_group(0, &band0_depth_bg, &[]);
                     dpass.set_vertex_buffer(0, self.pos_uv_mega.slice(..));
                     dpass.set_index_buffer(self.index_mega.slice(..), wgpu::IndexFormat::Uint32);
-                    dpass.draw_indexed_indirect(&self.band0_draw_args_buf, 0);
-                    indirect_draws += 1;
+                    if can_mdi {
+                        dpass.multi_draw_indexed_indirect(
+                            &self.band0_draw_args_buf,
+                            0,
+                            active_b0_draws as u32,
+                        );
+                        indirect_draws += 1;
+                    } else {
+                        for s in 0..active_b0_draws {
+                            dpass.draw_indexed_indirect(
+                                &self.band0_draw_args_buf,
+                                (s * 20) as u64,
+                            );
+                            indirect_draws += 1;
+                        }
+                    }
                 }
                 dpass.set_pipeline(&self.vnanite_depth_pipe);
                 dpass.set_bind_group(0, &vnanite_shadow_bg, &[]);
@@ -4797,10 +4934,33 @@ impl ClusteredPhase3Engine {
                     }
                 }
                 if tree_count > 0 {
-                    spass.set_pipeline(&self.vnanite_shadow_pipe);
-                    spass.set_bind_group(0, &vnanite_shadow_bg, &[]);
-                    spass.set_bind_group(1, &self.csm_cascade_bgs[c], &[]);
-                    spass.draw_indirect(&self.vnanite_draw_args_buf, 0);
+                    if any_band0_mesh && c < 2 {
+                        spass.set_pipeline(&self.band0_shadow_pipe);
+                        spass.set_bind_group(0, &band0_depth_bg, &[]);
+                        spass.set_bind_group(1, &self.csm_cascade_bgs[c], &[]);
+                        spass.set_vertex_buffer(0, self.pos_uv_mega.slice(..));
+                        spass.set_index_buffer(self.index_mega.slice(..), wgpu::IndexFormat::Uint32);
+                        if can_mdi {
+                            spass.multi_draw_indexed_indirect(
+                                &self.band0_draw_args_buf,
+                                0,
+                                active_b0_draws as u32,
+                            );
+                        } else {
+                            for s in 0..active_b0_draws {
+                                spass.draw_indexed_indirect(
+                                    &self.band0_draw_args_buf,
+                                    (s * 20) as u64,
+                                );
+                            }
+                        }
+                    }
+                    if c >= 1 {
+                        spass.set_pipeline(&self.vnanite_shadow_pipe);
+                        spass.set_bind_group(0, &vnanite_shadow_bg, &[]);
+                        spass.set_bind_group(1, &self.csm_cascade_bgs[c], &[]);
+                        spass.draw_indirect(&self.vnanite_draw_args_buf, 0);
+                    }
                 }
             }
         }
@@ -4926,14 +5086,28 @@ impl ClusteredPhase3Engine {
                 }
             }
             if tree_count > 0 {
-                if hero_ic > 0 {
+                if any_band0_mesh {
                     rpass.set_pipeline(&self.band0_pbr_pipe);
                     rpass.set_bind_group(0, &band0_pbr_bg, &[]);
                     rpass.set_vertex_buffer(0, self.pos_uv_mega.slice(..));
                     rpass.set_vertex_buffer(1, self.shading_mega.slice(..));
                     rpass.set_index_buffer(self.index_mega.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed_indirect(&self.band0_draw_args_buf, 0);
-                    indirect_draws += 1;
+                    if can_mdi {
+                        rpass.multi_draw_indexed_indirect(
+                            &self.band0_draw_args_buf,
+                            0,
+                            active_b0_draws as u32,
+                        );
+                        indirect_draws += 1;
+                    } else {
+                        for s in 0..active_b0_draws {
+                            rpass.draw_indexed_indirect(
+                                &self.band0_draw_args_buf,
+                                (s * 20) as u64,
+                            );
+                            indirect_draws += 1;
+                        }
+                    }
                 }
                 rpass.set_pipeline(&self.vnanite_sggx_pipe);
                 rpass.set_bind_group(0, &vnanite_bg, &[]);

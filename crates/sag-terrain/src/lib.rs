@@ -486,16 +486,36 @@ impl TerrainCellTile {
                 let wx = ox + lx;
                 let dx = (wx - pass_cx).abs();
 
-                let wall_t = ((dx - half_w * 0.36) / half_w).clamp(0.0, 2.2);
-                let smooth_wall = wall_t * wall_t * (1.22 - 0.20 * wall_t.min(1.6));
-                let crag0 = 1.0 - math::sin_f32(wx * 0.014 + wz * 0.011 + seed_phase).abs();
-                let crag1 = math::sin_f32(wx * 0.029 - wz * 0.024 + 0.9) * 0.32;
-                let micro = math::sin_f32(wx * 0.072) * math::cos_f32(wz * 0.078) * 0.65;
-                let grade = math::sin_f32(wz * 0.0036) * 4.5 - wz * 0.012;
-                let h = pass_floor_m
-                    + grade
-                    + smooth_wall * ridge_amp * (0.68 + 0.52 * crag0 + crag1)
-                    + micro * wall_t.clamp(0.15, 1.0);
+                let wall_t = ((dx - half_w * 0.34) / half_w).clamp(0.0, 2.3);
+                // Peaked alpine ridge crest (rises steeply above timberline into craggy snow-streaked Kovir horns!)
+                let w2 = wall_t * wall_t;
+                let crest_env = (w2 / (0.38 + w2 * 0.72)) * (1.26 - 0.14 * (wall_t - 1.15).max(0.0));
+                let horn_a = 1.0 - math::sin_f32(wz * 0.0155 + wx * 0.0075 + seed_phase).abs();
+                let horn_b = 1.0 - math::cos_f32(wx * 0.029 - wz * 0.024 + 0.85).abs();
+                let arête = 1.0 - math::sin_f32(wx * 0.052 + wz * 0.041 - seed_phase * 0.7).abs();
+                let arête_fine = 1.0 - math::cos_f32(wx * 0.145 + wz * 0.118 + 0.4).abs();
+                let couloir_gully = math::sin_f32(wz * 0.058 + wx * 0.021 + seed_phase * 1.6);
+                let crag_micro = (arête * arête * 7.8 - 2.4)
+                    + (1.0 - math::cos_f32(wx * 0.115 - wz * 0.098).abs()) * 3.4
+                    + (arête_fine * arête_fine * 1.8 - 0.5);
+                let ridge_shape = 0.42
+                    + 0.72 * horn_a * horn_a
+                    + 0.42 * horn_b * horn_b
+                    + 0.18 * couloir_gully;
+
+                // Distant northern Kovir massif backdrop (`wz < -185m`) framing the horizon behind the gatehouse!
+                let north_t = ((-wz - 185.0) / 135.0).clamp(0.0, 1.45);
+                let north_horn = 1.0 - math::sin_f32(wx * 0.018 + 0.55).abs();
+                let north_spur = 1.0 - math::cos_f32(wx * 0.037 - wz * 0.015).abs();
+                let north_crag = 1.0 - math::sin_f32(wx * 0.078 + wz * 0.034 - 0.9).abs();
+                let north_massif = north_t * north_t / (0.44 + north_t * north_t * 0.80)
+                    * ridge_amp
+                    * (0.44 + 0.66 * north_horn * north_horn + 0.30 * north_spur + 0.16 * north_crag * north_crag);
+
+                let grade = math::sin_f32(wz * 0.0036) * 4.0 - wz * 0.010;
+                let wall_elev = (crest_env * ridge_amp * ridge_shape).max(north_massif);
+                let crag_mask = ((wall_elev / ridge_amp.max(8.0)) * 1.65).clamp(0.0, 1.0);
+                let h = pass_floor_m + grade + wall_elev + crag_micro * crag_mask;
 
                 let idx = iz * TERRAIN_TILE_RES + ix;
                 tile.heights_m[idx] = h;
@@ -521,12 +541,12 @@ impl TerrainCellTile {
                     tile.exclusion_mask_u8[idx] =
                         ((road_t * 255.0).round().clamp(0.0, 255.0)) as u8;
                 } else {
-                    // Dense alpine timberline forest on mid-slopes; sparse above snowline
+                    // Dense sub-alpine forest on valley flanks; thins cleanly at timberline below bare granite & snow!
                     let h = tile.heights_m[idx];
                     let treeline_fade =
-                        (1.0 - ((h - snowline_m * 0.78) / (snowline_m * 0.25)).clamp(0.0, 1.0))
+                        (1.0 - ((h - snowline_m * 0.62) / (snowline_m * 0.24)).clamp(0.0, 1.0))
                             .clamp(0.0, 1.0);
-                    tile.foliage_density_u8[idx] = (188.0 * treeline_fade).round() as u8;
+                    tile.foliage_density_u8[idx] = (196.0 * treeline_fade).round() as u8;
                 }
             }
         }
@@ -676,19 +696,22 @@ impl TerrainCellTile {
                 if moisture > 0.45 {
                     w.paint_layer(1, ((moisture - 0.45) * 1.6).clamp(0.0, 0.85));
                 }
-                // Scree on moderate slopes
-                if slope_cos < 0.84 {
-                    w.paint_layer(4, ((0.84 - slope_cos) * 4.5).clamp(0.0, 0.75));
+                // Scree & talus aprons on moderate slopes
+                if slope_cos < 0.85 {
+                    w.paint_layer(4, ((0.85 - slope_cos) * 4.2).clamp(0.0, 0.72));
                 }
-                // Granite cliff rock on steep faces
-                if slope_cos < 0.72 {
-                    w.paint_layer(3, ((0.72 - slope_cos) * 5.5).clamp(0.0, 1.0));
+                // Exposed Kovir granite cliff rock on steep mountain faces
+                if slope_cos < 0.76 {
+                    w.paint_layer(3, ((0.76 - slope_cos) * 4.8).clamp(0.0, 1.0));
                 }
-                // High-altitude snow on alpine peaks, couloirs, and upper ridges
-                if h > snow_h * 0.52 && slope_cos > 0.14 {
-                    let alt_t = ((h - snow_h * 0.52) / (snow_h * 0.26)).clamp(0.0, 0.98);
-                    let slope_t = ((slope_cos - 0.12) / 0.34).clamp(0.45, 1.0);
-                    w.paint_layer(5, alt_t * slope_t);
+                // High-altitude snow on alpine ledges, ridges, and concave couloir gullies
+                // (steep vertical granite faces shed snow cleanly, revealing dark craggy rock!)
+                let gully_catch = ((moisture - 0.52) * 1.6).clamp(0.0, 0.26);
+                let eff_slope = slope_cos + gully_catch;
+                if h > snow_h * 0.60 && eff_slope > 0.65 {
+                    let alt_t = ((h - snow_h * 0.60) / (snow_h * 0.32)).clamp(0.0, 0.94);
+                    let ledge_t = ((eff_slope - 0.65) / 0.25).clamp(0.0, 1.0);
+                    w.paint_layer(5, (alt_t * ledge_t).clamp(0.0, 0.92));
                 }
                 self.splats[idx] = w;
             }

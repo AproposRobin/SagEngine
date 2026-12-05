@@ -84,19 +84,16 @@ fn kovir_outpost_fps_loads_terrain_plugin_steps_deterministically_and_captures_p
     let mut combat_run = EngineRunner::load(&kovir_root, false).expect("load kovir combat");
     let target_west = EntityId(4294967318);
     let ranger_id = EntityId(4294967298);
-    {
-        let rt_arc = combat_run.shared_runtime();
-        let mut rt_guard = rt_arc.write();
-        let rt = &mut *rt_guard;
-        assert!(rt.world.is_alive(target_west), "RuneTargetWest starts alive");
+    combat_run.with_world_physics_mut(|world, physics, _| {
+        assert!(world.is_alive(target_west), "RuneTargetWest starts alive");
         // Place Ranger 10m south of RuneTargetWest facing straight -Z at it
-        let mut tf = *rt.world.get_local_transform(ranger_id).unwrap();
+        let mut tf = *world.get_local_transform(ranger_id).unwrap();
         tf.position = Vec3::new(-4.6, 6.0, -14.5);
         tf.rotation = Quat::IDENTITY;
-        rt.world.set_local_transform(ranger_id, tf).unwrap();
-        rt.physics.rebuild_from_world(&rt.world);
-        rt.world.sync_hierarchy();
-    }
+        world.set_local_transform(ranger_id, tf).unwrap();
+        physics.rebuild_from_world(world);
+        world.sync_hierarchy();
+    });
     for tick in 0..35u32 {
         let inp = InputFrame {
             move_dir: Vec3::ZERO,
@@ -106,14 +103,12 @@ fn kovir_outpost_fps_loads_terrain_plugin_steps_deterministically_and_captures_p
         };
         combat_run.step_fixed(&inp, DEFAULT_FIXED_DT, false);
     }
-    {
-        let rt_arc = combat_run.shared_runtime();
-        let rt = rt_arc.read();
+    combat_run.with_world_physics_mut(|world, _, _| {
         assert!(
-            !rt.world.is_alive(target_west),
+            !world.is_alive(target_west),
             "Ballistic crossbow bolt must destroy RuneTargetWest (50 HP) on hit!"
         );
-    }
+    });
     assert_eq!(
         combat_run
             .hud_telemetry_state()
@@ -248,22 +243,18 @@ fn whispering_woods_scatters_over_20k_vnanite_trees_and_animates_living_ecology(
     }
 
     // Regression check: moving terrestrial wildlife must conform to TerrainWorld heightfield (never underground!)
-    {
-        let rt_arc = run_a.shared_runtime();
-        let rt = rt_arc.read();
-        for eid in rt.world.entities() {
-            let Some(meta) = rt.world.get_semantic_meta(eid) else {
+    run_a.with_world_physics_mut(|world, _, terrain| {
+        for eid in world.entities() {
+            let Some(meta) = world.get_semantic_meta(eid) else {
                 continue;
             };
             if !meta.role.eq_ignore_ascii_case("wildlife") {
                 continue;
             }
-            let pos = rt.world.get_local_transform(eid).unwrap().position;
+            let pos = world.get_local_transform(eid).unwrap().position;
             if meta.slot_id.contains("hawk") {
                 assert!(pos.y > 20.0, "Soaring hawk must stay airborne, got y={}", pos.y);
-            } else if let Some((ground_y, _)) =
-                rt.terrain.sample_height_and_normal(pos.x, pos.z)
-            {
+            } else if let Some((ground_y, _)) = terrain.sample_height_and_normal(pos.x, pos.z) {
                 assert!(
                     (pos.y - ground_y).abs() < 0.25,
                     "Terrestrial wildlife {} at {:?} must snap to terrain y={ground_y}",
@@ -272,5 +263,5 @@ fn whispering_woods_scatters_over_20k_vnanite_trees_and_animates_living_ecology(
                 );
             }
         }
-    }
+    });
 }

@@ -16,8 +16,8 @@ pub use clustered_pbr::{
     compute_stabilized_csm_cascades, extract_frustum_planes, ClusteredPhase3Engine,
     DrawIndexedIndirectPod, DrawIndirectPod, GpuMaterialRecord, GpuObjectRecord,
     HorizonVistaCellInput, Phase3FrameTelemetry, Phase3SceneInput, PostTonemapLineVertex,
-    SpotLightInput, FROXEL_COUNT, MAT_TEXTURE_SLOTS, MAX_CLUSTERED_LIGHTS, SHADOW_ATLAS_DIM,
-    SHADOW_CASCADE_DIM,
+    SpotLightInput, FROXEL_COUNT, MAT_TEXTURE_SLOTS, MAX_CLUSTERED_LIGHTS,
+    OBJ_FLAG_NO_SHADOW_CAST, SHADOW_ATLAS_DIM, SHADOW_CASCADE_DIM,
 };
 pub use phase3_shaders::{
     build_clustered_pbr_bindless_wgsl, build_clustered_pbr_portable_wgsl, FROXEL_LIGHT_CULL_WGSL,
