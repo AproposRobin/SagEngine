@@ -84,14 +84,16 @@ impl Default for BakedConfigTable {
 
 impl BakedConfigTable {
     pub fn new() -> Self {
-        Self {
+        let mut table = Self {
             slots: Vec::new(),
             slab: Vec::new(),
             by_name: BTreeMap::new(),
             by_hash: BTreeMap::new(),
             by_type: BTreeMap::new(),
-            bake_hash: hash_bytes_u64(RODATA_MAGIC),
-        }
+            bake_hash: 0,
+        };
+        table.recompute_hash();
+        table
     }
 
     /// Number of registered config structs.

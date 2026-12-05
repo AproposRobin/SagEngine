@@ -66,6 +66,58 @@ impl ConfigStore {
         self.baked.sync_from_store(&docs_snapshot);
     }
 
+    /// Builds a deterministic `.rodata` [`BakedConfigTable`] covering every loaded [`ConfigDocument`]
+    /// and field in sorted `(doc_name, field_name)` order (`sag build --release`, `sag-server`, `sag-gateway`).
+    pub fn build_canonical_baked_table(&self) -> BakedConfigTable {
+        let mut tbl = BakedConfigTable::new();
+        for (doc_name, doc) in &self.docs {
+            if doc.fields.is_empty() {
+                let _ = tbl.register_pod(doc_name, 0.0f32, None);
+                continue;
+            }
+            for (field_name, fdef) in &doc.fields {
+                let key = format!("{doc_name}.{field_name}");
+                match &fdef.value {
+                    ConfigValue::Float(v) => {
+                        let fv = (*v as f32).to_bits();
+                        let canon = if fv == 0x8000_0000 { 0u32 } else { fv };
+                        let _ = tbl.register_pod(&key, canon, None);
+                    }
+                    ConfigValue::Int(i) => {
+                        let _ = tbl.register_pod(&key, *i, None);
+                    }
+                    ConfigValue::Bool(b) => {
+                        let _ = tbl.register_pod(&key, u32::from(*b), None);
+                    }
+                    ConfigValue::Vec3(v) => {
+                        let canon = [
+                            if v[0] == 0.0 { 0.0 } else { v[0] },
+                            if v[1] == 0.0 { 0.0 } else { v[1] },
+                            if v[2] == 0.0 { 0.0 } else { v[2] },
+                        ];
+                        let _ = tbl.register_pod(&key, canon, None);
+                    }
+                    ConfigValue::String(s) => {
+                        let _ = tbl.register_pod(&key, sag_kernel::hash_str_u64(s), None);
+                    }
+                }
+            }
+        }
+        tbl
+    }
+
+    /// Returns the deterministic 64-bit `config_bake_hash` used by `sag-net` 2-RTT handshakes:
+    /// prefers an explicitly loaded `.rodata` `BakedConfigTable` (`configs.sagcfg`) when non-empty,
+    /// otherwise hashes [`Self::build_canonical_baked_table`] so uncooked dev clients/servers and
+    /// cooked shipping builds produce the exact same hash!
+    pub fn canonical_bake_hash(&self) -> u64 {
+        if !self.baked.is_empty() {
+            self.baked.bake_hash()
+        } else {
+            self.build_canonical_baked_table().bake_hash()
+        }
+    }
+
     fn clone_without_baked(&self) -> Self {
         Self {
             docs: self.docs.clone(),

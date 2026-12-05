@@ -158,7 +158,7 @@ enum Commands {
         out_dir: Option<PathBuf>,
     },
 
-    /// [16a] Cook CAS assets into `.sagpak` and package standalone project build.
+    /// [16a] Cook CAS assets into `.sagpak`, bake `BakedConfigTable` `.rodata`, and package standalone project build.
     Build {
         #[arg(long)]
         release: bool,
@@ -166,6 +166,9 @@ enum Commands {
         target: Option<String>,
         #[arg(long)]
         strict_no_proxies: bool,
+        /// Also stage stripped headless `sag-server` dedicated server alongside game executable
+        #[arg(long)]
+        server: bool,
     },
 
     /// [16b] Run project in standalone or development runner mode.
@@ -415,11 +418,52 @@ enum NetCommands {
         nodes: u16,
         #[arg(long, default_value_t = 120)]
         ticks: u32,
+        /// Optional wall/sim duration string (e.g. `30s`, `500ms`, `2m`) converted to `60 Hz` ticks
+        #[arg(long)]
+        duration: Option<String>,
         #[arg(long, default_value_t = 40)]
         rtt_ms: u32,
+        #[arg(long, default_value_t = 0)]
+        jitter_ms: u32,
         #[arg(long, default_value_t = 0.0)]
         loss: f32,
+        #[arg(long, default_value_t = 0.0)]
+        reorder: f32,
+        #[arg(long)]
+        verify_possession_handoffs: bool,
+        #[arg(long)]
+        verify_cell_handoffs: bool,
+        #[arg(long)]
+        verify_hot_split: bool,
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
     },
+}
+
+fn parse_duration_to_ticks_60hz(raw: &str) -> Result<u32, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    let secs: f64 = if let Some(ms_str) = s.strip_suffix("ms") {
+        let ms: f64 = ms_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --duration '{raw}'"))?;
+        ms / 1000.0
+    } else if let Some(m_str) = s.strip_suffix('m') {
+        let mins: f64 = m_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --duration '{raw}'"))?;
+        mins * 60.0
+    } else {
+        let sec_str = s.strip_suffix('s').unwrap_or(&s).trim();
+        sec_str
+            .parse()
+            .map_err(|_| format!("invalid --duration '{raw}' (expected e.g. 30s or 500ms)"))?
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!("--duration '{raw}' must be > 0"));
+    }
+    Ok(((secs * 60.0).round() as u32).max(1))
 }
 
 fn parse_token_budget(s: &str) -> Result<usize, String> {
@@ -806,21 +850,41 @@ fn build_rpc_call(
                     topology,
                     nodes,
                     ticks,
+                    duration,
                     rtt_ms,
+                    jitter_ms,
                     loss,
+                    reorder,
+                    verify_possession_handoffs,
+                    verify_cell_handoffs,
+                    verify_hot_split,
+                    seed,
                 },
-        } => (
-            "net.verify".to_string(),
-            serde_json::json!({
-                "clients": clients,
-                "topology": topology,
-                "nodes": nodes,
-                "ticks": ticks,
-                "rtt_ms": rtt_ms,
-                "loss": loss,
-            }),
-            false,
-        ),
+        } => {
+            let resolved_ticks = if let Some(ref dur) = duration {
+                parse_duration_to_ticks_60hz(dur).map_err(CliError::Message)?
+            } else {
+                *ticks
+            };
+            (
+                "net.verify".to_string(),
+                serde_json::json!({
+                    "clients": clients,
+                    "topology": topology,
+                    "nodes": nodes,
+                    "ticks": resolved_ticks,
+                    "rtt_ms": rtt_ms,
+                    "jitter_ms": jitter_ms,
+                    "loss": loss,
+                    "reorder": reorder,
+                    "verify_possession_handoffs": verify_possession_handoffs,
+                    "verify_cell_handoffs": verify_cell_handoffs,
+                    "verify_hot_split": verify_hot_split,
+                    "seed": seed,
+                }),
+                false,
+            )
+        }
 
         Commands::Capture {
             camera,
@@ -860,7 +924,14 @@ fn execute_local_toolchain_command(cli: &Cli) -> Result<serde_json::Value, CliEr
             release,
             target,
             strict_no_proxies,
-        } => cook_and_build_project(&cli.project, *release, target.as_deref(), *strict_no_proxies),
+            server,
+        } => cook_and_build_project(
+            &cli.project,
+            *release,
+            target.as_deref(),
+            *strict_no_proxies,
+            *server,
+        ),
 
         Commands::Run { dev, ticks } => {
             let rt = ProjectRuntime::load_project(&cli.project)?;
@@ -985,7 +1056,8 @@ export_wasm_plugin!(ScaffoldedPlugin);
 }
 
 fn check_plugin_diagnostics(project: &Path, name: &str) -> Result<serde_json::Value, CliError> {
-    let manifest_path = project.join("plugins").join(name).join("Cargo.toml");
+    let plugin_dir = project.join("plugins").join(name);
+    let manifest_path = plugin_dir.join("Cargo.toml");
     if !manifest_path.is_file() {
         return Err(CliError::Message(format!(
             "[SAG_E038_PLUGIN_NOT_FOUND] Plugin manifest not found at {}",
@@ -993,15 +1065,25 @@ fn check_plugin_diagnostics(project: &Path, name: &str) -> Result<serde_json::Va
         )));
     }
 
-    let output = Command::new("cargo")
-        .args([
-            "check",
-            "--manifest-path",
-            &manifest_path.display().to_string(),
-            "--message-format=json",
-            "--offline",
-        ])
-        .output()?;
+    let check_cache = project.join(".sag_cache").join("plugin_check");
+    std::fs::create_dir_all(&check_cache)?;
+    let effective_manifest = sag_plugins::builder::ensure_standalone_plugin_manifest(
+        &plugin_dir,
+        &manifest_path,
+        &check_cache,
+    )?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "check",
+        "--manifest-path",
+        &effective_manifest.display().to_string(),
+        "--message-format=json",
+        "--offline",
+    ]);
+    #[cfg(target_os = "windows")]
+    sag_plugins::builder::apply_windows_msvc_env(&mut cmd);
+    let output = cmd.output()?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut diagnostics = Vec::new();
@@ -1038,11 +1120,109 @@ fn check_plugin_diagnostics(project: &Path, name: &str) -> Result<serde_json::Va
     }))
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if p.is_file() {
+            let _ = std::fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn locate_engine_binary(bin_stem: &str, prefer_release: bool, with_net: bool) -> Option<PathBuf> {
+    let ext = std::env::consts::EXE_EXTENSION;
+    let file_name = if ext.is_empty() {
+        bin_stem.to_string()
+    } else {
+        format!("{bin_stem}.{ext}")
+    };
+
+    let ws_root_opt = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent);
+
+    // 1. When `prefer_release` is true and workspace `target/release` is available, prefer (or build) release binary first!
+    if prefer_release {
+        if let Some(ws_root) = ws_root_opt {
+            let rel_cand = ws_root.join("target").join("release").join(&file_name);
+            if rel_cand.is_file() {
+                return Some(rel_cand);
+            }
+            if !cfg!(test) && ws_root.join("Cargo.toml").is_file() {
+                let mut cmd = Command::new("cargo");
+                cmd.current_dir(ws_root).arg("build").arg("--release");
+                if bin_stem == "sag-app" {
+                    cmd.arg("-p")
+                        .arg("sag-app")
+                        .arg("--no-default-features")
+                        .arg("--features")
+                        .arg(if with_net {
+                            "shipping-mp"
+                        } else {
+                            "shipping-static"
+                        })
+                        .arg("--bin")
+                        .arg("sag-app");
+                } else if bin_stem == "sag-server" {
+                    cmd.arg("-p")
+                        .arg("sag-server")
+                        .arg("--bin")
+                        .arg("sag-server");
+                } else {
+                    cmd.arg("--bin").arg(bin_stem);
+                }
+                cmd.arg("--offline").arg("-j").arg("4");
+                #[cfg(target_os = "windows")]
+                sag_plugins::builder::apply_windows_msvc_env(&mut cmd);
+                let _ = cmd.output();
+                if rel_cand.is_file() {
+                    return Some(rel_cand);
+                }
+            }
+        }
+    }
+
+    // 2. Sibling of currently executing `sag` binary (e.g. installed SDK `bin/` or matching profile `target/<prof>/`)
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            let sibling = dir.join(&file_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    // 3. Fallback across workspace `target/release` and `target/debug`
+    let ws_root = ws_root_opt?;
+    let profiles: &[&str] = if prefer_release {
+        &["release", "debug"]
+    } else {
+        &["debug", "release"]
+    };
+    for prof in profiles {
+        let cand = ws_root.join("target").join(prof).join(&file_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn cook_and_build_project(
     project: &Path,
     release: bool,
     target: Option<&str>,
     strict_no_proxies: bool,
+    stage_server: bool,
 ) -> Result<serde_json::Value, CliError> {
     let mut assets = AssetRegistry::new(project);
     if assets.slots_path().is_file() || project.join("objects").is_dir() {
@@ -1077,25 +1257,206 @@ fn cook_and_build_project(
     if project.join("objects").is_dir() {
         let _ = assets.load_object_bundles(true);
     }
+
+    // Ensure every registered slot mesh is cooked into CAS so `.sagpak` contains all cooked `.sagmesh` blobs!
+    let slot_ids: Vec<String> = assets.manifest().slots.keys().cloned().collect();
+    for slot_id in slot_ids {
+        if let Some(mesh_data) = assets.get_mesh(&slot_id) {
+            if let Ok(cooked) = sag_assets::cook_mesh_data(mesh_data) {
+                let _ = assets.cas().put_mesh(cooked, false);
+            }
+        }
+    }
+
     let dist_dir = project.join("dist");
     std::fs::create_dir_all(&dist_dir)?;
     let proj_name = project
         .file_name()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != ".")
         .unwrap_or("game");
+
+    // 1. Pack 64-byte aligned Content-Addressed `.sagpak`
     let pak_path = dist_dir.join(format!("{proj_name}.sagpak"));
     let packed_entries = assets
         .cas()
         .pack_sagpak(&pak_path)
         .map_err(|e| CliError::Bus(sag_bus::BusError::Asset(e)))?;
 
+    // 2. Bake `BakedConfigTable` `.rodata` (`dist/configs.sagcfg`) & verify roundtrip hash!
+    let mut cfg_store = sag_config::ConfigStore::new(project.join("configs"));
+    let _ = cfg_store.load_dir();
+    let baked_tbl = cfg_store.build_canonical_baked_table();
+    let rodata_bytes = baked_tbl.encode_rodata_bytes();
+    let verified_baked = sag_config::BakedConfigTable::from_rodata_bytes(&rodata_bytes)
+        .map_err(|e| CliError::Message(format!("BakedConfigTable verification failed: {e}")))?;
+    let sagcfg_path = dist_dir.join("configs.sagcfg");
+    std::fs::write(&sagcfg_path, &rodata_bytes)?;
+
+    // 3. Stage standalone runtime project files into `dist/`
+    if project.join("project.sag.ron").is_file() {
+        let _ = std::fs::copy(
+            project.join("project.sag.ron"),
+            dist_dir.join("project.sag.ron"),
+        )?;
+    }
+    for rel_dir in [
+        "configs",
+        "levels",
+        "world",
+        "blueprints",
+        "objects",
+        "assets",
+        "ui",
+    ] {
+        let src = project.join(rel_dir);
+        if src.is_dir() {
+            let _ = copy_dir_recursive(&src, &dist_dir.join(rel_dir));
+        }
+    }
+    let terrain_cache = project.join(".sag_cache").join("terrain");
+    if terrain_cache.is_dir() {
+        let _ = copy_dir_recursive(
+            &terrain_cache,
+            &dist_dir.join(".sag_cache").join("terrain"),
+        );
+    }
+
+    // 4. Compile any external/project Tier-2 Rust plugins (`<project>/plugins/*`) with workspace-isolation rewrite!
+    let mut compiled_plugins: Vec<String> = Vec::new();
+    let plugins_dir = project.join("plugins");
+    if release && plugins_dir.is_dir() {
+        let plugin_cache = project.join(".sag_cache").join("release_plugin_build");
+        std::fs::create_dir_all(&plugin_cache)?;
+        // Reuse warm workspace `target` deps when available so standalone plugin builds finish in < 2s!
+        let shared_target_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .map(|ws| ws.join("target").join("standalone_plugins"))
+            .unwrap_or_else(|| plugin_cache.join("target"));
+        std::fs::create_dir_all(&shared_target_dir)?;
+
+        let mut plugin_entries: Vec<PathBuf> = std::fs::read_dir(&plugins_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("Cargo.toml").is_file())
+            .collect();
+        plugin_entries.sort();
+
+        for p_dir in plugin_entries {
+            let orig_manifest = p_dir.join("Cargo.toml");
+            let standalone_manifest = sag_plugins::builder::ensure_standalone_plugin_manifest(
+                &p_dir,
+                &orig_manifest,
+                &plugin_cache,
+            )?;
+            let mut cmd = Command::new("cargo");
+            cmd.arg("build")
+                .arg("--manifest-path")
+                .arg(&standalone_manifest)
+                .arg("--release")
+                .arg("--target-dir")
+                .arg(&shared_target_dir)
+                .arg("--offline")
+                .arg("-j")
+                .arg("4");
+            #[cfg(target_os = "windows")]
+            sag_plugins::builder::apply_windows_msvc_env(&mut cmd);
+
+            let out = cmd.output()?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(CliError::Message(format!(
+                    "[SAG_E042_PLUGIN_BUILD] Failed to compile plugin at '{}': {stderr}",
+                    p_dir.display()
+                )));
+            }
+            let p_name = p_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("plugin")
+                .to_string();
+            let dist_plugins = dist_dir.join("plugins");
+            std::fs::create_dir_all(&dist_plugins)?;
+            let dll_ext = if cfg!(target_os = "windows") {
+                "dll"
+            } else if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            };
+            let lib_stem = p_name.replace('-', "_");
+            let built_cdylib = shared_target_dir
+                .join("release")
+                .join(format!("{lib_stem}.{dll_ext}"));
+            if built_cdylib.is_file() {
+                let _ = std::fs::copy(
+                    &built_cdylib,
+                    dist_plugins.join(format!("{lib_stem}.{dll_ext}")),
+                );
+            }
+            compiled_plugins.push(p_name);
+        }
+    }
+
+    // 5. Stage standalone shipping game executable (`dist/<proj_name>.exe`) & optional `dist/sag-server.exe`!
+    let exe_suffix = if std::env::consts::EXE_EXTENSION.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", std::env::consts::EXE_EXTENSION)
+    };
+    let project_declares_net = std::fs::read_to_string(project.join("project.sag.ron"))
+        .ok()
+        .is_some_and(|s| s.contains("sag-net-standard") || s.contains("sag-net-mesh"));
+    let with_net = stage_server || project_declares_net;
+
+    let mut staged_game_exe: Option<String> = None;
+    if let Some(app_bin) = locate_engine_binary("sag-app", release, with_net) {
+        let dst_exe = dist_dir.join(format!("{proj_name}{exe_suffix}"));
+        if std::fs::copy(&app_bin, &dst_exe).is_ok() {
+            staged_game_exe = Some(dst_exe.display().to_string());
+        }
+    }
+
+    let mut staged_server_exe: Option<String> = None;
+    if with_net {
+        if let Some(srv_bin) = locate_engine_binary("sag-server", release, true) {
+            let dst_srv = dist_dir.join(format!("sag-server{exe_suffix}"));
+            if std::fs::copy(&srv_bin, &dst_srv).is_ok() {
+                staged_server_exe = Some(dst_srv.display().to_string());
+            }
+        }
+    }
+
+    let launch_manifest = serde_json::json!({
+        "project": proj_name,
+        "profile": if release { "release" } else { "dev" },
+        "sagpak": pak_path.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
+        "baked_configs": "configs.sagcfg",
+        "config_bake_hash": format!("0x{:016x}", verified_baked.bake_hash()),
+        "cas_blobs_packed": packed_entries,
+        "compiled_plugins": compiled_plugins,
+        "executable": staged_game_exe,
+        "server_executable": staged_server_exe,
+    });
+    std::fs::write(
+        dist_dir.join("launch_manifest.json"),
+        serde_json::to_string_pretty(&launch_manifest).unwrap_or_default(),
+    )?;
+
     Ok(serde_json::json!({
         "built": true,
         "profile": if release { "release" } else { "dev" },
         "target": target.unwrap_or(std::env::consts::ARCH),
         "strict_no_proxies": strict_no_proxies,
+        "dist_dir": dist_dir.display().to_string(),
         "sagpak": pak_path.display().to_string(),
+        "baked_configs": sagcfg_path.display().to_string(),
+        "config_bake_hash": format!("0x{:016x}", verified_baked.bake_hash()),
         "cas_blobs_packed": packed_entries,
+        "compiled_plugins": compiled_plugins,
+        "executable": staged_game_exe,
+        "server_executable": staged_server_exe,
     }))
 }
 
@@ -1280,6 +1641,9 @@ fn main() {
             let pretty =
                 serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
             println!("{pretty}");
+            if value.get("passed") == Some(&serde_json::Value::Bool(false)) {
+                std::process::exit(1);
+            }
         }
         Err(err) => {
             let err_json = match &err {
@@ -1393,15 +1757,43 @@ mod tests {
                 "sag",
                 "net",
                 "verify",
+                "--topology",
+                "standard",
                 "--clients",
                 "16",
+                "--duration",
+                "30s",
+                "--rtt-ms",
+                "120",
+                "--jitter-ms",
+                "25",
+                "--loss",
+                "0.08",
+                "--reorder",
+                "0.02",
+                "--verify-possession-handoffs",
+            ],
+            &[
+                "sag",
+                "net",
+                "verify",
                 "--topology",
                 "mesh",
                 "--nodes",
                 "4",
+                "--clients",
+                "64",
+                "--duration",
+                "30s",
+                "--rtt-ms",
+                "60",
+                "--loss",
+                "0.03",
+                "--verify-cell-handoffs",
+                "--verify-hot-split",
             ],
             &["sag", "capture", "--passes", "rgb,depth,seg", "--shm"],
-            &["sag", "build", "--release", "--strict-no-proxies"],
+            &["sag", "build", "--release", "--strict-no-proxies", "--server"],
             &["sag", "run", "--dev"],
             &["sag", "check", "--determinism"],
         ];
@@ -1559,9 +1951,16 @@ Blueprint(
                     clients: 2,
                     topology: "standard".into(),
                     nodes: 1,
-                    ticks: 15,
-                    rtt_ms: 40,
+                    ticks: 36,
+                    duration: None,
+                    rtt_ms: 20,
+                    jitter_ms: 0,
                     loss: 0.0,
+                    reorder: 0.0,
+                    verify_possession_handoffs: false,
+                    verify_cell_handoffs: false,
+                    verify_hot_split: false,
+                    seed: 2026,
                 },
             },
         ))
@@ -1594,6 +1993,7 @@ Blueprint(
                 release: true,
                 target: None,
                 strict_no_proxies: false,
+                server: false,
             },
         ))
         .expect("sag build");

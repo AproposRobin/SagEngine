@@ -7,6 +7,7 @@ use glam::Vec3;
 use sag_bus::{
     ChangeLedgerEntry, EntityChangeKind, InformativeVolume, ReviewState, VolumeShape,
 };
+use sag_net::MeshZoneInspectorSnapshot;
 use sag_render::{
     VolumeOverlayBox, HIGHLIGHT_HUMAN_LOCKED, HIGHLIGHT_NONE, HIGHLIGHT_SELECTED,
     HIGHLIGHT_UNREVIEWED_ADDED, HIGHLIGHT_UNREVIEWED_MODIFIED,
@@ -292,6 +293,50 @@ pub fn build_volume_overlays(
         });
     }
 
+    out
+}
+
+/// Converts live `sag-net-mesh` authority zones (`256m` `WorldCell`s + `64m` hot-split sub-cells)
+/// into color-coded 3D viewport wireframe overlays when `ServerMeshInspector` (`F4`) is active (`TDD-006` §6).
+pub fn build_mesh_zone_overlays(
+    mesh: Option<&MeshZoneInspectorSnapshot>,
+    visible: bool,
+) -> Vec<VolumeOverlayBox> {
+    if !visible {
+        return Vec::new();
+    }
+    let Some(snap) = mesh else {
+        return Vec::new();
+    };
+    const NODE_PALETTE: [[f32; 4]; 4] = [
+        [0.22, 0.85, 0.55, 0.85],
+        [0.28, 0.78, 0.96, 0.85],
+        [0.96, 0.70, 0.22, 0.85],
+        [0.72, 0.48, 0.98, 0.85],
+    ];
+    let mut out = Vec::with_capacity(snap.zones.len());
+    for z in &snap.zones {
+        let color = NODE_PALETTE[(z.owner_node as usize) % NODE_PALETTE.len()];
+        let (center, half_extents) = if let Some([sx, _sy, sz]) = z.sub_octant_64m {
+            let cx = (z.cell[0] as f32) * 256.0 - 128.0 + (sx as f32) * 64.0 + 32.0;
+            let cz = (z.cell[2] as f32) * 256.0 - 128.0 + (sz as f32) * 64.0 + 32.0;
+            (Vec3::new(cx, 12.0, cz), Vec3::new(31.8, 12.0, 31.8))
+        } else {
+            let cx = (z.cell[0] as f32) * 256.0;
+            let cz = (z.cell[2] as f32) * 256.0;
+            (Vec3::new(cx, 16.0, cz), Vec3::new(127.6, 16.0, 127.6))
+        };
+        out.push(VolumeOverlayBox {
+            volume_id: format!(
+                "mesh_zone_{}_{}_{}_n{}",
+                z.cell[0], z.cell[1], z.cell[2], z.owner_node
+            ),
+            center,
+            half_extents,
+            color,
+            selected: z.sub_octant_64m.is_some(),
+        });
+    }
     out
 }
 

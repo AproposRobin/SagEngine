@@ -1102,12 +1102,43 @@ pub fn dispatch_rpc(
             let topology = params
                 .get("topology")
                 .and_then(|v| v.as_str())
-                .unwrap_or("standard");
+                .unwrap_or("standard")
+                .to_string();
             let nodes = params.get("nodes").and_then(|v| v.as_u64()).unwrap_or(1) as u16;
             let ticks = params.get("ticks").and_then(|v| v.as_u64()).unwrap_or(120) as u32;
             let rtt_ms = params.get("rtt_ms").and_then(|v| v.as_u64()).unwrap_or(40) as u32;
+            let jitter_ms = params.get("jitter_ms").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let loss = params.get("loss").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            Ok(runtime.net_verify_json(clients, topology, nodes, ticks, rtt_ms, loss))
+            let reorder = params.get("reorder").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let verify_possession_handoffs = params
+                .get("verify_possession_handoffs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let verify_cell_handoffs = params
+                .get("verify_cell_handoffs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let verify_hot_split = params
+                .get("verify_hot_split")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(2026);
+
+            let req = crate::state::NetVerifyRequestParams {
+                topology,
+                clients,
+                nodes,
+                ticks,
+                rtt_ms,
+                jitter_ms,
+                loss,
+                reorder,
+                verify_possession_handoffs,
+                verify_cell_handoffs,
+                verify_hot_split,
+                seed,
+            };
+            Ok(runtime.net_verify_full_json(&req))
         }
 
         other => {

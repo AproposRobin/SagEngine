@@ -1,13 +1,13 @@
 [package]
 name = "player_dash"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2021"
+authors = ["Anthony Travis"]
+license = "MIT OR Apache-2.0"
 description = "Sample Tier-2 gameplay plugin implementing player dash for the Arena Proving Ground."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-sag-sdk = { workspace = true }
+sag-sdk = { path = "../../../../crates/sag-sdk" }

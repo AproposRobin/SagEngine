@@ -18,8 +18,8 @@ use glam::Vec3;
 use sag_assets::{BotanicalTreePreset, VoxelDistanceConfig};
 use sag_kernel::FixedClock;
 use sag_render::{
-    CameraMode, CameraUniformData, ClusteredPhase3Engine, Phase3SceneInput, RenderFrameInput,
-    RenderStats, SharedGpuContext, SurfaceId, HIGHLIGHT_NONE,
+    compute_pie_internal_resolution, CameraMode, CameraUniformData, ClusteredPhase3Engine,
+    Phase3SceneInput, RenderFrameInput, RenderStats, SharedGpuContext, SurfaceId, HIGHLIGHT_NONE,
 };
 use sag_terrain::ScatteredFoliageInstanceGpu;
 use winit::application::ApplicationHandler;
@@ -40,6 +40,8 @@ use sag_bus::{
     ActorKind, AgentWorkState, BoardAuthor, BoardMessage, BusOp, CameraPose, CommandBatch,
     ComponentReqKind, InformativeVolume, ReviserEventKind, VolumeConstraints, VolumeShape,
 };
+#[cfg(all(feature = "director", feature = "bus", feature = "net"))]
+use sag_director::build_mesh_zone_overlays;
 #[cfg(all(feature = "director", feature = "bus"))]
 use sag_director::{
     apply_accumulated_gizmo_drag, build_gizmo_draw_spec, build_volume_overlays,
@@ -53,6 +55,7 @@ use sag_render::{
     build_post_tonemap_gizmo_and_volume_lines, GizmoAxisId, RenderBackend, ViewportRect,
     VisionCaptureRequest, VisionPassKind, WgpuRenderer,
 };
+use sag_world::WorldInstanceId;
 #[cfg(all(feature = "director", feature = "bus"))]
 use sag_world::{
     EntityId, LocalTransform, FLAG16_INSTANCE_LOCKED, FLAG16_TRANSFORM_LOCKED, FLAG_HUMAN_LOCKED,
@@ -363,6 +366,14 @@ enum AppScreen {
 }
 
 impl AppScreen {
+    fn active_ref(&self) -> Option<&ActiveSession> {
+        match self {
+            #[cfg(all(feature = "director", feature = "bus"))]
+            Self::Launcher(_) => None,
+            Self::Active(session) => Some(session),
+        }
+    }
+
     fn active_mut(&mut self) -> Option<&mut ActiveSession> {
         match self {
             #[cfg(all(feature = "director", feature = "bus"))]
@@ -370,6 +381,19 @@ impl AppScreen {
             Self::Active(session) => Some(session),
         }
     }
+}
+
+struct SecondaryPieViewport {
+    surface_id: SurfaceId,
+    player_idx: u8,
+    instance_id: WorldInstanceId,
+    window: Arc<Window>,
+    camera: CameraController,
+    p3: ClusteredPhase3Engine,
+    slot_batch_cache: BTreeMap<(String, [u8; 32]), u32>,
+    species_seeded: bool,
+    synced_terrain_sig: Option<u64>,
+    cached_scattered_trees: Vec<ScatteredFoliageInstanceGpu>,
 }
 
 struct WindowedApp {
@@ -388,6 +412,9 @@ struct WindowedApp {
     window: Option<Arc<Window>>,
     gpu_ctx: Option<SharedGpuContext>,
     phase3_engine: Option<ClusteredPhase3Engine>,
+    secondary_pie_windows: Vec<SecondaryPieViewport>,
+    pending_pie_window_sync: bool,
+    focused_surface_id: SurfaceId,
     slot_batch_cache: BTreeMap<(String, [u8; 32]), u32>,
     species_seeded: bool,
     synced_terrain_sig: Option<u64>,
@@ -439,6 +466,9 @@ impl WindowedApp {
             window: None,
             gpu_ctx: None,
             phase3_engine: None,
+            secondary_pie_windows: Vec::new(),
+            pending_pie_window_sync: false,
+            focused_surface_id: SurfaceId(0),
             slot_batch_cache: BTreeMap::new(),
             species_seeded: false,
             synced_terrain_sig: None,
@@ -652,8 +682,102 @@ impl WindowedApp {
         }
     }
 
+    fn close_secondary_pie_windows(&mut self) {
+        if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+            for sec in self.secondary_pie_windows.drain(..) {
+                gpu_ctx.remove_surface(sec.surface_id);
+            }
+            gpu_ctx.set_focused_surface(Some(SurfaceId(0)));
+            if let (Some(ref win), Some(ref mut p3)) = (&self.window, &mut self.phase3_engine) {
+                let sz = win.inner_size();
+                if sz.width > 0 && sz.height > 0 && (p3.width() != sz.width || p3.height() != sz.height) {
+                    p3.resize(gpu_ctx, sz.width, sz.height);
+                }
+            }
+        } else {
+            self.secondary_pie_windows.clear();
+        }
+        self.focused_surface_id = SurfaceId(0);
+    }
+
+    fn sync_secondary_pie_windows(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.pending_pie_window_sync {
+            return;
+        }
+        self.pending_pie_window_sync = false;
+        self.close_secondary_pie_windows();
+
+        let Some(session) = self.screen.active_ref().filter(|s| s.engine.is_pie_active()) else {
+            return;
+        };
+        let (secondary_clients, player_count, proj_name) = (
+            session.engine.secondary_pie_client_instances(),
+            session.engine.active_pie_player_count(),
+            session.engine.project_name(),
+        );
+
+        // Apply `0.75x` (`960x540`) internal render scale on primary window when `player_count >= 3`!
+        if let (Some(ref mut gpu_ctx), Some(ref win), Some(ref mut p3)) =
+            (&mut self.gpu_ctx, &self.window, &mut self.phase3_engine)
+        {
+            let sz = win.inner_size();
+            let (iw, ih) = compute_pie_internal_resolution(sz.width, sz.height, player_count);
+            if p3.width() != iw || p3.height() != ih {
+                p3.resize(gpu_ctx, iw, ih);
+            }
+        }
+
+        if secondary_clients.is_empty() {
+            return;
+        }
+
+        let Some(ref mut gpu_ctx) = self.gpu_ctx else {
+            return;
+        };
+        let srgb_fmt = gpu_ctx
+            .surface_format(SurfaceId(0))
+            .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+
+        for (p_idx, inst_id) in secondary_clients {
+            let sid = SurfaceId(u64::from(p_idx));
+            let attrs = WindowAttributes::default()
+                .with_title(format!(
+                    "{proj_name} — PIE Player {} ({})",
+                    p_idx + 1,
+                    inst_id.as_cli_slug()
+                ))
+                .with_inner_size(LogicalSize::new(960u32, 540u32));
+            if let Ok(sec_win) = event_loop.create_window(attrs) {
+                let sec_win = Arc::new(sec_win);
+                let sz = sec_win.inner_size();
+                let sw = sz.width.max(1);
+                let sh = sz.height.max(1);
+                if gpu_ctx
+                    .register_surface(sid, Arc::clone(&sec_win), sw, sh, false)
+                    .is_ok()
+                {
+                    let (iw, ih) = compute_pie_internal_resolution(sw, sh, player_count);
+                    let sec_p3 = ClusteredPhase3Engine::new(gpu_ctx, iw, ih, srgb_fmt);
+                    self.secondary_pie_windows.push(SecondaryPieViewport {
+                        surface_id: sid,
+                        player_idx: p_idx,
+                        instance_id: inst_id,
+                        window: sec_win,
+                        camera: CameraController::default(),
+                        p3: sec_p3,
+                        slot_batch_cache: BTreeMap::new(),
+                        species_seeded: false,
+                        synced_terrain_sig: None,
+                        cached_scattered_trees: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
     #[cfg(all(feature = "director", feature = "bus"))]
     fn return_to_launcher(&mut self) {
+        self.close_secondary_pie_windows();
         if let AppScreen::Active(ref mut session) = self.screen {
             session.shutdown_editor();
         }
@@ -711,10 +835,30 @@ impl WindowedApp {
             } else if scrub_tick.is_none() {
                 let steps = session.clock.advance_clamped(real_dt, 4);
                 let commit_snapshots = self.config.dev_mode;
+                let (focused_move_dir, focused_yaw, focused_pitch) = if let Some(sec) = self
+                    .secondary_pie_windows
+                    .iter()
+                    .find(|s| s.surface_id == self.focused_surface_id)
+                {
+                    (
+                        sec.camera.playtest_move_dir(&self.keys),
+                        sec.camera.play_yaw,
+                        sec.camera.play_pitch,
+                    )
+                } else {
+                    (
+                        session.camera.playtest_move_dir(&self.keys),
+                        session.camera.play_yaw,
+                        session.camera.play_pitch,
+                    )
+                };
+                session
+                    .engine
+                    .set_focused_aim_angles(focused_yaw, focused_pitch);
                 for _ in 0..steps {
                     let input = if !designer_mode && !ui_captures_keys {
                         InputFrame {
-                            move_dir: session.camera.playtest_move_dir(&self.keys),
+                            move_dir: focused_move_dir,
                             jump_pressed: self.jump_pending,
                             dash_pressed: self.dash_pending,
                             fire_pressed: self.fire_pending,
@@ -735,11 +879,21 @@ impl WindowedApp {
                 self.dash_pending = false;
             }
 
-            let player_pos = session
-                .engine
-                .player_pose()
-                .map(|(p, _)| p)
-                .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+            let player_pos = if !self.secondary_pie_windows.is_empty() {
+                session
+                    .engine
+                    .primary_pie_instance()
+                    .and_then(|id| session.engine.player_pose_for_instance(id))
+                    .or_else(|| session.engine.player_pose())
+                    .map(|(p, _)| p)
+                    .unwrap_or(Vec3::new(0.0, 1.0, 0.0))
+            } else {
+                session
+                    .engine
+                    .player_pose()
+                    .map(|(p, _)| p)
+                    .unwrap_or(Vec3::new(0.0, 1.0, 0.0))
+            };
             let cam_data = if designer_mode {
                 session.camera.designer_camera()
             } else {
@@ -835,6 +989,81 @@ impl WindowedApp {
                 gpu_mesh_count: self.slot_batch_cache.len(),
             };
         }
+        if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+            Self::render_secondary_pie_viewports(session, gpu_ctx, &mut self.secondary_pie_windows);
+        }
+    }
+
+    fn render_secondary_pie_viewports(
+        session: &mut ActiveSession,
+        gpu_ctx: &mut SharedGpuContext,
+        secondary_pie_windows: &mut [SecondaryPieViewport],
+    ) {
+        for sec in secondary_pie_windows {
+            if let Ok(Some(sec_tex)) = gpu_ctx.acquire_surface_frame(sec.surface_id) {
+                let sec_view = sec_tex
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let p_pos = session
+                    .engine
+                    .player_pose_for_instance(sec.instance_id)
+                    .map_or(Vec3::new(0.0, 1.0, 0.0), |(p, _)| p);
+                let sec_cam = sec.camera.playtest_camera(p_pos);
+                let sec_frame =
+                    session
+                        .engine
+                        .extract_render_frame_for_instance(sec.instance_id, sec_cam);
+                let sec_opaque = Self::sync_phase3_scene_caches(
+                    session,
+                    gpu_ctx,
+                    &mut sec.p3,
+                    &mut sec.slot_batch_cache,
+                    &mut sec.species_seeded,
+                    &mut sec.synced_terrain_sig,
+                    &mut sec.cached_scattered_trees,
+                    &sec_frame,
+                );
+                let sw = sec.p3.width().max(1);
+                let sh = sec.p3.height().max(1);
+                let sec_dpi = sec.window.scale_factor() as f32;
+                let sec_hud = session.engine.build_shipping_hud_primitives(
+                    sw as f32,
+                    sh as f32,
+                    sec_dpi,
+                    sec_cam.view_proj((sw as f32) / (sh as f32)),
+                );
+                let sec_rings = sag_terrain::build_clipmap_rings(
+                    [sec_cam.position.x, sec_cam.position.z],
+                    6,
+                    1.0,
+                    65,
+                );
+                let sec_in = Phase3SceneInput {
+                    camera: sec_cam,
+                    sun: sec_frame.sun,
+                    point_lights: &sec_frame.point_lights,
+                    spot_lights: &[],
+                    opaque_instances: &sec_opaque,
+                    bone_palettes_3x4: session.engine.pawn_skin_palette(),
+                    terrain_clipmap_rings: &sec_rings,
+                    vnanite_trees: &sec.cached_scattered_trees,
+                    horizon_vista_cells: &[],
+                    voxel_distance_cfg: VoxelDistanceConfig::default(),
+                    vfx_particles: session.engine.vfx_system().gpu_particles(),
+                    post_tonemap_lines: &[],
+                    hud_primitives: &sec_hud,
+                    time_sec: (session.engine.tick() as f32) / 60.0,
+                    wind_dir_xz: [0.85, 0.52],
+                    wind_speed: 1.0,
+                    fog_color: sec_frame.fog_color,
+                    fog_density: sec_frame.fog_density,
+                    bloom_intensity: 0.18,
+                    exposure: 1.0,
+                };
+                let _ = sec.p3.render_frame_phase3(gpu_ctx, &sec_in, Some(&sec_view));
+                sec_tex.present();
+            }
+        }
     }
 
     #[cfg(all(feature = "director", feature = "bus"))]
@@ -879,13 +1108,16 @@ impl WindowedApp {
                     });
                 }
                 if let Some(ref mut ov) = self.overlay {
+                    let surf_w = surface_tex.texture.width().max(1);
+                    let surf_h = surface_tex.texture.height().max(1);
+                    let _ = p3;
                     ov.render_prepared(
                         &gpu_ctx.device,
                         &gpu_ctx.queue,
                         &mut encoder,
                         &view,
-                        p3.width(),
-                        p3.height(),
+                        surf_w,
+                        surf_h,
                     );
                 }
                 gpu_ctx.queue.submit(std::iter::once(encoder.finish()));
@@ -976,12 +1208,18 @@ impl WindowedApp {
                     }
                 }
 
-                let overlays = build_volume_overlays(
+                #[allow(unused_mut)]
+                let mut overlays = build_volume_overlays(
                     &rt.volumes,
                     session.director_state.selected_volume.as_deref(),
                     session.director_state.mode.is_designer()
                         && session.director_state.layers.volumes,
                 );
+                #[cfg(feature = "net")]
+                if session.director_state.show_mesh_inspector {
+                    let mesh_snap = session.engine.mesh_inspector_snapshot();
+                    overlays.extend(build_mesh_zone_overlays(mesh_snap.as_ref(), true));
+                }
                 let yaws = extract_volume_yaws(&rt.volumes);
                 let need_board = session.director_state.show_board_panel
                     || session.director_state.connect_open
@@ -1083,6 +1321,10 @@ impl WindowedApp {
                 );
                 session.director_state.camera_look_target = Some(look_target);
                 let dash_cd = session.engine.player_dash_cooldown_status();
+                #[cfg(feature = "net")]
+                let net_tel = session.engine.net_telemetry();
+                #[cfg(feature = "net")]
+                let mesh_snap = session.engine.mesh_inspector_snapshot();
                 let rt = shared_rt.read();
                 let mut snap = DirectorViewSnapshot::from_runtime_indexed(
                     &rt,
@@ -1093,6 +1335,12 @@ impl WindowedApp {
                     render_stats,
                 )
                 .with_player_dash_cd(dash_cd);
+                #[cfg(feature = "net")]
+                {
+                    snap = snap
+                        .with_net_telemetry(net_tel.as_ref())
+                        .with_mesh_inspector(mesh_snap.as_ref());
+                }
 
                 if let Some((ref vid, _, ref brief)) = session.cached_volume_brief {
                     snap = snap.with_volume_brief(vid.clone(), brief.clone());
@@ -1195,13 +1443,15 @@ impl WindowedApp {
                         bloom_intensity: 0.18,
                         exposure: 1.0,
                     };
+                    let surf_w = surface_tex.texture.width().max(1);
+                    let surf_h = surface_tex.texture.height().max(1);
                     let tel = p3.render_frame_phase3_with_overlay(
                         gpu_ctx,
                         &scene_in,
                         Some(&surface_view),
                         |device, queue, encoder, view| {
                             if let Some(ref mut ov) = overlay_opt {
-                                ov.render_prepared(device, queue, encoder, view, w, h);
+                                ov.render_prepared(device, queue, encoder, view, surf_w, surf_h);
                             }
                         },
                     );
@@ -1213,6 +1463,13 @@ impl WindowedApp {
                         gpu_mesh_count: self.slot_batch_cache.len(),
                     };
                 }
+
+                // 5. Render secondary Multi-Window PIE viewports (`SurfaceId(1..=3)`, `Mailbox` unfocused / `Fifo` focused)!
+                Self::render_secondary_pie_viewports(
+                    session,
+                    gpu_ctx,
+                    &mut self.secondary_pie_windows,
+                );
             }
 
             (frame, actions)
@@ -1370,6 +1627,7 @@ impl WindowedApp {
                             Ok(report) => {
                                 session.director_state.pie_running = true;
                                 session.director_state.pie_cursor_grabbed = true;
+                                self.pending_pie_window_sync = true;
                                 if let Some(ref win) = self.window {
                                     let _ = win.set_cursor_grab(CursorGrabMode::Confined);
                                 }
@@ -1395,6 +1653,7 @@ impl WindowedApp {
                         session.engine.stop_pie();
                         session.director_state.pie_running = false;
                         session.director_state.pie_cursor_grabbed = false;
+                        self.pending_pie_window_sync = false;
                         if let Some(ref win) = self.window {
                             let _ = win.set_cursor_grab(CursorGrabMode::None);
                             win.set_cursor_visible(true);
@@ -1930,6 +2189,10 @@ impl WindowedApp {
 
         if return_to_launcher {
             self.return_to_launcher();
+        } else if matches!(self.screen, AppScreen::Active(ref s) if !s.engine.is_pie_active())
+            && !self.secondary_pie_windows.is_empty()
+        {
+            self.close_secondary_pie_windows();
         }
     }
 }
@@ -2000,12 +2263,154 @@ impl ApplicationHandler for WindowedApp {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_pie_window_sync {
+            self.sync_secondary_pie_windows(event_loop);
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.pending_pie_window_sync {
+            self.sync_secondary_pie_windows(event_loop);
+        }
+
+        // Route events addressed to secondary Multi-Window PIE viewports (`SurfaceId(1..=3)`)!
+        if let Some(sec_pos) = self
+            .secondary_pie_windows
+            .iter()
+            .position(|s| s.window.id() == window_id)
+        {
+            let sid = self.secondary_pie_windows[sec_pos].surface_id;
+            let p_idx = self.secondary_pie_windows[sec_pos].player_idx;
+            match event {
+                WindowEvent::Focused(true) => {
+                    self.focused_surface_id = sid;
+                    self.cursor_pos = None;
+                    if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                        gpu_ctx.set_focused_surface(Some(sid));
+                    }
+                    if let Some(session) = self.screen.active_mut() {
+                        session.engine.set_pie_audio_focus(p_idx);
+                        #[cfg(all(feature = "director", feature = "bus"))]
+                        {
+                            session.director_state.pie_focused_instance = p_idx;
+                        }
+                    }
+                    return;
+                }
+                WindowEvent::Focused(false) => {
+                    if self.focused_surface_id == sid {
+                        if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                            gpu_ctx.set_focused_surface(None);
+                        }
+                        self.reset_input_state();
+                        self.cursor_pos = None;
+                    }
+                    return;
+                }
+                WindowEvent::KeyboardInput { event: kb_ev, .. } => {
+                    if let PhysicalKey::Code(code) = kb_ev.physical_key {
+                        match kb_ev.state {
+                            ElementState::Pressed => {
+                                if self.keys.insert(code) {
+                                    match code {
+                                        KeyCode::Space => self.jump_pending = true,
+                                        KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                                            self.dash_pending = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            ElementState::Released => {
+                                self.keys.remove(&code);
+                            }
+                        }
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    match button {
+                        MouseButton::Right => {
+                            self.right_mouse_down = state == ElementState::Pressed;
+                        }
+                        MouseButton::Left => {
+                            self.left_mouse_down = state == ElementState::Pressed;
+                            if state == ElementState::Pressed {
+                                self.fire_pending = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let scroll_lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 40.0,
+                    };
+                    if scroll_lines.abs() > 1e-4 {
+                        self.secondary_pie_windows[sec_pos]
+                            .camera
+                            .zoom_play_distance(scroll_lines);
+                    }
+                    return;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some((prev_x, prev_y)) = self.cursor_pos {
+                        if self.right_mouse_down {
+                            let dx = (position.x - prev_x) as f32;
+                            let dy = (position.y - prev_y) as f32;
+                            self.secondary_pie_windows[sec_pos]
+                                .camera
+                                .apply_mouse_delta(dx, dy, false);
+                        }
+                    }
+                    self.cursor_pos = Some((position.x, position.y));
+                    return;
+                }
+                WindowEvent::Resized(new_sz) => {
+                    let p_cnt = self
+                        .screen
+                        .active_ref()
+                        .map_or(2, |s| s.engine.active_pie_player_count());
+                    if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                        gpu_ctx.resize_surface(sid, new_sz.width, new_sz.height);
+                        let (iw, ih) =
+                            compute_pie_internal_resolution(new_sz.width, new_sz.height, p_cnt);
+                        self.secondary_pie_windows[sec_pos]
+                            .p3
+                            .resize(gpu_ctx, iw, ih);
+                    }
+                    return;
+                }
+                WindowEvent::CloseRequested => {
+                    if let Some(session) = self.screen.active_mut() {
+                        session.engine.stop_pie();
+                        #[cfg(all(feature = "director", feature = "bus"))]
+                        {
+                            session.director_state.pie_running = false;
+                            session.director_state.pie_cursor_grabbed = false;
+                            session.director_state.mode = sag_director::BridgeMode::Designer;
+                        }
+                    }
+                    self.close_secondary_pie_windows();
+                    return;
+                }
+                WindowEvent::RedrawRequested => {
+                    if let Some(ref primary) = self.window {
+                        primary.request_redraw();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         #[cfg(all(feature = "director", feature = "bus"))]
         let egui_consumed = if self.config.dev_mode {
             if let (Some(ref win), Some(ref mut overlay)) = (&self.window, &mut self.overlay) {
@@ -2031,11 +2436,18 @@ impl ApplicationHandler for WindowedApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
+                let p_cnt = self
+                    .screen
+                    .active_ref()
+                    .filter(|s| s.engine.is_pie_active())
+                    .map_or(1, |s| s.engine.active_pie_player_count());
                 if let Some(ref mut gpu_ctx) = self.gpu_ctx {
                     gpu_ctx.resize_surface(SurfaceId(0), new_size.width, new_size.height);
                     if new_size.width > 0 && new_size.height > 0 {
                         if let Some(ref mut p3) = self.phase3_engine {
-                            p3.resize(gpu_ctx, new_size.width, new_size.height);
+                            let (iw, ih) =
+                                compute_pie_internal_resolution(new_size.width, new_size.height, p_cnt);
+                            p3.resize(gpu_ctx, iw, ih);
                         }
                     }
                 }
@@ -2056,16 +2468,31 @@ impl ApplicationHandler for WindowedApp {
                 }
             }
             WindowEvent::Focused(true) => {
+                self.focused_surface_id = SurfaceId(0);
+                self.cursor_pos = None;
                 if let Some(ref mut gpu_ctx) = self.gpu_ctx {
                     gpu_ctx.set_focused_surface(Some(SurfaceId(0)));
                 }
+                if let Some(session) = self.screen.active_mut() {
+                    if session.engine.is_pie_active() {
+                        session.engine.set_pie_audio_focus(0);
+                        #[cfg(all(feature = "director", feature = "bus"))]
+                        {
+                            session.director_state.pie_focused_instance = 0;
+                        }
+                    }
+                }
             }
             WindowEvent::Focused(false) => {
-                if let Some(ref mut gpu_ctx) = self.gpu_ctx {
-                    gpu_ctx.set_focused_surface(None);
+                if self.focused_surface_id == SurfaceId(0) {
+                    if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                        gpu_ctx.set_focused_surface(None);
+                    }
+                    // Prevent stuck keys/mouse buttons on OS focus loss (`TDD-003` Risk #5),
+                    // without clobbering focus/input when switching directly to a secondary PIE window!
+                    self.reset_input_state();
+                    self.cursor_pos = None;
                 }
-                // Prevent stuck keys/mouse buttons or trapped cursor on OS focus loss (`TDD-003` Risk #5).
-                self.reset_input_state();
                 #[cfg(all(feature = "director", feature = "bus"))]
                 if let AppScreen::Active(ref mut session) = self.screen {
                     session.director_state.clear_gizmo_drag();
@@ -2724,5 +3151,186 @@ mod tests {
             hash_before,
             "EditorAuthored world must be bit-identical after CoW PIE stop!"
         );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn engine_networked_multi_pie_modes_and_render_scale() {
+        assert_eq!(compute_pie_internal_resolution(1280, 720, 1), (1280, 720));
+        assert_eq!(compute_pie_internal_resolution(1280, 720, 2), (1280, 720));
+        assert_eq!(compute_pie_internal_resolution(1280, 720, 3), (960, 540));
+        assert_eq!(compute_pie_internal_resolution(1280, 720, 4), (960, 540));
+
+        let sample = project_scaffold::locate_bundled_sample().expect("bundled sample");
+        let mut engine = EngineRunner::load(&sample, false).expect("load sample");
+        let hash_before = engine.state_hash();
+
+        // 1. ListenServer + 1 Client (2P): verify real handshake, host movement, focus-switch client movement, & KBps!
+        let listen_cfg = sag_world::PieLaunchConfig {
+            net_mode: sag_world::PieNetMode::ListenServer,
+            player_count: 2,
+            ..sag_world::PieLaunchConfig::default()
+        };
+        let rep = engine
+            .launch_pie(&listen_cfg)
+            .expect("launch ListenServer PIE");
+        assert_eq!(rep.instances_spawned.len(), 2);
+        assert_eq!(engine.secondary_pie_client_instances().len(), 1);
+        let p0_start = engine.player_pose().expect("ListenServer Player 0 pose").0;
+        let p1_start = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(1))
+            .expect("ListenServer Player 1 pose")
+            .0;
+
+        for _ in 0..35 {
+            let _ = engine.step_fixed(
+                &InputFrame {
+                    move_dir: Vec3::new(1.0, 0.0, 0.0),
+                    jump_pressed: false,
+                    dash_pressed: false,
+                    fire_pressed: false,
+                },
+                1.0 / 60.0,
+                false,
+            );
+        }
+        let p0_after = engine.player_pose().expect("ListenServer Player 0 moved").0;
+        assert!(
+            p0_after.x - p0_start.x > 1.0,
+            "ListenServer host Player 0 must move +X ({p0_start:?} -> {p0_after:?})"
+        );
+
+        // Switch focus to secondary `PieClient(1)` (`Player 2`) and drive it `-Z` across >60 total ticks!
+        engine.set_pie_audio_focus(1);
+        for _ in 0..35 {
+            let _ = engine.step_fixed(
+                &InputFrame {
+                    move_dir: Vec3::new(0.0, 0.0, -1.0),
+                    jump_pressed: false,
+                    dash_pressed: false,
+                    fire_pressed: false,
+                },
+                1.0 / 60.0,
+                false,
+            );
+        }
+        let p1_after = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(1))
+            .expect("ListenServer Player 1 moved")
+            .0;
+        assert!(
+            p1_after.z - p1_start.z < -1.0,
+            "ListenServer remote Player 1 must predict & reconcile -Z ({p1_start:?} -> {p1_after:?})"
+        );
+        let tel = engine.net_telemetry().expect("ListenServer net telemetry");
+        assert_eq!(tel.connected_peers, 1);
+        assert!(
+            tel.downstream_kbps_per_client > 0.0,
+            "ListenServer must replicate >0 KB/s downstream to PieClient(1)"
+        );
+        engine.stop_pie();
+        assert_eq!(engine.state_hash(), hash_before);
+
+        // 2. DedicatedServer + 3 Clients (3P): verify all 3 clients connect, move independently, & replicate!
+        let ded_cfg = sag_world::PieLaunchConfig {
+            net_mode: sag_world::PieNetMode::DedicatedServer,
+            player_count: 3,
+            ..sag_world::PieLaunchConfig::default()
+        };
+        let rep_ded = engine
+            .launch_pie(&ded_cfg)
+            .expect("launch DedicatedServer PIE");
+        assert_eq!(rep_ded.instances_spawned.len(), 4); // PieServer + PieClient(0..3)
+        assert_eq!(engine.secondary_pie_client_instances().len(), 2);
+        let ded_p0_start = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(0))
+            .expect("Dedicated P0 pose")
+            .0;
+        let ded_p1_start = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(1))
+            .expect("Dedicated P1 pose")
+            .0;
+
+        for _ in 0..35 {
+            let _ = engine.step_fixed(
+                &InputFrame {
+                    move_dir: Vec3::new(0.0, 0.0, -1.0),
+                    jump_pressed: false,
+                    dash_pressed: true,
+                    fire_pressed: false,
+                },
+                1.0 / 60.0,
+                false,
+            );
+        }
+        engine.set_pie_audio_focus(1);
+        for _ in 0..35 {
+            let _ = engine.step_fixed(
+                &InputFrame {
+                    move_dir: Vec3::new(1.0, 0.0, 0.0),
+                    jump_pressed: false,
+                    dash_pressed: false,
+                    fire_pressed: false,
+                },
+                1.0 / 60.0,
+                false,
+            );
+        }
+        let ded_p0_after = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(0))
+            .unwrap()
+            .0;
+        let ded_p1_after = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(1))
+            .unwrap()
+            .0;
+        assert!(ded_p0_after.z - ded_p0_start.z < -1.0);
+        assert!(ded_p1_after.x - ded_p1_start.x > 1.0);
+        let ded_tel = engine.net_telemetry().expect("DedicatedServer telemetry");
+        assert_eq!(ded_tel.connected_peers, 3);
+        assert!(ded_tel.downstream_kbps_per_client > 0.0);
+        engine.stop_pie();
+        assert_eq!(engine.state_hash(), hash_before);
+
+        // 3. LocalMesh (2 Nodes + Gateway + 3 Clients = 3P): verify gateway routing, pawn movement & replication!
+        let mesh_cfg = sag_world::PieLaunchConfig {
+            net_mode: sag_world::PieNetMode::LocalMesh { nodes: 2 },
+            player_count: 3,
+            ..sag_world::PieLaunchConfig::default()
+        };
+        let rep_mesh = engine.launch_pie(&mesh_cfg).expect("launch LocalMesh PIE");
+        assert_eq!(rep_mesh.instances_spawned.len(), 5); // 2 MeshWorkers + 3 PieClients
+        assert_eq!(engine.secondary_pie_client_instances().len(), 2);
+        let mesh_p0_start = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(0))
+            .expect("LocalMesh P0 pose")
+            .0;
+        for _ in 0..65 {
+            let _ = engine.step_fixed(
+                &InputFrame {
+                    move_dir: Vec3::new(0.0, 0.0, -1.0),
+                    jump_pressed: false,
+                    dash_pressed: false,
+                    fire_pressed: false,
+                },
+                1.0 / 60.0,
+                false,
+            );
+        }
+        let mesh_p0_after = engine
+            .player_pose_for_instance(WorldInstanceId::PieClient(0))
+            .unwrap()
+            .0;
+        assert!(
+            mesh_p0_after.z - mesh_p0_start.z < -2.0,
+            "LocalMesh P0 must move across MeshGatewayRouter ({mesh_p0_start:?} -> {mesh_p0_after:?})"
+        );
+        let snap = engine.mesh_inspector_snapshot().expect("mesh snapshot");
+        assert_eq!(snap.total_nodes, 2);
+        assert_eq!(snap.connected_clients, 3);
+        let mesh_tel = engine.net_telemetry().expect("LocalMesh telemetry");
+        assert!(mesh_tel.downstream_kbps_per_client > 0.0);
+        engine.stop_pie();
+        assert_eq!(engine.state_hash(), hash_before);
     }
 }

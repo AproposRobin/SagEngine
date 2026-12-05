@@ -3,6 +3,8 @@
 
 pub mod engine;
 pub mod headless;
+#[cfg(feature = "net")]
+pub mod pie_net;
 pub mod project_scaffold;
 #[cfg(feature = "render")]
 pub mod windowed;

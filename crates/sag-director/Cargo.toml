@@ -13,6 +13,7 @@ sag-assets.workspace = true
 sag-terrain.workspace = true
 sag-render.workspace = true
 sag-bus.workspace = true
+sag-net.workspace = true
 glam.workspace = true
 wgpu.workspace = true
 winit.workspace = true

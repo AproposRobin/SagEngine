@@ -16,6 +16,10 @@ members = [
   "crates/sag-anim",
   "crates/sag-vfx",
   "crates/sag-ui",
+  "crates/sag-net",
+  "crates/sag-net-standard",
+  "crates/sag-net-mesh",
+  "crates/sag-server",
   "crates/sag-render",
   "crates/sag-director",
   "crates/sag-app",
@@ -65,6 +69,12 @@ kira = { version = "0.12", default-features = false, features = ["cpal", "wav", 
 ktx2 = "0.5"
 meshopt = "0.7"
 half = { version = "2.7", features = ["bytemuck"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+tokio = { version = "1.40", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+chacha20poly1305 = "0.10"
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 syn = { version = "2.0", features = ["full"] }
 quote = "1.0"
 proc-macro2 = "1.0"
@@ -84,6 +94,9 @@ sag-terrain = { path = "crates/sag-terrain" }
 sag-anim = { path = "crates/sag-anim" }
 sag-vfx = { path = "crates/sag-vfx" }
 sag-ui = { path = "crates/sag-ui" }
+sag-net = { path = "crates/sag-net" }
+sag-net-standard = { path = "crates/sag-net-standard" }
+sag-net-mesh = { path = "crates/sag-net-mesh" }
 sag-render = { path = "crates/sag-render" }
 sag-director = { path = "crates/sag-director" }
 

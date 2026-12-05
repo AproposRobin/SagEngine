@@ -1,0 +1,32 @@
+[package]
+name = "sag-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Stripped headless dedicated server (sag-server) and persistent server-mesh edge router (sag-gateway) binaries with 0 MB GUI/GPU/Audio bloat (TDD-006)."
+
+[[bin]]
+name = "sag-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "sag-gateway"
+path = "src/gateway_main.rs"
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-config = { workspace = true }
+sag-world = { workspace = true }
+sag-net = { workspace = true }
+sag-net-standard = { workspace = true }
+sag-net-mesh = { workspace = true }
+
+clap = { workspace = true }
+blake3 = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ron = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

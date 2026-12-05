@@ -147,7 +147,7 @@ pub fn discover_windows_msvc_env() -> Option<MsvcToolchainEnv> {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn apply_windows_msvc_env(cmd: &mut Command) {
+pub fn apply_windows_msvc_env(cmd: &mut Command) {
     let has_link_in_path = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("link.exe").is_file()))
         .unwrap_or(false);
@@ -254,11 +254,16 @@ impl IncrementalWasmBuilder {
 
         std::fs::create_dir_all(&self.cache_dir)?;
 
+        // If `Cargo.toml` uses `.workspace = true` or a broken relative `sag-sdk` path outside the
+        // engine workspace (e.g. an external or copied project!), stage an isolated standalone wrapper manifest.
+        let effective_manifest =
+            ensure_standalone_plugin_manifest(plugin_dir, &manifest_path, &self.cache_dir)?;
+
         let started = Instant::now();
         let mut cmd = Command::new("cargo");
         cmd.arg("build")
             .arg("--manifest-path")
-            .arg(&manifest_path)
+            .arg(&effective_manifest)
             .arg("--target")
             .arg("wasm32-unknown-unknown")
             .arg("--release")
@@ -279,7 +284,7 @@ impl IncrementalWasmBuilder {
                 retry
                     .arg("build")
                     .arg("--manifest-path")
-                    .arg(&manifest_path)
+                    .arg(&effective_manifest)
                     .arg("--target")
                     .arg("wasm32-unknown-unknown")
                     .arg("--release")
@@ -611,4 +616,165 @@ fn read_package_name(manifest_path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Locates `crates/sag-sdk` from the Sagittarius Engine installation / repository.
+pub fn locate_engine_sag_sdk_dir() -> Option<PathBuf> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|crates_dir| crates_dir.join("sag-sdk"))?;
+    p.join("Cargo.toml").is_file().then_some(p)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceMembership {
+    /// No ancestor `Cargo.toml` contains `[workspace]`.
+    OutsideAnyWorkspace,
+    /// An ancestor `Cargo.toml` declares `[workspace]` AND lists `dir` in `members`.
+    RegisteredMember,
+    /// An ancestor `Cargo.toml` declares `[workspace]`, `dir` itself has no `[workspace]`,
+    /// and `dir` is NOT listed in `members` (Cargo errors unless isolated!).
+    OrphanInsideAncestorWorkspace,
+}
+
+/// Inspects ancestor manifests to classify whether `dir` is a true Cargo workspace member,
+/// completely outside any workspace, or an unreferenced orphan beneath a parent workspace.
+pub fn classify_cargo_workspace_membership(dir: &Path) -> WorkspaceMembership {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for (depth, anc) in canonical.ancestors().enumerate() {
+        let cand = anc.join("Cargo.toml");
+        if !cand.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&cand) else {
+            continue;
+        };
+        if !raw.contains("[workspace]") {
+            continue;
+        }
+        if depth == 0 {
+            return WorkspaceMembership::RegisteredMember;
+        }
+        if let Ok(rel) = canonical.strip_prefix(anc) {
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            if !rel_slash.is_empty() && raw.contains(&format!("\"{rel_slash}\"")) {
+                return WorkspaceMembership::RegisteredMember;
+            }
+        }
+        return WorkspaceMembership::OrphanInsideAncestorWorkspace;
+    }
+    WorkspaceMembership::OutsideAnyWorkspace
+}
+
+/// Returns `true` if `dir` is a registered member of an enclosing Cargo workspace.
+pub fn is_inside_cargo_workspace(dir: &Path) -> bool {
+    classify_cargo_workspace_membership(dir) == WorkspaceMembership::RegisteredMember
+}
+
+fn copy_plugin_tree_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_plugin_tree_recursive(&p, &target)?;
+        } else if p.is_file() {
+            let _ = std::fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_broken_sag_sdk_path(plugin_dir: &Path, raw_toml: &str) -> bool {
+    for line in raw_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("sag-sdk") && trimmed.contains("path") {
+            if let Some(after_path) = trimmed.split("path").nth(1) {
+                if let Some(first_q) = after_path.find('"') {
+                    let rest = &after_path[first_q + 1..];
+                    if let Some(end_q) = rest.find('"') {
+                        let rel = &rest[..end_q];
+                        if !plugin_dir.join(rel).join("Cargo.toml").is_file() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Rewrites/stages a standalone Cargo manifest in `cache_dir` whenever `plugin_dir`:
+/// 1. sits beneath an ancestor `[workspace]` without being in `workspace.members`,
+/// 2. uses `.workspace = true` / `workspace = true` outside a Cargo workspace, or
+/// 3. references a relative `sag-sdk` path that does not resolve from the copied location!
+pub fn ensure_standalone_plugin_manifest(
+    plugin_dir: &Path,
+    manifest_path: &Path,
+    cache_dir: &Path,
+) -> Result<PathBuf, std::io::Error> {
+    let raw = std::fs::read_to_string(manifest_path)?;
+    let membership = classify_cargo_workspace_membership(plugin_dir);
+    let has_ws_inheritance = raw.contains(".workspace") || raw.contains("workspace = true");
+    let broken_sdk = has_broken_sag_sdk_path(plugin_dir, &raw);
+    let is_orphan = membership == WorkspaceMembership::OrphanInsideAncestorWorkspace;
+
+    if membership == WorkspaceMembership::RegisteredMember && !broken_sdk {
+        return Ok(manifest_path.to_path_buf());
+    }
+    if !is_orphan && !has_ws_inheritance && !broken_sdk {
+        return Ok(manifest_path.to_path_buf());
+    }
+
+    let pkg_name = read_package_name(manifest_path).unwrap_or_else(|| "plugin".to_string());
+    let stage_dir = cache_dir.join("standalone_manifests").join(&pkg_name);
+    if stage_dir.join("src").is_dir() {
+        let _ = std::fs::remove_dir_all(stage_dir.join("src"));
+    }
+    std::fs::create_dir_all(&stage_dir)?;
+    copy_plugin_tree_recursive(&plugin_dir.join("src"), &stage_dir.join("src"))?;
+
+    let sdk_replacement = locate_engine_sag_sdk_dir().map(|sdk_dir| {
+        let slash = sdk_dir.to_string_lossy().replace('\\', "/");
+        format!("sag-sdk = {{ path = \"{slash}\" }}")
+    });
+
+    let mut out_lines: Vec<String> = Vec::new();
+    if !raw.contains("[workspace]") {
+        out_lines.push("[workspace]".to_string());
+        out_lines.push(String::new());
+    }
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("version") && trimmed.contains("workspace") {
+            out_lines.push("version = \"0.1.0\"".to_string());
+        } else if trimmed.starts_with("edition") && trimmed.contains("workspace") {
+            out_lines.push("edition = \"2021\"".to_string());
+        } else if trimmed.starts_with("authors") && trimmed.contains("workspace") {
+            out_lines.push("authors = [\"Sagittarius Creator\"]".to_string());
+        } else if trimmed.starts_with("license") && trimmed.contains("workspace") {
+            out_lines.push("license = \"MIT OR Apache-2.0\"".to_string());
+        } else if trimmed.starts_with("sag-sdk")
+            && (trimmed.contains("workspace") || broken_sdk || is_orphan)
+        {
+            if let Some(ref sdk_line) = sdk_replacement {
+                out_lines.push(sdk_line.clone());
+            } else {
+                out_lines.push(line.to_string());
+            }
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    let rewritten = out_lines.join("\n") + "\n";
+    let out_manifest = stage_dir.join("Cargo.toml");
+    std::fs::write(&out_manifest, rewritten)?;
+    Ok(out_manifest)
 }

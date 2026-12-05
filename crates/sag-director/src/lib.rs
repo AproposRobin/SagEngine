@@ -23,7 +23,8 @@ pub use launcher::{
     draw_launcher_ui, LauncherAction, LauncherState, ProjectTemplate, RecentProject,
 };
 pub use overlay::{
-    apply_director_theme, build_volume_overlays, compute_entity_highlight, EguiOverlayRenderer,
+    apply_director_theme, build_mesh_zone_overlays, build_volume_overlays,
+    compute_entity_highlight, EguiOverlayRenderer,
 };
 pub use scene_index::{EditorSceneIndex, PaletteEntry, PaletteEntryKind, VisibleSceneRow};
 pub use state::{

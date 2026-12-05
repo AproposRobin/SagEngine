@@ -1,0 +1,19 @@
+[package]
+name = "sag-net-standard"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Plugin A: 2–250p Direct Authoritative Multiplayer (4-Ring AOI + EmbeddedWalPersistence) & Opt-In 2–8p Deterministic Lockstep (TDD-006)."
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-sdk = { workspace = true }
+sag-world = { workspace = true }
+sag-net = { workspace = true }
+
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }

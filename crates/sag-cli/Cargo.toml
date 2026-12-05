@@ -10,10 +10,12 @@ name = "sag"
 path = "src/main.rs"
 
 [dependencies]
+sag-config.workspace = true
 sag-bus.workspace = true
 sag-blueprints.workspace = true
 sag-world.workspace = true
 sag-assets.workspace = true
+sag-plugins.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 ron.workspace = true

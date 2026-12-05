@@ -1,0 +1,29 @@
+[package]
+name = "sag-net"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Core deterministic replication, QUIC RFC 9221 / Encrypted UDP / Loopback / SimNetBus transports, CellRelativeTransform bit-packing, PredictionIsland rollback, and HitboxHistoryRing lag-compensation (TDD-006)."
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-sdk = { workspace = true }
+sag-world = { workspace = true }
+
+glam = { workspace = true }
+bytemuck = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+blake3 = { workspace = true }
+libm = { workspace = true }
+parking_lot = { workspace = true }
+crossbeam-channel = { workspace = true }
+smallvec = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true }
+chacha20poly1305 = { workspace = true }
+lz4_flex = { workspace = true }

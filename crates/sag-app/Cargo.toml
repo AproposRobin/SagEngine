@@ -20,12 +20,14 @@ path = "src/gui_main.rs"
 
 [features]
 default = ["dev"]
-dev = ["director", "bus", "wasm-plugins", "render"]
+dev = ["director", "bus", "wasm-plugins", "render", "net"]
 director = ["dep:sag-director", "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:rfd"]
 bus = ["dep:sag-bus"]
 wasm-plugins = ["dep:sag-plugins"]
 render = ["dep:sag-render", "dep:wgpu", "dep:winit"]
+net = ["dep:sag-net", "dep:sag-net-standard", "dep:sag-net-mesh"]
 shipping-static = ["render"]
+shipping-mp = ["shipping-static", "net"]
 
 [dependencies]
 sag-kernel = { workspace = true }
@@ -51,11 +53,14 @@ clap = { workspace = true }
 parking_lot = { workspace = true }
 blake3 = { workspace = true }
 
-# Optional dev / render / shipping dependencies
+# Optional dev / render / net / shipping dependencies
 sag-bus = { workspace = true, optional = true }
 sag-plugins = { workspace = true, optional = true }
 sag-render = { workspace = true, optional = true }
 sag-director = { workspace = true, optional = true }
+sag-net = { workspace = true, optional = true }
+sag-net-standard = { workspace = true, optional = true }
+sag-net-mesh = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }

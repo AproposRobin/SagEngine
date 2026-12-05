@@ -1253,7 +1253,11 @@ impl World {
                 .get_dash_state(pawn_id)
                 .is_some_and(|d| d.active_timer > 0.0);
 
-            let wish = input.wish_dir_3d();
+            let wish = if input.move_axis[0].abs() > 1e-4 || input.move_axis[2].abs() > 1e-4 {
+                input.wish_dir_3d()
+            } else {
+                glam::Vec3::ZERO
+            };
             let mut next_lin = cur_vel.linear;
             if !dash_active {
                 next_lin.x = wish.x * pawn.move_speed;

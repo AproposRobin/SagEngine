@@ -87,6 +87,27 @@ pub fn select_pie_present_mode(
         .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+/// Computes the internal 3D render target resolution for Multi-Window PIE (`TDD-005` / `TDD-006` §6):
+/// - `player_count <= 2`: `1.0x` native swapchain resolution (`1280x720 -> 1280x720`)
+/// - `player_count >= 3`: `0.75x` internal resolution (`1280x720 -> 960x540`) bilinearly upscaled
+///   during Pass 7 (`fs_agx_tonemap`) so 3–4 simultaneous PIE viewports sustain 60 FPS!
+#[inline]
+pub const fn compute_pie_internal_resolution(
+    surface_width: u32,
+    surface_height: u32,
+    player_count: u8,
+) -> (u32, u32) {
+    let w = if surface_width == 0 { 1 } else { surface_width };
+    let h = if surface_height == 0 { 1 } else { surface_height };
+    if player_count >= 3 {
+        let iw = (w * 3) / 4;
+        let ih = (h * 3) / 4;
+        (if iw == 0 { 1 } else { iw }, if ih == 0 { 1 } else { ih })
+    } else {
+        (w, h)
+    }
+}
+
 /// Per-window swapchain state managed independently inside [`SharedGpuContext`].
 pub struct ManagedSurface {
     pub id: SurfaceId,

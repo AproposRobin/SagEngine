@@ -47,7 +47,8 @@ pub use shm::{
     BulkPayloadRef, ShmBulkArena,
 };
 pub use state::{
-    closest_match, euler_deg_to_quat, quat_to_euler_ypr_deg, ProjectManifest, ProjectRuntime,
+    closest_match, euler_deg_to_quat, quat_to_euler_ypr_deg, NetVerifyRequestParams,
+    ProjectManifest, ProjectRuntime,
 };
 pub use volumes::{
     load_volume_brief, load_volume_ref_captions, load_volumes_from_project, save_volume_to_project,

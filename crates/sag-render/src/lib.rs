@@ -35,8 +35,8 @@ pub use shaders::{
     WIREFRAME_WGSL,
 };
 pub use shared_context::{
-    select_pie_present_mode, with_cached_headless_renderer, GpuCapabilityTier,
-    GpuTextureMipStreamer, ManagedSurface, SharedGpuContext, SurfaceId,
+    compute_pie_internal_resolution, select_pie_present_mode, with_cached_headless_renderer,
+    GpuCapabilityTier, GpuTextureMipStreamer, ManagedSurface, SharedGpuContext, SurfaceId,
     MIP_STREAM_BUDGET_BYTES_PER_FRAME,
 };
 pub use types::{

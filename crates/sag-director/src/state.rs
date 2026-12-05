@@ -242,6 +242,7 @@ pub struct DirectorState {
     pub show_volume_panel: bool,
     pub show_revisers_panel: bool,
     pub show_board_panel: bool,
+    pub show_mesh_inspector: bool,
     pub show_timeline: bool,
     pub show_controls_help: bool,
     pub show_palette: bool,
@@ -328,6 +329,7 @@ impl Default for DirectorState {
             show_volume_panel: false,
             show_revisers_panel: false,
             show_board_panel: false,
+            show_mesh_inspector: false,
             show_timeline: false,
             show_controls_help: false,
             show_palette: false,
@@ -401,6 +403,7 @@ impl DirectorState {
         Self::sync_one_tab(&mut self.dock, DockTab::ChangeLedger, self.show_change_panel);
         Self::sync_one_tab(&mut self.dock, DockTab::RevisersPanel, self.show_revisers_panel);
         Self::sync_one_tab(&mut self.dock, DockTab::EngineMessageBoard, self.show_board_panel);
+        Self::sync_one_tab(&mut self.dock, DockTab::ServerMeshInspector, self.show_mesh_inspector);
         self.dock
             .sync_transient_transform_tab(self.transform_mode.is_active());
     }
@@ -412,6 +415,7 @@ impl DirectorState {
         self.show_change_panel = self.dock.has_tab(&DockTab::ChangeLedger);
         self.show_revisers_panel = self.dock.has_tab(&DockTab::RevisersPanel);
         self.show_board_panel = self.dock.has_tab(&DockTab::EngineMessageBoard);
+        self.show_mesh_inspector = self.dock.has_tab(&DockTab::ServerMeshInspector);
     }
 
     fn sync_one_tab(dock: &mut StudioDockWorkspace, tab: DockTab, wanted: bool) {
@@ -453,6 +457,16 @@ impl DirectorState {
     pub fn toggle_board_panel(&mut self) {
         self.show_board_panel = !self.show_board_panel;
         Self::sync_one_tab(&mut self.dock, DockTab::EngineMessageBoard, self.show_board_panel);
+    }
+
+    /// Toggles `ServerMeshInspector` (`F4`, `TDD-006` §6) in both Designer dock and Playtest overlay!
+    pub fn toggle_mesh_inspector(&mut self) {
+        self.show_mesh_inspector = !self.show_mesh_inspector;
+        Self::sync_one_tab(
+            &mut self.dock,
+            DockTab::ServerMeshInspector,
+            self.show_mesh_inspector,
+        );
     }
 
     pub fn toggle_timeline(&mut self) {
@@ -721,6 +735,10 @@ impl DirectorState {
             }
             KeyCode::F2 => {
                 self.toggle_config_drawer();
+                true
+            }
+            KeyCode::F4 => {
+                self.toggle_mesh_inspector();
                 true
             }
             KeyCode::Slash => {

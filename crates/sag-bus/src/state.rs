@@ -62,6 +62,23 @@ pub struct ProjectManifest {
     pub target_mode: String,
 }
 
+/// Parameters accepted by `net.verify` RPC and `sag net verify` CLI (`TDD-006` §5, §6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetVerifyRequestParams {
+    pub topology: String,
+    pub clients: u16,
+    pub nodes: u16,
+    pub ticks: u32,
+    pub rtt_ms: u32,
+    pub jitter_ms: u32,
+    pub loss: f32,
+    pub reorder: f32,
+    pub verify_possession_handoffs: bool,
+    pub verify_cell_handoffs: bool,
+    pub verify_hot_split: bool,
+    pub seed: u64,
+}
+
 fn default_engine_version() -> String {
     "0.1.0".to_string()
 }
@@ -2710,8 +2727,9 @@ impl ProjectRuntime {
         })
     }
 
-    /// Runs deterministic multi-peer CoW PIE lockstep/replication parity smoke (`sag net verify`)
-    /// and appends a `BoardMessage::VerificationReport` to `.sag/board.jsonl`.
+    /// Runs deterministic multi-peer `SimNetBus` replication verification (`sag net verify`)
+    /// across `sag-net-standard` or `sag-net-mesh` and appends `BoardMessage::VerificationReport`
+    /// to `.sag/board.jsonl` (`TDD-006` §5, §6).
     pub fn net_verify_json(
         &self,
         clients: u16,
@@ -2721,84 +2739,150 @@ impl ProjectRuntime {
         rtt_ms: u32,
         loss: f32,
     ) -> serde_json::Value {
-        let clamped_clients = clients.clamp(1, 64);
-        let sim_ticks = ticks.clamp(1, 600);
-        let cfg = PieLaunchConfig {
-            player_count: clamped_clients.min(4) as u8,
-            ..PieLaunchConfig::default()
-        };
-        let rules = self.world.game_mode_rules().cloned().unwrap_or_default();
-
-        let run_timeline = || -> ([u8; 32], Vec<StructuredDiagnostic>) {
-            let mut w = self.world.fork_snapshot();
-            let mut diags = Vec::new();
-            if let Err(e) = spawn_and_possess_pie_players(&mut w, &rules, &cfg) {
-                diags.push(StructuredDiagnostic::error(
-                    "SAG_E034_PIE_SPAWN_FAILED",
-                    DiagnosticTarget::Protocol("net.verify".to_string()),
-                    e.to_string(),
-                ));
-                return (w.state_hash(), diags);
-            }
-            let mut phys = self.physics.fork_for_pie();
-            phys.rebuild_from_world(&w);
-            let mut bp = self.blueprints.clone();
-            let dt = self.clock.fixed_dt;
-            for _ in 0..sim_ticks {
-                w.advance_tick();
-                let _ = bp.tick_all(&mut w, &phys, &self.configs, dt);
-                phys.step(&mut w, dt);
-                w.step_kcc_pawns(dt, phys.gravity.y);
-                w.sync_hierarchy();
-            }
-            (w.state_hash(), diags)
-        };
-
-        let (hash_a, mut diagnostics) = run_timeline();
-        let (hash_b, diags_b) = run_timeline();
-        diagnostics.extend(diags_b);
-        if hash_a != hash_b {
-            diagnostics.push(StructuredDiagnostic::error(
-                "SAG_E035_NET_DESYNC",
-                DiagnosticTarget::Protocol("net.verify".to_string()),
-                "State hash mismatch across deterministic peer timelines",
-            ));
-        }
-        let passed = diagnostics.is_empty();
-        let hash_u64 = u64::from_le_bytes(hash_a[..8].try_into().unwrap_or([0; 8]));
-        let est_kbps = ((self.world.entity_count().min(250) as f32) * 0.14).clamp(2.4, 42.0);
-        let report_kind = if topology.eq_ignore_ascii_case("mesh") {
-            VerifyReportKind::NetVerifyMesh
-        } else {
-            VerifyReportKind::NetVerifyStandard
-        };
-
-        let _ = self.board.append(
-            BoardAuthor::EngineSystem,
-            BoardMessage::VerificationReport {
-                kind: report_kind,
-                passed,
-                world_ticks: sim_ticks,
-                peer_count: clamped_clients,
-                peak_down_kbps: est_kbps,
-                state_hash: hash_u64,
-                diagnostics: diagnostics.clone(),
-            },
-        );
-
-        serde_json::json!({
-            "passed": passed,
-            "topology": topology,
-            "nodes": nodes.max(1),
-            "clients": clamped_clients,
-            "ticks": sim_ticks,
-            "rtt_ms": rtt_ms,
-            "loss": loss,
-            "desyncs": usize::from(hash_a != hash_b),
-            "peak_down_kbps": est_kbps,
-            "state_hash_u64": hash_u64,
-            "diagnostics": diagnostics,
+        self.net_verify_full_json(&NetVerifyRequestParams {
+            topology: topology.to_string(),
+            clients,
+            nodes,
+            ticks,
+            rtt_ms,
+            jitter_ms: 0,
+            loss,
+            reorder: 0.0,
+            verify_possession_handoffs: false,
+            verify_cell_handoffs: false,
+            verify_hot_split: false,
+            seed: 2026,
         })
+    }
+
+    /// Full parameterized `SimNetBus` verifier supporting all `TDD-006` §5/§6 flags!
+    pub fn net_verify_full_json(&self, req: &NetVerifyRequestParams) -> serde_json::Value {
+        let is_mesh = req.topology.eq_ignore_ascii_case("mesh");
+        if is_mesh {
+            let opts = sag_net_mesh::MeshVerifyOptions {
+                nodes: req.nodes.max(2),
+                clients: req.clients.max(1),
+                ticks: req.ticks.max(1),
+                rtt_ms: req.rtt_ms,
+                jitter_ms: req.jitter_ms,
+                loss_rate: req.loss.clamp(0.0, 0.95),
+                reorder_rate: req.reorder.clamp(0.0, 0.95),
+                verify_cell_handoffs: req.verify_cell_handoffs,
+                verify_hot_split: req.verify_hot_split,
+                seed: req.seed,
+            };
+            let rep = sag_net_mesh::run_mesh_net_verify(&self.world, &opts);
+            let diags: Vec<StructuredDiagnostic> = rep
+                .diagnostics
+                .iter()
+                .map(|msg| {
+                    StructuredDiagnostic::error(
+                        "SAG_E035_NET_MESH_VERIFY",
+                        DiagnosticTarget::Protocol("net.verify".to_string()),
+                        msg.clone(),
+                    )
+                })
+                .collect();
+            let _ = self.board.append(
+                BoardAuthor::EngineSystem,
+                BoardMessage::VerificationReport {
+                    kind: VerifyReportKind::NetVerifyMesh,
+                    passed: rep.passed,
+                    world_ticks: rep.ticks,
+                    peer_count: rep.clients,
+                    peak_down_kbps: rep.peak_down_kbps,
+                    state_hash: rep.state_hash_u64,
+                    diagnostics: diags.clone(),
+                },
+            );
+            serde_json::json!({
+                "passed": rep.passed,
+                "topology": "mesh",
+                "nodes": rep.nodes,
+                "clients": rep.clients,
+                "ticks": rep.ticks,
+                "total_peer_ticks": rep.total_peer_ticks,
+                "elapsed_ms": rep.elapsed_ms,
+                "rtt_ms": req.rtt_ms,
+                "jitter_ms": req.jitter_ms,
+                "loss": req.loss,
+                "reorder": req.reorder,
+                "desyncs": rep.desyncs,
+                "fenced_handoffs_completed": rep.fenced_handoffs_completed,
+                "max_handoff_ticks": rep.max_handoff_ticks,
+                "hysteresis_oscillations": rep.hysteresis_oscillations,
+                "hot_splits_triggered": rep.hot_splits_triggered,
+                "active_64m_subcells": rep.active_64m_subcells,
+                "ghost_halo_proxies": rep.ghost_halo_proxies,
+                "stale_epoch_ops_rejected": rep.stale_epoch_ops_rejected,
+                "socket_reconnects": rep.socket_reconnects,
+                "net_id_churn_events": rep.net_id_churn_events,
+                "avg_down_kbps": rep.avg_down_kbps,
+                "peak_down_kbps": rep.peak_down_kbps,
+                "state_hash_u64": rep.state_hash_u64,
+                "diagnostics": diags,
+            })
+        } else {
+            let opts = sag_net_standard::StandardVerifyOptions {
+                clients: req.clients.max(1),
+                ticks: req.ticks.max(1),
+                rtt_ms: req.rtt_ms,
+                jitter_ms: req.jitter_ms,
+                loss_rate: req.loss.clamp(0.0, 0.95),
+                reorder_rate: req.reorder.clamp(0.0, 0.95),
+                verify_possession_handoffs: req.verify_possession_handoffs,
+                seed: req.seed,
+            };
+            let rep = sag_net_standard::run_standard_net_verify(&self.world, &opts);
+            let diags: Vec<StructuredDiagnostic> = rep
+                .diagnostics
+                .iter()
+                .map(|msg| {
+                    StructuredDiagnostic::error(
+                        "SAG_E035_NET_STD_VERIFY",
+                        DiagnosticTarget::Protocol("net.verify".to_string()),
+                        msg.clone(),
+                    )
+                })
+                .collect();
+            let _ = self.board.append(
+                BoardAuthor::EngineSystem,
+                BoardMessage::VerificationReport {
+                    kind: VerifyReportKind::NetVerifyStandard,
+                    passed: rep.passed,
+                    world_ticks: rep.ticks,
+                    peer_count: rep.clients,
+                    peak_down_kbps: rep.peak_down_kbps,
+                    state_hash: rep.state_hash_u64,
+                    diagnostics: diags.clone(),
+                },
+            );
+            serde_json::json!({
+                "passed": rep.passed,
+                "topology": req.topology,
+                "nodes": 1,
+                "clients": rep.clients,
+                "ticks": rep.ticks,
+                "total_peer_ticks": rep.total_peer_ticks,
+                "elapsed_ms": rep.elapsed_ms,
+                "rtt_ms": req.rtt_ms,
+                "jitter_ms": req.jitter_ms,
+                "loss": req.loss,
+                "reorder": req.reorder,
+                "desyncs": rep.desyncs,
+                "possession_swaps_issued": rep.possession_swaps_issued,
+                "possession_swaps_acked": rep.possession_swaps_acked,
+                "dropped_possession_swaps": rep.dropped_possession_swaps,
+                "stale_inputs_discarded": rep.stale_inputs_discarded,
+                "schema_mismatch_gate_verified": rep.schema_mismatch_gate_verified,
+                "packets_dropped_sim": rep.packets_dropped_sim,
+                "packets_reordered_sim": rep.packets_reordered_sim,
+                "avg_down_kbps": rep.avg_down_kbps,
+                "peak_down_kbps": rep.peak_down_kbps,
+                "state_hash_u64": rep.state_hash_u64,
+                "diagnostics": diags,
+            })
+        }
     }
 
     // -------------------------------------------------------------------------

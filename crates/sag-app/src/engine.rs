@@ -210,6 +210,7 @@ pub struct StandaloneRuntime {
     pub terrain: TerrainWorld,
     pub configs: ConfigStore,
     pub assets: AssetRegistry,
+    pub pak_archive: Option<sag_assets::SagPakArchive>,
     pub blueprints: BlueprintVm,
     pub clock: FixedClock,
     pub last_perf: FramePerfDigest,
@@ -237,10 +238,30 @@ impl StandaloneRuntime {
 
         let mut configs = ConfigStore::new(root.join("configs"));
         let _ = configs.load_dir()?;
+        let sagcfg_path = root.join("configs.sagcfg");
+        if sagcfg_path.is_file() {
+            if let Ok(bytes) = std::fs::read(&sagcfg_path) {
+                if let Ok(baked) = sag_config::BakedConfigTable::from_rodata_bytes(&bytes) {
+                    *configs.baked_mut() = baked;
+                }
+            }
+        }
 
         let mut assets = AssetRegistry::new(root);
         if assets.slots_path().is_file() || root.join("objects").is_dir() {
             assets.load_all()?;
+        }
+        let mut pak_archive = None;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut paks: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "sagpak"))
+                .collect();
+            paks.sort();
+            if let Some(first_pak) = paks.first() {
+                pak_archive = sag_assets::SagPakArchive::open(first_pak).ok();
+            }
         }
 
         let mut blueprints = BlueprintVm::new();
@@ -294,6 +315,7 @@ impl StandaloneRuntime {
             terrain,
             configs,
             assets,
+            pak_archive,
             blueprints,
             clock: FixedClock::new(),
             last_perf: FramePerfDigest {
@@ -337,8 +359,12 @@ pub struct EngineRunner {
     daemon: Option<BusDaemon>,
 
     pie_manager: Option<WorldManager>,
+    pie_config: Option<PieLaunchConfig>,
+    #[cfg(feature = "net")]
+    pie_net_cluster: Option<crate::pie_net::PieNetClusterRuntime>,
     pie_runtimes: BTreeMap<WorldInstanceId, (PhysicsWorld, BlueprintVm)>,
     focused_pie_instance: WorldInstanceId,
+    focused_aim_yaw_pitch: (f32, f32),
     audio_router: MultiPieAudioFocusRouter,
 
     job_pool: &'static JobPool,
@@ -563,8 +589,12 @@ impl EngineRunner {
             #[cfg(feature = "bus")]
             daemon: None,
             pie_manager: None,
+            pie_config: None,
+            #[cfg(feature = "net")]
+            pie_net_cluster: None,
             pie_runtimes: BTreeMap::new(),
             focused_pie_instance: WorldInstanceId::EditorAuthored,
+            focused_aim_yaw_pitch: (0.0, 0.0),
             audio_router,
             job_pool: JobPool::global(),
             frame_arena: PagedFrameArena::default(),
@@ -750,6 +780,49 @@ impl EngineRunner {
         self.audio_router
             .set_focused_instance(primary.as_cli_slug());
 
+        #[cfg(feature = "net")]
+        {
+            let schema_hash = sag_world::SchemaRegistry::with_core_schemas().registry_hash();
+            let configs_clone = {
+                #[cfg(feature = "bus")]
+                {
+                    self.runtime.read().configs.clone()
+                }
+                #[cfg(not(feature = "bus"))]
+                {
+                    self.runtime.configs.clone()
+                }
+            };
+            let config_hash = configs_clone.canonical_bake_hash();
+            let mut net_cluster = crate::pie_net::PieNetClusterRuntime::from_launch_config(
+                cfg,
+                schema_hash,
+                config_hash,
+            );
+            if let Some(ref mut cluster) = net_cluster {
+                cluster.seed_from_world_manager(&mut wm);
+                // Warm initial 2-RTT loopback handshakes when running instant local emulation
+                if cfg.net_emulation.is_none() {
+                    for _ in 0..8 {
+                        cluster.step_cluster_tick(
+                            &mut wm,
+                            &mut self.pie_runtimes,
+                            &configs_clone,
+                            primary,
+                            &InputFrame::default(),
+                            0.0,
+                            0.0,
+                            self.job_pool,
+                            1.0 / 60.0,
+                            DEFAULT_GRAVITY,
+                        );
+                    }
+                }
+            }
+            self.pie_net_cluster = net_cluster;
+        }
+
+        self.pie_config = Some(cfg.clone());
         self.pie_manager = Some(wm);
         Ok(report)
     }
@@ -765,6 +838,11 @@ impl EngineRunner {
             let _ = wm.stop_pie();
         }
         self.pie_runtimes.clear();
+        self.pie_config = None;
+        #[cfg(feature = "net")]
+        {
+            self.pie_net_cluster = None;
+        }
         self.focused_pie_instance = WorldInstanceId::EditorAuthored;
         self.audio_router.set_focused_instance("default");
         #[cfg(feature = "bus")]
@@ -773,10 +851,26 @@ impl EngineRunner {
         }
     }
 
-    /// Routes Multi-PIE audio solo focus & viewport camera to `PieClient(player_idx)`.
+    /// Updates camera aim `(yaw_rad, pitch_rad)` for the currently focused PIE/playtest player.
+    #[inline]
+    pub fn set_focused_aim_angles(&mut self, yaw_rad: f32, pitch_rad: f32) {
+        self.focused_aim_yaw_pitch = (yaw_rad, pitch_rad);
+    }
+
+    /// Routes Multi-PIE audio solo focus & viewport camera to Player `player_idx` (`0..=3`).
     pub fn set_pie_audio_focus(&mut self, player_idx: u8) {
         if let Some(ref wm) = self.pie_manager {
-            let candidate = WorldInstanceId::PieClient(player_idx);
+            let candidate = if player_idx == 0 {
+                if wm.instance(WorldInstanceId::PieClient(0)).is_some() {
+                    WorldInstanceId::PieClient(0)
+                } else if wm.instance(WorldInstanceId::PieServer).is_some() {
+                    WorldInstanceId::PieServer
+                } else {
+                    WorldInstanceId::PieStandalone
+                }
+            } else {
+                WorldInstanceId::PieClient(player_idx)
+            };
             if wm.instance(candidate).is_some() {
                 self.focused_pie_instance = candidate;
                 self.audio_router
@@ -862,8 +956,148 @@ impl EngineRunner {
             ));
 
             // Select active simulation world & isolated physics/blueprints:
-            // CoW PieWorldMut fork + pie_runtimes when PIE is active, else rt.world + rt.physics + rt.blueprints!
+            // - Networked Multi-PIE / LocalMesh (`pie_net_cluster.is_some()`): stepped atomically across
+            //   all server/worker/client worlds via `PieNetClusterRuntime::step_cluster_tick` (0 double-stepping!).
+            // - Standalone PIE / Editor Playtest: single-world 8-stage pipeline below.
             let focused_pie = self.focused_pie_instance;
+            #[cfg(feature = "net")]
+            let is_net_cluster_step =
+                self.pie_net_cluster.is_some() && self.pie_manager.is_some();
+            #[cfg(not(feature = "net"))]
+            let is_net_cluster_step = false;
+
+            if is_net_cluster_step {
+                #[cfg(not(feature = "net"))]
+                {
+                    unreachable!();
+                }
+                #[cfg(feature = "net")]
+                {
+                    let t_net = Instant::now();
+                    let (aim_yaw, aim_pitch) = self.focused_aim_yaw_pitch;
+                    if let (Some(ref mut cluster), Some(ref mut wm)) =
+                        (&mut self.pie_net_cluster, &mut self.pie_manager)
+                    {
+                        cluster.step_cluster_tick(
+                            wm,
+                            &mut self.pie_runtimes,
+                            &rt.configs,
+                            focused_pie,
+                            input,
+                            aim_yaw,
+                            aim_pitch,
+                            self.job_pool,
+                            dt,
+                            gravity,
+                        );
+                    }
+                    let net_sim_us = t_net.elapsed().as_micros() as u64;
+                    systems.push(self.profiler.record_system(
+                        "pie_net_cluster",
+                        TickGroup::ReplicationAndObs,
+                        net_sim_us,
+                        2_500,
+                    ));
+
+                    let anim_params = AnimGraphParams {
+                        speed_norm: input.move_dir.length().clamp(0.0, 1.5),
+                        move_xy: glam::Vec2::new(input.move_dir.x, -input.move_dir.z),
+                        strafe_bank: input.move_dir.x.clamp(-1.0, 1.0),
+                        grounded: true,
+                        look_at_target_model: None,
+                        left_foot_ik_model: None,
+                        right_foot_ik_model: None,
+                    };
+                    if let Ok(pose) = self.pawn_anim_inst.step_and_evaluate(
+                        &self.pawn_anim_graph,
+                        &self.pawn_skeleton,
+                        &[],
+                        &[],
+                        &anim_params,
+                        dt,
+                        &mut self.anim_task_queue,
+                        &mut self.anim_pose_pool,
+                    ) {
+                        self.pawn_skin_palette.clear();
+                        self.pawn_skin_palette.push(GpuBoneMat3x4::IDENTITY);
+                        self.pawn_skin_palette
+                            .extend_from_slice(&pose.skin_matrices_3x4);
+                    }
+
+                    bp_events_count = 0;
+                    if let Some(ref mut wm) = self.pie_manager {
+                        let active_pawn = self
+                            .pie_net_cluster
+                            .as_ref()
+                            .and_then(|c| c.possessed_pawn_for_instance(focused_pie, wm));
+                        if let Some(mut pw) = wm.pie_mut(focused_pie) {
+                            let fw = pw.world_mut();
+                            current_tick = fw.tick();
+                            state_hash = if commit_snapshot {
+                                fw.commit_snapshot().state_hash
+                            } else {
+                                fw.state_hash_with_pool(self.job_pool)
+                            };
+                            entity_count = fw.entity_count();
+                            let pawn_eid =
+                                active_pawn.or_else(|| first_player_controlled_entity(fw));
+                            if input.fire_pressed {
+                                let muzzle_pos = pawn_eid
+                                    .and_then(|e| fw.get_local_transform(e))
+                                    .map(|t| t.position + Vec3::new(0.0, 1.35, -0.5))
+                                    .unwrap_or(Vec3::new(0.0, 1.4, -0.5));
+                                self.vfx_system.spawn_burst(
+                                    &VfxEmitterSpec::from_preset(VfxPreset::WeaponMuzzleFlash),
+                                    muzzle_pos,
+                                    Vec3::NEG_Z,
+                                );
+                            }
+                            self.vfx_system.step(dt, Vec3::new(0.65, 0.0, 0.25));
+                            let dash_cd = rt
+                                .configs
+                                .get_f32("dash", "cooldown")
+                                .unwrap_or(DEFAULT_DASH_COOLDOWN);
+                            self.hud_state.sync_from_world(
+                                fw,
+                                Some(&rt.configs),
+                                pawn_eid,
+                                dash_cd,
+                            );
+                        } else {
+                            current_tick = rt.world.tick();
+                            state_hash = rt.world.state_hash();
+                            entity_count = rt.world.entity_count();
+                        }
+
+                        #[cfg(feature = "bus")]
+                        if let Some(ref daemon) = self.daemon {
+                            if let Ok(editor_view) = daemon.router().load(Some("editor")) {
+                                for inst_id in wm.active_instance_ids() {
+                                    if inst_id.is_editor() {
+                                        continue;
+                                    }
+                                    if let (Some(iw), Some((iphys, _))) =
+                                        (wm.instance(inst_id), self.pie_runtimes.get(&inst_id))
+                                    {
+                                        let slug = inst_id.as_cli_slug();
+                                        let view = PublishedWorldView::from_world_instance(
+                                            slug.clone(),
+                                            iw,
+                                            iphys,
+                                            &editor_view,
+                                        );
+                                        daemon.router().publish_instance(&slug, view);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        current_tick = rt.world.tick();
+                        state_hash = rt.world.state_hash();
+                        entity_count = rt.world.entity_count();
+                    }
+                }
+            } else {
             let mut pie_guard = self
                 .pie_manager
                 .as_mut()
@@ -1110,6 +1344,7 @@ impl EngineRunner {
                 } else {
                     daemon.sync_published_editor(rt);
                 }
+            }
             }
 
             let arena_hwm = self
@@ -1362,6 +1597,17 @@ impl EngineRunner {
             .and_then(|wm| wm.instance(self.focused_pie_instance))
             .unwrap_or(fallback_world);
 
+        #[cfg(feature = "net")]
+        if let (Some(ref cluster), Some(ref wm)) = (&self.pie_net_cluster, &self.pie_manager) {
+            if let Some(pawn_eid) = cluster.possessed_pawn_for_instance(self.focused_pie_instance, wm)
+            {
+                if let Some(ds) = world.get_dash_state(pawn_eid) {
+                    let params = resolve_entity_dash_config(world, pawn_eid, configs);
+                    return Some((ds.remaining_cd.max(0.0), params.cooldown));
+                }
+            }
+        }
+
         let mut best: Option<(EntityId, f32)> = None;
         for arch in world.archetypes() {
             if !arch.has_component(COMP_ID_PLAYER_CONTROLLED)
@@ -1399,6 +1645,12 @@ impl EngineRunner {
         let fallback_world = &rt_guard.world;
         #[cfg(not(feature = "bus"))]
         let fallback_world = &self.runtime.world;
+
+        if self.is_pie_active() {
+            if let Some(pose) = self.player_pose_for_instance(self.focused_pie_instance) {
+                return Some(pose);
+            }
+        }
 
         let world = self
             .pie_manager
@@ -1445,7 +1697,130 @@ impl EngineRunner {
         })
     }
 
-    /// Extracts a `RenderFrameInput` from the active PIE world, a CoW scrubbed tick snapshot,
+    /// Returns active secondary PIE client world instances (`PieClient(1..N)`).
+    pub fn secondary_pie_client_instances(&self) -> Vec<(u8, WorldInstanceId)> {
+        let Some(ref wm) = self.pie_manager else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for p in 1..4u8 {
+            let id = WorldInstanceId::PieClient(p);
+            if wm.instance(id).is_some() {
+                out.push((p, id));
+            }
+        }
+        out
+    }
+
+    /// Returns the active PIE player count (`1` when PIE is inactive).
+    pub fn active_pie_player_count(&self) -> u8 {
+        self.pie_config.as_ref().map_or(1, |c| c.player_count.max(1))
+    }
+
+    #[cfg(feature = "net")]
+    pub fn net_telemetry(&self) -> Option<sag_net::TopologyTelemetry> {
+        self.pie_net_cluster.as_ref().map(|c| c.telemetry())
+    }
+
+    #[cfg(feature = "net")]
+    pub fn mesh_inspector_snapshot(&self) -> Option<sag_net::MeshZoneInspectorSnapshot> {
+        self.pie_net_cluster.as_ref().and_then(|c| c.mesh_inspector())
+    }
+
+    /// Returns the player pose inside a specific `WorldInstanceId` (used by secondary PIE viewports).
+    pub fn player_pose_for_instance(&self, inst_id: WorldInstanceId) -> Option<(Vec3, f32)> {
+        let wm = self.pie_manager.as_ref()?;
+        let world = wm.instance(inst_id)?;
+        #[cfg(feature = "net")]
+        if let Some(ref cluster) = self.pie_net_cluster {
+            if let Some(pawn_eid) = cluster.possessed_pawn_for_instance(inst_id, wm) {
+                if let Some(lt) = world.get_local_transform(pawn_eid).copied() {
+                    let [yaw_deg, _, _] =
+                        sag_kernel::math::quat_to_euler_yxz_deg(lt.rotation.to_array());
+                    return Some((lt.position, yaw_deg.to_radians()));
+                }
+            }
+        }
+        let target_idx = match inst_id {
+            WorldInstanceId::PieClient(idx) => Some(idx),
+            _ => None,
+        };
+        let mut fallback: Option<LocalTransform> = None;
+        for eid in world.entities_with_component(COMP_ID_PAWN) {
+            let Some(lt) = world.get_local_transform(eid).copied() else {
+                continue;
+            };
+            if let Some(pawn) = world.get_pawn(eid) {
+                if !pawn.controller.is_invalid() {
+                    if let Some(want_idx) = target_idx {
+                        if world
+                            .get_player_controller(pawn.controller)
+                            .is_some_and(|pc| pc.player_index == want_idx)
+                        {
+                            let [yaw_deg, _, _] =
+                                sag_kernel::math::quat_to_euler_yxz_deg(lt.rotation.to_array());
+                            return Some((lt.position, yaw_deg.to_radians()));
+                        }
+                    } else {
+                        let [yaw_deg, _, _] =
+                            sag_kernel::math::quat_to_euler_yxz_deg(lt.rotation.to_array());
+                        return Some((lt.position, yaw_deg.to_radians()));
+                    }
+                }
+            }
+            if fallback.is_none() {
+                fallback = Some(lt);
+            }
+        }
+        fallback.map(|lt| {
+            let [yaw_deg, _, _] = sag_kernel::math::quat_to_euler_yxz_deg(lt.rotation.to_array());
+            (lt.position, yaw_deg.to_radians())
+        })
+    }
+
+    /// Returns Player 0's primary PIE `WorldInstanceId` (`PieStandalone`, `PieClient(0)`, or `PieServer` in `ListenServer`).
+    pub fn primary_pie_instance(&self) -> Option<WorldInstanceId> {
+        let wm = self.pie_manager.as_ref()?;
+        [
+            WorldInstanceId::PieStandalone,
+            WorldInstanceId::PieClient(0),
+            WorldInstanceId::PieServer,
+        ]
+        .into_iter()
+        .find(|&cand| wm.instance(cand).is_some())
+    }
+
+    /// Extracts a `RenderFrameInput` for a specific PIE `WorldInstanceId` (`SurfaceId(1..N)`).
+    #[cfg(feature = "render")]
+    pub fn extract_render_frame_for_instance(
+        &mut self,
+        inst_id: WorldInstanceId,
+        camera: CameraUniformData,
+    ) -> RenderFrameInput {
+        #[cfg(feature = "bus")]
+        let mut rt_guard = self.runtime.write();
+        #[cfg(feature = "bus")]
+        let rt = &mut *rt_guard;
+        #[cfg(not(feature = "bus"))]
+        let rt = &mut self.runtime;
+
+        let world_ref: &World = self
+            .pie_manager
+            .as_ref()
+            .and_then(|wm| wm.instance(inst_id))
+            .unwrap_or(&rt.world);
+
+        build_render_frame_from_world(
+            world_ref,
+            &mut rt.assets,
+            camera,
+            false,
+            Vec::new(),
+            |_| sag_render::HIGHLIGHT_NONE,
+        )
+    }
+
+    /// Extracts a `RenderFrameInput` from the primary PIE world (`SurfaceId(0)`), a CoW scrubbed tick snapshot,
     /// or the live `EditorAuthored` world.
     #[cfg(feature = "render")]
     pub fn extract_render_frame(
@@ -1456,6 +1831,10 @@ impl EngineRunner {
         scrub_tick: Option<u64>,
         highlight_fn: impl Fn(EntityId) -> u32,
     ) -> RenderFrameInput {
+        let primary_inst = self
+            .primary_pie_instance()
+            .unwrap_or(self.focused_pie_instance);
+
         #[cfg(feature = "bus")]
         let mut rt_guard = self.runtime.write();
         #[cfg(feature = "bus")]
@@ -1469,7 +1848,7 @@ impl EngineRunner {
         } else if let Some(pie_w) = self
             .pie_manager
             .as_ref()
-            .and_then(|wm| wm.instance(self.focused_pie_instance))
+            .and_then(|wm| wm.instance(primary_inst))
         {
             pie_w
         } else {
@@ -1950,7 +2329,10 @@ fn keep_player_capsules_upright(world: &mut World) {
 fn integrate_non_physics_velocities(world: &mut World, pool: &JobPool, dt: f32) {
     let tick = world.tick();
     for arch in world.archetypes_mut() {
-        if !arch.has_component(COMP_ID_LOCAL_TRANSFORM) || !arch.has_component(COMP_ID_VELOCITY) {
+        if !arch.has_component(COMP_ID_LOCAL_TRANSFORM)
+            || !arch.has_component(COMP_ID_VELOCITY)
+            || arch.has_component(COMP_ID_PAWN)
+        {
             continue;
         }
         let Some(&col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {

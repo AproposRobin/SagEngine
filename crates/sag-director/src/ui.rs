@@ -17,10 +17,11 @@ use sag_bus::{
     TerrainBusOpKind, VolumeShape,
 };
 use sag_config::{ConfigDocument, ConfigFieldDef, ConfigStore, ConfigValue};
+use sag_net::{MeshZoneInspectorSnapshot, TopologyTelemetry};
 use sag_render::{RenderStats, ViewportRect};
 use sag_world::{
-    EntityId, ObjectArchetypeId, PieNetMode, PieSpawnOrigin, FLAG16_INSTANCE_LOCKED,
-    FLAG16_TRANSFORM_LOCKED,
+    EntityId, ObjectArchetypeId, PieNetMode, PieSpawnOrigin, SyntheticNetProfile,
+    FLAG16_INSTANCE_LOCKED, FLAG16_TRANSFORM_LOCKED,
 };
 
 use crate::dock::DockTab;
@@ -76,6 +77,8 @@ pub struct DirectorViewSnapshot<'a> {
     pub player_dash_cd: Option<(f32, f32)>,
     pub board_entries: &'a [FoldedBoardEntry],
     pub scene_index: Option<&'a EditorSceneIndex>,
+    pub net_telemetry: Option<&'a TopologyTelemetry>,
+    pub mesh_inspector: Option<&'a MeshZoneInspectorSnapshot>,
 }
 
 impl<'a> DirectorViewSnapshot<'a> {
@@ -170,6 +173,8 @@ impl<'a> DirectorViewSnapshot<'a> {
             player_dash_cd: None,
             board_entries,
             scene_index: Some(scene_index),
+            net_telemetry: None,
+            mesh_inspector: None,
         }
     }
 
@@ -230,6 +235,8 @@ impl<'a> DirectorViewSnapshot<'a> {
             player_dash_cd: None,
             board_entries: &[],
             scene_index: None,
+            net_telemetry: None,
+            mesh_inspector: None,
         }
     }
 
@@ -245,6 +252,16 @@ impl<'a> DirectorViewSnapshot<'a> {
 
     pub fn with_scene_index(mut self, index: &'a EditorSceneIndex) -> Self {
         self.scene_index = Some(index);
+        self
+    }
+
+    pub fn with_net_telemetry(mut self, tel: Option<&'a TopologyTelemetry>) -> Self {
+        self.net_telemetry = tel;
+        self
+    }
+
+    pub fn with_mesh_inspector(mut self, mesh: Option<&'a MeshZoneInspectorSnapshot>) -> Self {
+        self.mesh_inspector = mesh;
         self
     }
 
@@ -356,6 +373,19 @@ pub fn draw_director_ui(
 
     if state.show_config_drawer {
         draw_config_tuning_drawer(ctx, state, snap, &mut actions);
+    }
+
+    if state.mode.is_playtest() && state.show_mesh_inspector {
+        let mut open = state.show_mesh_inspector;
+        egui::Window::new("Server Mesh & Net Telemetry (F4)")
+            .open(&mut open)
+            .anchor(Align2::RIGHT_TOP, [-12.0, 48.0])
+            .default_width(360.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                draw_server_mesh_pro_dock(ui, snap);
+            });
+        state.show_mesh_inspector = open;
     }
 
     if state.show_controls_help {
@@ -535,7 +565,7 @@ fn draw_playtest_corner_badge(
                         }
                         ui.separator();
                         ui.label(
-                            RichText::new("Shift+F1: Cursor | Shift+Esc: Stop | F2: Tuning")
+                            RichText::new("Shift+F1: Cursor | Shift+Esc: Stop | F2: Tuning | F4: Net/Mesh")
                                 .color(COLOR_MUTED)
                                 .size(11.5),
                         );
@@ -678,12 +708,12 @@ fn draw_designer_top_bar(
                         }
                     });
                 egui::ComboBox::from_id_salt("sag_pie_net_combo")
-                    .width(96.0)
+                    .width(104.0)
                     .selected_text(match state.pie_config.net_mode {
-                        PieNetMode::Standalone => "Standalone",
-                        PieNetMode::ListenServer => "ListenSrv",
-                        PieNetMode::DedicatedServer => "Dedicated",
-                        PieNetMode::LocalMesh { .. } => "Mesh",
+                        PieNetMode::Standalone => "Standalone".to_string(),
+                        PieNetMode::ListenServer => "ListenSrv".to_string(),
+                        PieNetMode::DedicatedServer => "Dedicated".to_string(),
+                        PieNetMode::LocalMesh { nodes } => format!("Mesh ({nodes}N)"),
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -700,6 +730,47 @@ fn draw_designer_top_bar(
                             &mut state.pie_config.net_mode,
                             PieNetMode::DedicatedServer,
                             "DedicatedServer",
+                        );
+                        ui.selectable_value(
+                            &mut state.pie_config.net_mode,
+                            PieNetMode::LocalMesh { nodes: 2 },
+                            "LocalMesh (2 Nodes)",
+                        );
+                        ui.selectable_value(
+                            &mut state.pie_config.net_mode,
+                            PieNetMode::LocalMesh { nodes: 4 },
+                            "LocalMesh (4 Nodes)",
+                        );
+                    });
+                egui::ComboBox::from_id_salt("sag_pie_net_emul_combo")
+                    .width(86.0)
+                    .selected_text(match state.pie_config.net_emulation {
+                        None => "0ms Local",
+                        Some(SyntheticNetProfile::Lan2ms) => "LAN 2ms",
+                        Some(SyntheticNetProfile::GoodWifi45ms) => "WiFi 45ms",
+                        Some(SyntheticNetProfile::Lossy4G120ms) => "4G 120ms",
+                        Some(SyntheticNetProfile::Custom { .. }) => "Custom",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.pie_config.net_emulation,
+                            None,
+                            "Instant (0ms)",
+                        );
+                        ui.selectable_value(
+                            &mut state.pie_config.net_emulation,
+                            Some(SyntheticNetProfile::Lan2ms),
+                            "LAN (2ms)",
+                        );
+                        ui.selectable_value(
+                            &mut state.pie_config.net_emulation,
+                            Some(SyntheticNetProfile::GoodWifi45ms),
+                            "Good WiFi (45ms)",
+                        );
+                        ui.selectable_value(
+                            &mut state.pie_config.net_emulation,
+                            Some(SyntheticNetProfile::Lossy4G120ms),
+                            "Lossy 4G (120ms, 5%)",
                         );
                     });
 
@@ -1615,20 +1686,114 @@ fn draw_world_cell_minimap_pro_dock(
     }
 }
 
-/// `sag-net-mesh` Zone & `256m` Ghost Halo Inspector Pro Dock.
+/// `sag-net-mesh` Zone, `256m` Ghost Halo, & Live Replication Telemetry Inspector (`F4`, `TDD-006` §6).
 fn draw_server_mesh_pro_dock(ui: &mut egui::Ui, snap: &DirectorViewSnapshot<'_>) {
     ui.label(
-        RichText::new("Dynamic Server Mesh Inspector")
+        RichText::new("Dynamic Server Mesh & Net Inspector (F4)")
             .strong()
             .color(COLOR_INDIGO),
     );
     ui.label(
-        RichText::new("Base Tile: 256m | Hot-Split: 64m (> 800 dyn) | Ghost Halo: 256m")
+        RichText::new("Base Tile: 256m | Hot-Split: 64m | Hysteresis: 8.0m | Ghost Halo: 256m")
             .monospace()
             .color(COLOR_MUTED)
-            .size(11.0),
+            .size(10.5),
     );
     ui.separator();
+
+    if let Some(tel) = snap.net_telemetry {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&tel.topology_name).strong().color(COLOR_CYAN));
+            ui.label(
+                RichText::new(format!(
+                    "| Peers: {} | Rep: {} ({} dorm)",
+                    tel.connected_peers, tel.replicated_entities, tel.dormant_entities
+                ))
+                .monospace()
+                .size(11.0),
+            );
+        });
+        ui.label(
+            RichText::new(format!(
+                "Down: {:.2} KB/s (Peak {:.2} KB/s) | Up: {:.2} KB/s | Swaps: {}",
+                tel.downstream_kbps_per_client,
+                tel.peak_downstream_kbps,
+                tel.upstream_kbps_per_client,
+                tel.possession_swaps_completed
+            ))
+            .monospace()
+            .color(if tel.peak_downstream_kbps <= 48.0 {
+                COLOR_EMERALD
+            } else {
+                COLOR_AMBER
+            })
+            .size(11.0),
+        );
+        ui.separator();
+    }
+
+    if let Some(mesh) = snap.mesh_inspector {
+        ui.label(
+            RichText::new(format!(
+                "Nodes: {} | Clients: {} | 256m Cells: {} | 64m Splits: {} | Halo Proxies: {}",
+                mesh.total_nodes,
+                mesh.connected_clients,
+                mesh.active_256m_cells,
+                mesh.active_64m_hot_splits,
+                mesh.ghost_halo_proxies
+            ))
+            .monospace()
+            .size(11.0),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Fenced Handoffs: {} (max {}t) | Stale Epoch Rejects: {} | {:.2} KB/s",
+                mesh.total_fenced_handoffs,
+                mesh.max_handoff_ticks,
+                mesh.rejected_stale_epoch_ops,
+                mesh.downstream_kbps
+            ))
+            .monospace()
+            .color(COLOR_EMERALD)
+            .size(11.0),
+        );
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("sag_mesh_zones_scroll")
+            .max_height(240.0)
+            .show(ui, |ui| {
+                for z in &mesh.zones {
+                    let sub_lbl = match z.sub_octant_64m {
+                        Some([sx, sy, sz]) => format!("64m[{sx},{sy},{sz}]"),
+                        None => "256m".to_string(),
+                    };
+                    let col = if z.sub_octant_64m.is_some() {
+                        COLOR_AMBER
+                    } else {
+                        COLOR_CYAN
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Cell({},{},{}) {} -> Node {} | Ep {} | {} ents | {} halo | {:.2}ms",
+                            z.cell[0],
+                            z.cell[1],
+                            z.cell[2],
+                            sub_lbl,
+                            z.owner_node,
+                            z.epoch,
+                            z.entity_count,
+                            z.halo_proxy_count,
+                            z.cell_cpu_ms
+                        ))
+                        .color(col)
+                        .monospace()
+                        .size(11.0),
+                    );
+                }
+            });
+        return;
+    }
+
     if let Some(index) = snap.scene_index {
         for (&cell, &cnt) in &index.cell_counts {
             let hot = cnt > 800;
@@ -1639,7 +1804,11 @@ fn draw_server_mesh_pro_dock(ui: &mut egui::Ui, snap: &DirectorViewSnapshot<'_>)
                     cell[0],
                     cell[2],
                     cnt,
-                    if hot { "64m Sub-Split Candidate" } else { "Nominal 256m" }
+                    if hot {
+                        "64m Sub-Split Candidate"
+                    } else {
+                        "Nominal 256m"
+                    }
                 ))
                 .color(c)
                 .monospace()
@@ -2508,6 +2677,7 @@ fn draw_controls_help_overlay(ctx: &egui::Context, state: &mut DirectorState) {
                     ("Ctrl+K", "Open < 0.50ms Trigram Semantic & Archetype Palette"),
                     ("Ctrl+Z / Ctrl+Y", "Undo / Redo (256-step O(delta) ring)"),
                     ("F2", "Toggle Live Playtest Config Tuning drawer"),
+                    ("F4", "Toggle Server Mesh & Net Telemetry Inspector"),
                 ],
             );
 

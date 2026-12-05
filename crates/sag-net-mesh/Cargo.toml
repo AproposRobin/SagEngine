@@ -1,0 +1,19 @@
+[package]
+name = "sag-net-mesh"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Plugin B: 1,000+p Seamless Dynamic Server Meshing, sag-gateway Edge Router, 256m/64m Hot-Cell Sub-Splitting, 256m Ghost Halo, and <=1 Tick Fenced Authority Handoffs (TDD-006)."
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-sdk = { workspace = true }
+sag-world = { workspace = true }
+sag-net = { workspace = true }
+
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }

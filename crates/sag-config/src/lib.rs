@@ -453,7 +453,12 @@ mod tests {
         assert_eq!(cur.run_speed, 7.5);
         assert_eq!(cur.max_jumps, 2);
 
-        // .rodata shipping round-trip preserves exact bytes and bake_hash
+        // .rodata shipping round-trip preserves exact bytes and bake_hash (including empty table)
+        let empty_tbl = BakedConfigTable::new();
+        let empty_decoded =
+            BakedConfigTable::from_rodata_bytes(&empty_tbl.encode_rodata_bytes()).expect("empty rodata");
+        assert_eq!(empty_decoded.bake_hash(), empty_tbl.bake_hash());
+
         let rodata = store.baked().encode_rodata_bytes();
         let decoded = BakedConfigTable::from_rodata_bytes(&rodata).expect("valid rodata");
         assert_eq!(decoded.bake_hash(), store.baked().bake_hash());
