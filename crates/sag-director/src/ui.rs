@@ -1674,7 +1674,15 @@ fn draw_terrain_brush_pro_dock(
     ui.add(egui::Slider::new(&mut state.terrain_brush_radius, 1.0..=64.0).text("Radius (m)"));
     ui.add(egui::Slider::new(&mut state.terrain_brush_strength, -10.0..=10.0).text("Strength"));
     if state.terrain_brush_op == TerrainBusOpKind::PaintSplatLayer {
-        ui.add(egui::Slider::new(&mut state.terrain_splat_layer, 0..=3).text("PBR Layer"));
+        let max_layer = (sag_terrain::MAX_SPLAT_LAYERS as u8).saturating_sub(1);
+        ui.add(egui::Slider::new(&mut state.terrain_splat_layer, 0..=max_layer).text("PBR Layer"));
+        let palette = sag_terrain::default_alpine_splat_palette();
+        let active_idx = (state.terrain_splat_layer as usize).min(palette.len() - 1);
+        ui.label(
+            RichText::new(format!("Layer {}: {}", active_idx, palette[active_idx].name))
+                .size(11.0)
+                .color(COLOR_MUTED),
+        );
     }
     if let Some(look) = state.camera_look_target {
         if ui.button("Stamp Brush at Look Target").clicked() {

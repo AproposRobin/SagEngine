@@ -4,10 +4,10 @@
 | :--- | :--- |
 | **Document ID** | `TDD-007` |
 | **Status** | Approved |
-| **Version** | v2.0 |
+| **Version** | v2.1 |
 | **Author** | Anthony Travis |
 | **Project / Module** | Sagittarius Engine / sag-terrain, sag-anim, sag-audio, sag-vfx & sag-ui |
-| **Last Updated** | Dec 4, 2026 |
+| **Last Updated** | Dec 5, 2026 |
 
 ## Table of Contents
 1. [Executive Summary & Pillars](#1-executive-summary-pillars)
@@ -24,8 +24,8 @@
 
 Without first-class open-world terrain/foliage, skeletal animation, spatial audio, GPU particles, and a zero-editor-dependency runtime HUD, an engine either caps out at greybox rigid-body arenas or forces creators into tangled third-party plugins. `TDD-007` delivers all five pillars natively—100% unified with **Zero-Content-Browser `objects/<archetype_id>/` ownership**, **`256m` Cell-Relative `WorldPos` coordinates**, **`BLAKE3` CAS deduplication (`TDD-005`)**, **deterministic simulation (`TDD-004`)**, and **Dual-Plugin Multiplayer (`TDD-006`)**:
 
-1. **`sag-terrain` — GPU Geometry Clipmap Terrain & Indirect Foliage Scatter:** Renders multi-kilometer landscapes aligned 1:1 with **`256m x 256m` `WorldCell`s** using GPU clipmap rings (`R16Unorm` / `R32Float` height pyramids + weight-blended triplanar PBR splatmaps, `0` CPU index-stitching hitches), paired with deterministic GPU compute biome/painted foliage scatter (`1,000,000+` grass blades, shrubs, rocks, and trees culled via 2-phase `Hi-Z` into `multi_draw_indexed_indirect` + octahedral impostor LODs) and `SharedStaticPhysics` heightfield collider tiles.
-2. **`sag-anim` — glTF Skeletal Animation, State Machines & Dual CPU/GPU Skinning:** Cooks glTF 2.0 skins and animations into `BLAKE3` CAS `.sagskel` / `.saganim` assets; evaluates declarative RON **Animation State Machines** (`1D/2D` locomotion blend spaces, inertialized crossfades, upper-body layered bone masks, two-bone foot/aim IK, and deterministic root motion) in parallel SIMD batches during Stage 6 (`HierarchyAndAnimSync`); updates world-space bone `SocketTransform`s (`hand_r`, `muzzle`, `head`), uploads compact `3x4` (`48 B/bone`) GPU skinning palettes, and maintains a `16 MB` headless server hitbox-bone cache for `sag-net` lag-compensated hit validation.
+1. **`sag-terrain` — GPU Geometry Clipmap Terrain, Height-Blended Splatmaps & Voxel-Nanite Foliage Scatter:** Renders multi-kilometer landscapes aligned 1:1 with **`256m x 256m` `WorldCell`s** using GPU clipmap rings (`R16Unorm` / `R32Float` height pyramids + **4–8 layer height-modulated triplanar PBR splatmaps**, `0` CPU index-stitching hitches), live `BusOp::SculptTerrainOrFoliage` sculpting, `Rapier` heightfield collider sync, and deterministic procedural + painted biome scatter (slope/altitude/moisture rules + road/clearing exclusion masks) feeding near-field 3D LODs and **UE5.6 Witcher-4-style Voxel-Nanite `4x4x4`/`8x8x8` micro-voxel tree clusters with 6-Byte SGGX aggregate canopy shading**.
+2. **`sag-anim` — Esoterica-Inspired Data-Oriented Skeletal Animation, Pose Task Queues & Procedural Creature Locomotion:** Modeled on **Bobby Anguelov's Esoterica Engine**, strictly separating authoring-time `GraphDefinition` schemas from immutable runtime `Pod`/SoA data (`SkeletonAsset` `.sagskel`, compressed SoA `AnimClip` `.saganim`, and flat compiled bytecode `AnimGraphDef`). During Stage 6 (`HierarchyAndAnimSync`), the bytecode VM evaluates parameter/state transitions, phase-matches locomotion strides via normalized **`SyncTrack`s**, and emits deferred **`PoseTaskQueue`** commands (`SampleClip`, `BlendLinear`, `BlendInertial`, `BoneMaskBlend`, `TwoBoneIk`, `LookAtIk`, `SynthesizeProceduralGait`) executed over pre-allocated `FrameArena` **`PoseBuffer`** scratchpads—supporting deterministic transition root-motion blending, **dual-quaternion & `3x4` (`48 B/bone`) matrix palette skinning**, procedural **quadruped/avian/biped gait & idle-breathing synthesizers** for wildlife and FPS pawns, and `16 MB` on-demand server hitbox reconstruction.
 3. **`sag-audio` — `kira` 3D Spatial Audio, Acoustic Volumes & Multi-PIE Focus Mute:** Wraps `kira` behind `pub trait AudioBackend` (`KiraAudioBackend` on client/PIE; `NullAudioBackend` on `sag-server`), binds the 3D spatial `AudioListener` to the active `PlayerController` camera, streams Opus/WAV from `objects/<id>/` audio slots (with built-in procedural synth fallbacks so greybox levels sound alive on frame one!), applies distance attenuation, Doppler, `PhysicsBackend` raycast occlusion low-pass filters, and `InformativeVolume` reverb zones, and enforces **focused-window-only master gain (`1.0` focused / `0.0` unfocused)** in Multi-Window PIE.
 4. **`sag-vfx` — GPU Compute Particle, Ribbon & Decal Systems:** Declarative RON VFX emitters (`*.vfx.ron`) attached directly to `objects/<id>/` slots (`muzzle_flash`, `thruster_ribbon`, `impact_sparks`, `ambient_rain`). Executes persistent GPU compute spawn/simulate/compact pipelines (`<= 250,000` active particles), samples `TDD-005`'s **`16x9x24` 3D Froxel light grid** + Reverse-Z depth soft collisions, and seeds spawns via `DeterministicRng` for replay parity.
 5. **`sag-ui` — Zero-Editor-Dependency Shipping Runtime HUD & In-Game UI:** Cleanly decoupled from dev-only `sag-director`/`egui` (which strips to `0 MB` in shipping builds). Provides declarative responsive anchor/flex HUD schemas (`ui/*.hud.ron` + Rust widget hooks), crisp multi-channel SDF text, 1–4 draw-call instanced SDF rounded-rect/sprite batching in `sag-render` post-tonemap sRGB space, camera-projected world-space healthbars/objective markers, reactive `@pawn.*` / `@controller.*` / `@cfg.*` bindings, and full Gamepad/Keyboard/Mouse/Touch navigation.
@@ -80,10 +80,11 @@ flowchart TD
 1. **`sag-terrain` (Clipmaps, Triplanar Splatting & GPU Foliage):**
    - Each streamed `256m x 256m` `WorldCell` optionally references a `TerrainCellTile` (`257 x 257` `R16Unorm` height samples with a 1-sample shared border + 4-channel `Rgba8Unorm` material weight map + hole mask).
    - **GPU Toroidal Clipmaps:** `6–8` nested clipmap rings (`0.5m` inner vertex spacing out to `64m` horizon rings) update toroidally as the camera moves, morphing smoothly across ring transitions in the vertex shader (`0` T-junction cracks, `0` CPU mesh generation).
-   - **GPU Indirect Foliage Scatter:** Compute shader evaluates biome scatter rules (slope, altitude, splat weight, road/building exclusion masks, deterministic `blake3(world_seed, cell_xz, blade_idx)` jitter), frustum + `Hi-Z` culls instances, applies wind phase fields, and emits `multi_draw_indexed_indirect` (`LOD0` mesh -> `LOD1` simplified -> `LOD2` cross/octahedral impostor beyond `96m`).
-2. **`sag-anim` (Declarative Anim Graphs, Bone Sockets & Distance LOD):**
-   - Evaluates skeletal animations in parallel across visible/active `ArchetypeChunk`s during Stage 6 (`HierarchyAndAnimSync`) with automatic **Update Rate Optimization (`URO`)**: `60 Hz` within `25m`, `30 Hz` interpolated at `25–60m`, `15 Hz` beyond `60m`, and pose-skipping (root-motion only) when outside all camera frustums.
-   - Resolves `ParentSocket(SocketHash)` directly from live animated bone matrices so weapons in `"hand_r"` and muzzle flashes on `"muzzle"` track animations with zero 1-frame lag.
+   - **GPU Indirect Foliage Scatter & 4-Band Voxel-Nanite Tree Handoff:** Evaluates biome scatter rules (slope, altitude, moisture, 4–8 layer height-blended splat weights, road/clearing exclusion masks, and deterministic `blake3(world_seed, cell_xz, idx)` jitter), frustum + `Hi-Z` culls `100,000+` trees, and drives `VoxelDistanceConfig` (`Low / Medium / High / Ultra` older-GPU profiles): **Band 0** (`0..38m` opaque `meshopt` 3D hero crowns) -> complementary **`IGN` screen-door crossfade** (`30..38m`) -> **Band 1** (`30..1,500m+` `4x4x4` `u64`-bitmask DDA + `1x`-per-pixel 6-Byte SGGX sun-transmissive canopy bricks with pixel-clamped wind flutter) -> **Band 2** (`> 1,500m` `256m` `WorldCell` horizon HLOD).
+2. **`sag-anim` (Esoterica-Inspired Bytecode `AnimGraph`, `PoseTaskQueue`, `SyncTrack` & Procedural Wildlife Gaits):**
+   - **Strict Runtime vs. Tooling Split:** Authoring tools (`GraphDefinition`) compile state machines, `1D/2D` blend spaces, and bone masks into flat immutable bytecode (`AnimGraphDef`) with zero virtual node pointers or heap allocations per frame.
+   - **Deferred `PoseTaskQueue` & `PoseBuffer` Scratchpad:** Evaluating an entity's `AnimGraphInstance` records lightweight Pod `PoseTask` ops into a thread-local queue, then executes SoA clip decompression, `SyncTrack`-aligned stride blending, explicit source/target transition root-motion blending, procedural quadruped/avian/biped gait & idle-breathing synthesis, and **2-bone foot + look-at IK** inside recycled `FrameArena` `PoseBuffer`s with **Update Rate Optimization (`URO`)** (`60/30/15 Hz`).
+   - **Dual-Quaternion & `3x4` Skinning + Zero-Lag Bone Sockets:** Outputs volume-preserving dual-quaternions or `48 B/bone` `GpuBoneMat3x4` palettes and resolves `ParentSocket(SocketHash)` (`"hand_r"`, `"muzzle"`, `"head"`) on the exact simulation tick.
 3. **`sag-audio` (`kira` Spatial DSP & Acoustic Informative Volumes):**
    - `InformativeVolume`s optionally carry `AcousticZone { reverb_preset, wet_mix, wall_absorption }`. Each frame, `sag-audio` amortizes up to `8` asynchronous `PhysicsBackend::cast_ray` listener-to-emitter occlusion checks across active 3D voices, driving smooth `kira` low-pass filter cutoffs.
    - **Multi-Window PIE Focus Rule:** Only the OS-focused PIE window's `AudioListener` outputs `1.0` master gain; unfocused PIE windows advance virtual voice cursors at `0.0` gain so switching focus (`Alt+Tab` / click) restores spatial audio instantaneously without 4-window echo chaos.
@@ -147,6 +148,33 @@ pub trait AudioBackend: Send + Sync {
     fn set_listener(&mut self, listener_pose: WorldTransform, master_gain: f32);
     fn play_spatial(&mut self, clip: AssetId, synth_fallback: SynthPreset, params: SpatialVoiceParams) -> VoiceHandle;
     fn update_occlusion_and_zones(&mut self, ray_occlusions: &[(VoiceHandle, f32)], active_reverb: Option<ReverbSpec>);
+}
+
+// 4. Esoterica-Inspired Deferred PoseTask & 6-Byte SGGX Voxel-Nanite Canopy Payload (v2.1)
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub enum PoseTaskOp {
+    SampleClip { clip_idx: u16, norm_time: f32, sync_phase: f32 },
+    SynthesizeGait { archetype: ProceduralGaitKind, speed_norm: f32, phase: f32 },
+    BlendPoses { dst: u8, src_a: u8, src_b: u8, weight: f32, mask_idx: u8 },
+    SolveTwoBoneIk { root: u16, mid: u16, end: u16, target_model: [f32; 3], pole: [f32; 3] },
+    SolveLookAtIk { bone: u16, target_model: [f32; 3], weight: f32 },
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct SggxMicroflake6B {
+    pub sigma_xyz_unorm8: [u8; 3],           // Projected-area scales sqrt(S_xx, S_yy, S_zz) in [0, 1]
+    pub corr_xy_xz_yz_snorm8: [i8; 3],       // Off-diagonal correlations r_xy, r_xz, r_yz in [-1, 1]
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct VoxelDistanceConfig {
+    pub transition_start_m: f32,             // e.g. 12m (Low/Older GPU) .. 30m (High) .. 48m (Ultra)
+    pub near_mesh_end_m: f32,                // e.g. 16m (Low/Older GPU) .. 38m (High) .. 60m (Ultra)
+    pub coarse_brick_start_m: f32,           // FineCrownBricks -> CoarseMacroBricks DAG cut
+    pub horizon_hlod_start_m: f32,           // Band 1 Voxel Bricks -> Band 2 256m WorldCell HLOD
 }
 ```
 
@@ -220,8 +248,9 @@ Every `TDD-007` subsystem is engineered for minimal wire bandwidth and seamless 
 | **1** | **Clipmap Ring T-Junction Cracks or Physics vs. Visual Terrain Mismatch** | **High** | Every `256m` `TerrainCellTile` stores a `257x257` `R16Unorm` grid sharing exact border texels with neighbor cells; GPU clipmaps apply smooth vertex morph zones + vertical skirts, and `PhysicsBackend` samples the **identical** `R16Unorm` array for zero foot-floating or ground clipping. |
 | **2** | **Multi-Window PIE 4-Listener Audio Echo & Phase Cancellation** | **High** | `AudioFocusRouter` sets `1.0` master gain strictly on the OS-focused PIE window and `0.0` mute on unfocused PIE windows while advancing virtual voice timelines so focus switches never desync looping audio. |
 | **3** | **Client Visual Mesh vs. Server Lag-Comp Hitbox Pose Divergence** | **Critical** | Both client GPU skinning and server `HitboxHistoryRing` evaluate the exact same deterministic `libm`-backed `.saganim` sampler from `AnimSyncState` at `interp_server_tick`. |
-| **4** | **`1,000,000+` Foliage Instances Saturating Vertex Throughput or Overdraw** | **High** | GPU compute culls per-chunk and per-blade against 2-phase `Hi-Z`, applies stochastic distance thinning, and transitions smoothly to octahedral impostor cards beyond `96m`. |
+| **4** | **`1,000,000+` Foliage & Dense Forest Trees Saturating Quad Overdraw or Popping** | **High** | 2-phase `Hi-Z` culling + stochastic phase-jittered crossfade from `LOD0..LOD2` 3D geometry (`0–48m`) into **Voxel-Nanite `4x4x4`/`8x8x8` Micro-Voxel Cluster-DAGs** with **6-Byte SGGX symmetric microflake canopy shading**, wind sway, and volumetric self-shadowing (`0` flat billboard pop-in). |
 | **5** | **Root-Motion Desync Across Client Misprediction or `Possess` Swaps** | **High** | Root-motion deltas are extracted during deterministic simulation (`FixedSimPhysics` KCC velocity) inside `PredictionIsland`—never on the uncapped render thread—and zeroed cleanly on `Possess`/`Unpossess`. |
 | **6** | **GPU VFX Particle Pool Overflow During Mass Multiplayer Explosions** | **Medium** | Fixed-size GPU ring buffers (`250k` PC / `32k` Mobile) use atomic wrap-around age-stealing for low-priority cosmetic sparks while reserving guaranteed quota for gameplay-critical telegraph/projectile emitters (`0` runtime GPU reallocations). |
 | **7** | **Ultrawide (`32:9`), `4K` HiDPI, or Console Safe-Area HUD Clipping** | **Medium** | `sag-ui` enforces normalized anchor/flex layout with configurable `safe_area_margin_pct` (`3–5%`) and resolution-independent MSDF glyph rendering. |
 | **8** | **Terrain Seam or Crater Missing Across `sag-net-mesh` Node Borders** | **High** | `256m` `TerrainCellTile`s align 1:1 with `WorldCell` authority boundaries, and `TerrainDeformOp` records replicate across the `256m` Ghost Halo + `.sag_state/` WAL. |
+| **9** | **OOP Animation Graph Heap Churn & Foot-Sliding During Locomotion Blends** | **High** | `sag-anim` compiles authoring graphs into flat Pod bytecode (`AnimGraphDef`), executes deferred `PoseTaskQueue` batches over `FrameArena` `PoseBuffer`s (`0` heap allocs/frame), and phase-locks walk/run/canter strides via Esoterica-style normalized `SyncTrack` markers. |

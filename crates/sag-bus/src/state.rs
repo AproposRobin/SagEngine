@@ -70,7 +70,46 @@ fn default_start_level() -> String {
     "world/levels/arena_01.ron".to_string()
 }
 
+use sag_terrain::{TerrainBrushStroke, TerrainCellTile, TerrainSculptKind, TerrainWorld};
 use sag_world::PhysicsWorld;
+
+fn map_terrain_bus_op_kind(kind: crate::protocol::TerrainBusOpKind) -> TerrainSculptKind {
+    match kind {
+        crate::protocol::TerrainBusOpKind::RaiseLower => TerrainSculptKind::RaiseLower,
+        crate::protocol::TerrainBusOpKind::Flatten => TerrainSculptKind::Flatten,
+        crate::protocol::TerrainBusOpKind::Smooth => TerrainSculptKind::Smooth,
+        crate::protocol::TerrainBusOpKind::PaintSplatLayer => TerrainSculptKind::PaintSplatLayer,
+        crate::protocol::TerrainBusOpKind::PaintFoliageDensity => {
+            TerrainSculptKind::PaintFoliageDensity
+        }
+    }
+}
+
+fn load_terrain_tiles_from_project(root: &Path, physics: &mut PhysicsWorld) -> TerrainWorld {
+    let mut terrain = TerrainWorld::default();
+    let tdir = root.join(".sag_cache").join("terrain");
+    if let Ok(entries) = std::fs::read_dir(&tdir) {
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sagter"))
+            })
+            .collect();
+        paths.sort();
+        for p in paths {
+            if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(tile) = TerrainCellTile::from_sagter_bytes(&bytes) {
+                    terrain.insert_tile(tile);
+                }
+            }
+        }
+        let _ = terrain.sync_dirty_cells_to_physics(physics);
+    }
+    terrain
+}
 
 const MAX_UNDO_BATCH_SNAPSHOTS: usize = 64;
 
@@ -82,6 +121,7 @@ pub struct ProjectRuntime {
     pub enabled_plugins: Vec<String>,
     pub world: World,
     pub physics: PhysicsWorld,
+    pub terrain: TerrainWorld,
     pub configs: ConfigStore,
     pub assets: AssetRegistry,
     pub archetypes: ArchetypeRegistry,
@@ -123,6 +163,7 @@ impl ProjectRuntime {
             enabled_plugins: Vec::new(),
             world,
             physics: PhysicsWorld::new(),
+            terrain: TerrainWorld::default(),
             blueprints: BlueprintVm::new(),
             volumes: BTreeMap::new(),
             revisers: BTreeMap::new(),
@@ -196,6 +237,7 @@ impl ProjectRuntime {
         world.sync_hierarchy();
         let mut physics = PhysicsWorld::new();
         physics.rebuild_from_world(&world);
+        let terrain = load_terrain_tiles_from_project(root, &mut physics);
 
         // Attach blueprints declared in SemanticMeta.
         for eid in world.entities() {
@@ -258,6 +300,7 @@ impl ProjectRuntime {
             enabled_plugins: manifest.enabled_plugins,
             world,
             physics,
+            terrain,
             configs,
             assets,
             archetypes,
@@ -647,6 +690,7 @@ impl ProjectRuntime {
         // 2. Speculative CoW fork application
         // -----------------------------------------------------------------
         let mut fork_world = self.world.fork_snapshot();
+        let mut fork_terrain = self.terrain.clone();
         let mut fork_configs = clone_configs_in_memory(&self.configs);
         let mut fork_archetypes = self.archetypes.clone();
         let mut fork_blueprints = self.blueprints.clone();
@@ -1072,7 +1116,24 @@ impl ProjectRuntime {
                             msg,
                         )]
                     })?;
-                    terrain_patches.push((*cell, *op_kind, bytes));
+                    let sculpt_kind = map_terrain_bus_op_kind(*op_kind);
+                    let stroke =
+                        TerrainBrushStroke::decode_bus_payload(*cell, sculpt_kind, &bytes)
+                            .map_err(|err| {
+                                vec![StructuredDiagnostic::error(
+                                    "SAG_E027_BULK_PAYLOAD_INVALID",
+                                    DiagnosticTarget::Protocol(
+                                        "SculptTerrainOrFoliage".to_string(),
+                                    ),
+                                    err.to_string(),
+                                )]
+                            })?;
+                    let touched_cells = fork_terrain.apply_brush_stroke(stroke);
+                    for tc in touched_cells {
+                        if !terrain_patches.iter().any(|(c, _, _)| *c == tc) {
+                            terrain_patches.push((tc, *op_kind, bytes.clone()));
+                        }
+                    }
                 }
 
                 BusOp::SpawnEntity {
@@ -1719,10 +1780,12 @@ impl ProjectRuntime {
             }
         }
 
-        // Apply committed world state and rebuild physics deterministically.
+        // Apply committed world & terrain state and rebuild physics deterministically.
         self.world = fork_world;
         self.world.commit_snapshot();
+        self.terrain = fork_terrain;
         self.physics.rebuild_from_world(&self.world);
+        let _ = self.terrain.sync_dirty_cells_to_physics(&mut self.physics);
         self.archetypes = fork_archetypes;
 
         let mut files_touched: Vec<String> = Vec::new();
@@ -1744,13 +1807,16 @@ impl ProjectRuntime {
                 }
             }
         }
-        for (cell, _op_kind, bytes) in &terrain_patches {
+        for (cell, _op_kind, _bytes) in &terrain_patches {
             if self.project_root.is_dir() {
                 let tdir = self.project_root.join(".sag_cache").join("terrain");
                 if std::fs::create_dir_all(&tdir).is_ok() {
-                    let fname = format!("cell_{}_{}.bin", cell[0], cell[1]);
-                    let _ = std::fs::write(tdir.join(&fname), bytes);
-                    files_touched.push(format!(".sag_cache/terrain/{fname}"));
+                    if let Some(tile) = self.terrain.get_tile(*cell) {
+                        let fname = format!("cell_{}_{}.sagter", cell[0], cell[1]);
+                        if std::fs::write(tdir.join(&fname), tile.to_sagter_bytes()).is_ok() {
+                            files_touched.push(format!(".sag_cache/terrain/{fname}"));
+                        }
+                    }
                 }
             }
         }

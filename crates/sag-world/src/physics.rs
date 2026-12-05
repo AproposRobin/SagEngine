@@ -10,7 +10,7 @@ use crate::entity::EntityId;
 use crate::world::World;
 use glam::{Quat, Vec3};
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
-use rapier3d::na::{Quaternion, UnitQuaternion};
+use rapier3d::na::{DMatrix, Quaternion, UnitQuaternion};
 use rapier3d::parry::query::contact;
 use rapier3d::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,17 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt;
 use std::sync::Arc;
+
+/// Sentinel `EntityId` returned by [`PhysicsWorld::raycast`] when hitting a `256m` terrain heightfield tile (`TDD-007`).
+pub const TERRAIN_HEIGHTFIELD_ENTITY_ID: EntityId = EntityId::new_canonical(u32::MAX - 1, 1, 254);
+
+#[derive(Clone)]
+struct RegisteredTerrainCollider {
+    shape: SharedShape,
+    iso: Isometry<Real>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
 
 /// Result of a single raycast query against the physics world.
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -94,6 +105,7 @@ pub struct SharedStaticPhysics {
     pub collider_set: ColliderSet,
     pub query_pipeline: QueryPipeline,
     pub entity_to_collider: BTreeMap<EntityId, ColliderHandle>,
+    pub terrain_colliders: BTreeMap<[i32; 2], ColliderHandle>,
     pub static_aabbs: Vec<(EntityId, Vec3, Vec3)>,
 }
 
@@ -104,6 +116,7 @@ impl Default for SharedStaticPhysics {
             collider_set: ColliderSet::new(),
             query_pipeline: QueryPipeline::new(),
             entity_to_collider: BTreeMap::new(),
+            terrain_colliders: BTreeMap::new(),
             static_aabbs: Vec::new(),
         }
     }
@@ -135,6 +148,7 @@ pub struct DynamicPhysicsSnapshot {
     pub(crate) entity_to_body: BTreeMap<EntityId, RigidBodyHandle>,
     pub(crate) entity_to_collider: BTreeMap<EntityId, ColliderHandle>,
     pub(crate) tracked_specs: BTreeMap<EntityId, (PhysicsBody, Vec3)>,
+    pub(crate) terrain_handles: BTreeMap<[i32; 2], (RigidBodyHandle, ColliderHandle)>,
 }
 
 impl fmt::Debug for DynamicPhysicsSnapshot {
@@ -181,6 +195,8 @@ pub struct PhysicsWorld {
     entity_to_body: BTreeMap<EntityId, RigidBodyHandle>,
     entity_to_collider: BTreeMap<EntityId, ColliderHandle>,
     tracked_specs: BTreeMap<EntityId, (PhysicsBody, Vec3)>,
+    terrain_tiles: BTreeMap<[i32; 2], RegisteredTerrainCollider>,
+    terrain_handles: BTreeMap<[i32; 2], (RigidBodyHandle, ColliderHandle)>,
     shared_static: Arc<SharedStaticPhysics>,
     static_dirty: bool,
 }
@@ -292,8 +308,140 @@ impl PhysicsWorld {
             entity_to_body: BTreeMap::new(),
             entity_to_collider: BTreeMap::new(),
             tracked_specs: BTreeMap::new(),
+            terrain_tiles: BTreeMap::new(),
+            terrain_handles: BTreeMap::new(),
             shared_static: Arc::new(SharedStaticPhysics::default()),
             static_dirty: false,
+        }
+    }
+
+    /// Number of `256m` terrain heightfield tiles currently synchronized in Rapier (`TDD-007`).
+    #[inline]
+    pub fn terrain_tile_count(&self) -> usize {
+        self.terrain_tiles.len()
+    }
+
+    /// Registers or hot-updates a `256m x 256m` (or arbitrary `span_xz_m`) terrain heightfield collider
+    /// for `cell_xz = [cx, cz]`.
+    ///
+    /// `heights_row_z_col_x` contains `nrows * ncols` elevations in meters where row `iz` (`0..nrows`)
+    /// spans `[-span_z/2, +span_z/2]` along world `+Z` and col `ix` (`0..ncols`) spans `[-span_x/2, +span_x/2]`
+    /// along world `+X`. Non-finite samples are sanitized to `0.0`.
+    pub fn upsert_terrain_heightfield(
+        &mut self,
+        cell_xz: [i32; 2],
+        nrows: usize,
+        ncols: usize,
+        heights_row_z_col_x: &[f32],
+        span_xz_m: [f32; 2],
+    ) -> bool {
+        if nrows < 2
+            || ncols < 2
+            || heights_row_z_col_x.len() != nrows.saturating_mul(ncols)
+            || !span_xz_m[0].is_finite()
+            || !span_xz_m[1].is_finite()
+            || span_xz_m[0] <= 0.01
+            || span_xz_m[1] <= 0.01
+        {
+            return false;
+        }
+
+        if let Some((old_rb, _old_col)) = self.terrain_handles.remove(&cell_xz) {
+            self.rigid_body_set.remove(
+                old_rb,
+                &mut self.island_manager,
+                &mut self.collider_set,
+                &mut self.impulse_joint_set,
+                &mut self.multibody_joint_set,
+                true,
+            );
+        }
+
+        // Parry 3D HeightField maps matrix row `i` along local Z and column `j` along local X.
+        let mat = DMatrix::from_fn(nrows, ncols, |iz, ix| {
+            let h = heights_row_z_col_x[iz * ncols + ix];
+            if h.is_finite() {
+                h
+            } else {
+                0.0
+            }
+        });
+        let shape = SharedShape::heightfield(mat, vector![span_xz_m[0], 1.0, span_xz_m[1]]);
+        let center_x = (cell_xz[0] as f32) * span_xz_m[0];
+        let center_z = (cell_xz[1] as f32) * span_xz_m[1];
+        let iso = glam_to_iso(Vec3::new(center_x, 0.0, center_z), Quat::IDENTITY);
+        let aabb = shape.compute_aabb(&iso);
+
+        let rb = RigidBodyBuilder::fixed()
+            .position(iso)
+            .user_data(TERRAIN_HEIGHTFIELD_ENTITY_ID.raw() as u128)
+            .build();
+        let rb_h = self.rigid_body_set.insert(rb);
+        let col = ColliderBuilder::new(shape.clone())
+            .friction(0.85)
+            .user_data(TERRAIN_HEIGHTFIELD_ENTITY_ID.raw() as u128)
+            .build();
+        let col_h = self
+            .collider_set
+            .insert_with_parent(col, rb_h, &mut self.rigid_body_set);
+
+        self.terrain_handles.insert(cell_xz, (rb_h, col_h));
+        self.terrain_tiles.insert(
+            cell_xz,
+            RegisteredTerrainCollider {
+                shape,
+                iso,
+                aabb_min: Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z),
+                aabb_max: Vec3::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z),
+            },
+        );
+        self.query_pipeline.update(&self.collider_set);
+        self.static_dirty = true;
+        if self.tracked_specs.is_empty() {
+            self.rebuild_shared_static(&[]);
+        }
+        true
+    }
+
+    /// Removes a previously registered terrain heightfield tile for `cell_xz`.
+    pub fn remove_terrain_heightfield(&mut self, cell_xz: [i32; 2]) -> bool {
+        let removed_spec = self.terrain_tiles.remove(&cell_xz).is_some();
+        if let Some((old_rb, _old_col)) = self.terrain_handles.remove(&cell_xz) {
+            self.rigid_body_set.remove(
+                old_rb,
+                &mut self.island_manager,
+                &mut self.collider_set,
+                &mut self.impulse_joint_set,
+                &mut self.multibody_joint_set,
+                true,
+            );
+            self.query_pipeline.update(&self.collider_set);
+        }
+        if removed_spec {
+            self.static_dirty = true;
+            if self.tracked_specs.is_empty() {
+                self.rebuild_shared_static(&[]);
+            }
+        }
+        removed_spec
+    }
+
+    fn insert_terrain_tiles_into_sets(&mut self) {
+        self.terrain_handles.clear();
+        for (&cell_xz, reg) in &self.terrain_tiles {
+            let rb = RigidBodyBuilder::fixed()
+                .position(reg.iso)
+                .user_data(TERRAIN_HEIGHTFIELD_ENTITY_ID.raw() as u128)
+                .build();
+            let rb_h = self.rigid_body_set.insert(rb);
+            let col = ColliderBuilder::new(reg.shape.clone())
+                .friction(0.85)
+                .user_data(TERRAIN_HEIGHTFIELD_ENTITY_ID.raw() as u128)
+                .build();
+            let col_h = self
+                .collider_set
+                .insert_with_parent(col, rb_h, &mut self.rigid_body_set);
+            self.terrain_handles.insert(cell_xz, (rb_h, col_h));
         }
     }
 
@@ -369,7 +517,23 @@ impl PhysicsWorld {
         let mut s_col = ColliderSet::new();
         let mut s_qp = QueryPipeline::new();
         let mut s_map = BTreeMap::new();
+        let mut s_terrain = BTreeMap::new();
         let mut s_aabbs = Vec::new();
+
+        for (&cell_xz, reg) in &self.terrain_tiles {
+            let rb = RigidBodyBuilder::fixed()
+                .position(reg.iso)
+                .user_data(TERRAIN_HEIGHTFIELD_ENTITY_ID.raw() as u128)
+                .build();
+            let rb_h = s_rb.insert(rb);
+            s_aabbs.push((TERRAIN_HEIGHTFIELD_ENTITY_ID, reg.aabb_min, reg.aabb_max));
+            let col = ColliderBuilder::new(reg.shape.clone())
+                .friction(0.85)
+                .user_data(TERRAIN_HEIGHTFIELD_ENTITY_ID.raw() as u128)
+                .build();
+            let col_h = s_col.insert_with_parent(col, rb_h, &mut s_rb);
+            s_terrain.insert(cell_xz, col_h);
+        }
 
         for item in items {
             if item.body.kind != BodyKind::Static {
@@ -400,6 +564,7 @@ impl PhysicsWorld {
             collider_set: s_col,
             query_pipeline: s_qp,
             entity_to_collider: s_map,
+            terrain_colliders: s_terrain,
             static_aabbs: s_aabbs,
         });
         self.static_dirty = false;
@@ -417,6 +582,11 @@ impl PhysicsWorld {
     pub fn fork_for_pie(&self) -> PhysicsWorld {
         let mut forked = PhysicsWorld::with_gravity(self.gravity);
         forked.shared_static = Arc::clone(&self.shared_static);
+        forked.terrain_tiles = self.terrain_tiles.clone();
+        forked.insert_terrain_tiles_into_sets();
+        if !forked.collider_set.is_empty() {
+            forked.query_pipeline.update(&forked.collider_set);
+        }
         forked.static_dirty = false;
         forked
     }
@@ -426,7 +596,7 @@ impl PhysicsWorld {
     pub fn has_capsule_clearance(&self, center: Vec3, radius: f32, half_height: f32) -> bool {
         let shape = SharedShape::capsule_y(half_height.max(0.05), radius.max(0.05));
         let iso = glam_to_iso(center, Quat::IDENTITY);
-        if !self.shared_static.entity_to_collider.is_empty()
+        if !self.shared_static.collider_set.is_empty()
             && self
                 .shared_static
                 .query_pipeline
@@ -441,7 +611,7 @@ impl PhysicsWorld {
         {
             return false;
         }
-        if !self.entity_to_collider.is_empty()
+        if !self.collider_set.is_empty()
             && self
                 .query_pipeline
                 .intersection_with_shape(
@@ -496,7 +666,7 @@ impl PhysicsWorld {
         ];
 
         // Prefer full dynamic+static pipeline if populated, otherwise sweep directly against `SharedStaticPhysics`!
-        if !self.entity_to_collider.is_empty() && !self.static_dirty {
+        if !self.collider_set.is_empty() && !self.static_dirty {
             let mut filter = QueryFilter::default();
             if let Some(ex) = exclude_entity {
                 let can = ex.canonical();
@@ -529,7 +699,7 @@ impl PhysicsWorld {
             };
         }
 
-        if !self.shared_static.entity_to_collider.is_empty() {
+        if !self.shared_static.collider_set.is_empty() {
             let mut filter = QueryFilter::default();
             if let Some(ex) = exclude_entity {
                 if let Some(&ch) = self.shared_static.entity_to_collider.get(&ex.canonical()) {
@@ -579,6 +749,7 @@ impl PhysicsWorld {
         self.entity_to_body.clear();
         self.entity_to_collider.clear();
         self.tracked_specs.clear();
+        self.insert_terrain_tiles_into_sets();
 
         let items = collect_physics_entities(world);
         for item in &items {
@@ -928,31 +1099,31 @@ impl PhysicsWorld {
         let d = dir / sag_kernel::math::sqrt_f32(len_sq);
         let ray = Ray::new(point![origin.x, origin.y, origin.z], vector![d.x, d.y, d.z]);
 
-        if !self.entity_to_collider.is_empty() {
-            let (handle, hit) = self.query_pipeline.cast_ray_and_get_normal(
+        if !self.collider_set.is_empty() {
+            if let Some((handle, hit)) = self.query_pipeline.cast_ray_and_get_normal(
                 &self.rigid_body_set,
                 &self.collider_set,
                 &ray,
                 max_toi,
                 true,
                 QueryFilter::default(),
-            )?;
+            ) {
+                let collider = self.collider_set.get(handle)?;
+                let entity = EntityId(collider.user_data as u64);
+                let point = origin + d * hit.time_of_impact;
+                let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
 
-            let collider = self.collider_set.get(handle)?;
-            let entity = EntityId(collider.user_data as u64);
-            let point = origin + d * hit.time_of_impact;
-            let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
-
-            return Some(RaycastHit {
-                entity,
-                point,
-                normal,
-                toi: hit.time_of_impact,
-            });
+                return Some(RaycastHit {
+                    entity,
+                    point,
+                    normal,
+                    toi: hit.time_of_impact,
+                });
+            }
         }
 
         // Fallback to zero-copy SharedStaticPhysics when a forked world has not stepped dynamic bodies yet!
-        if !self.shared_static.entity_to_collider.is_empty() {
+        if !self.shared_static.collider_set.is_empty() {
             let (handle, hit) = self.shared_static.query_pipeline.cast_ray_and_get_normal(
                 &self.shared_static.rigid_body_set,
                 &self.shared_static.collider_set,
@@ -1536,6 +1707,7 @@ impl PhysicsBackend for PhysicsWorld {
             entity_to_body: self.entity_to_body.clone(),
             entity_to_collider: self.entity_to_collider.clone(),
             tracked_specs: self.tracked_specs.clone(),
+            terrain_handles: self.terrain_handles.clone(),
         }))
     }
 
@@ -1560,6 +1732,7 @@ impl PhysicsBackend for PhysicsWorld {
             self.entity_to_body = dyn_snap.entity_to_body.clone();
             self.entity_to_collider = dyn_snap.entity_to_collider.clone();
             self.tracked_specs = dyn_snap.tracked_specs.clone();
+            self.terrain_handles = dyn_snap.terrain_handles.clone();
         } else {
             self.island_manager = IslandManager::new();
             self.broad_phase = DefaultBroadPhase::new();
@@ -1573,6 +1746,10 @@ impl PhysicsBackend for PhysicsWorld {
             self.entity_to_body.clear();
             self.entity_to_collider.clear();
             self.tracked_specs.clear();
+            self.insert_terrain_tiles_into_sets();
+            if !self.collider_set.is_empty() {
+                self.query_pipeline.update(&self.collider_set);
+            }
         }
     }
 }

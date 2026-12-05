@@ -9,7 +9,7 @@ use crate::types::{
 /// Platform-agnostic Rendering Hardware Interface (RHI) abstraction.
 ///
 /// Desktop & Mobile use [`crate::WgpuRenderer`] over `wgpu` (DX12, Vulkan, Metal), while
-/// Phase 3 console ports (GNM / AGC / NVN) can implement this exact trait without altering
+/// Phase 4 console ports (PS5 AGC / Xbox GDK / Switch NVN) can implement this exact trait without altering
 /// gameplay, `sag-assets`, or Agent Vision orchestration.
 pub trait RenderBackend {
     /// Uploads (or hot-swaps if the content hash changed) a CPU [`MeshData`] mesh for `slot_id`.

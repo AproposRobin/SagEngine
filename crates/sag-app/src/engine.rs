@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use glam::{Quat, Vec3};
+use sag_anim::{
+    AnimGraphDef, AnimGraphInstance, AnimGraphParams, AnimParamSlot, AuthoringGraphDefinition,
+    GpuBoneMat3x4, PoseBufferPool, PoseTaskQueue, ProceduralGaitKind, RuntimeStateMotion,
+    SkeletonAsset, TransitionCmpOp,
+};
 use sag_assets::AssetOverrideWatcher;
 #[cfg(any(not(feature = "bus"), feature = "render"))]
 use sag_assets::AssetRegistry;
@@ -30,14 +35,20 @@ use sag_kernel::{
     SystemDescriptor, TickDag, TickGroup,
 };
 use sag_sdk::{ACTION_DASH, ACTION_FIRE, ACTION_JUMP};
+#[cfg(not(feature = "bus"))]
+use sag_terrain::TerrainCellTile;
+use sag_terrain::TerrainWorld;
+use sag_ui::{build_hud_primitives, HudLayoutManifest, HudTelemetryState, UiPrimitiveGpu};
+use sag_vfx::{VfxEmitterSpec, VfxPreset, VfxSystem};
 use sag_world::{
-    ArchetypeChunk, BodyKind, DashState, EntityId, GlobalTransform, LocalTransform, Pawn,
-    PhysicsBody, PhysicsWorld, PieLaunchConfig, PieStartReport, PlayerControlled, Velocity, World,
-    WorldInstanceId, WorldManager, WorldPos, COMP_BIT_ARCHETYPE_INSTANCE, COMP_BIT_DASH_STATE,
-    COMP_BIT_GLOBAL_TRANSFORM, COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PAWN, COMP_BIT_PHYSICS_BODY,
-    COMP_BIT_PLAYER_CONTROLLED, COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS,
-    COMP_ID_ARCHETYPE_INSTANCE, COMP_ID_DASH_STATE, COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN,
-    COMP_ID_PLAYER_CONTROLLED, COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY,
+    ArchetypeChunk, AsyncWorldCellLoader, BodyKind, DashState, EntityId, GlobalTransform,
+    LocalTransform, Pawn, PhysicsBody, PhysicsWorld, PieLaunchConfig, PieStartReport,
+    PlayerControlled, Velocity, World, WorldCellStreamer, WorldInstanceId, WorldManager, WorldPos,
+    COMP_BIT_ARCHETYPE_INSTANCE, COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM,
+    COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PAWN, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED,
+    COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS, COMP_ID_ARCHETYPE_INSTANCE, COMP_ID_DASH_STATE,
+    COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN, COMP_ID_PLAYER_CONTROLLED, COMP_ID_SEMANTIC_META,
+    COMP_ID_VELOCITY,
 };
 use thiserror::Error;
 
@@ -196,6 +207,7 @@ pub struct StandaloneRuntime {
     pub enabled_plugins: Vec<String>,
     pub world: World,
     pub physics: PhysicsWorld,
+    pub terrain: TerrainWorld,
     pub configs: ConfigStore,
     pub assets: AssetRegistry,
     pub blueprints: BlueprintVm,
@@ -244,6 +256,19 @@ impl StandaloneRuntime {
         world.sync_hierarchy();
         let mut physics = PhysicsWorld::new();
         physics.rebuild_from_world(&world);
+        let mut terrain = TerrainWorld::default();
+        if let Ok(entries) = std::fs::read_dir(root.join(".sag_cache").join("terrain")) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Ok(tile) = TerrainCellTile::from_sagter_bytes(&bytes) {
+                        terrain.insert_tile(tile);
+                    }
+                }
+            }
+            let _ = terrain.sync_dirty_cells_to_physics(&mut physics);
+        }
 
         sync_blueprint_attachments(&world, &mut blueprints);
 
@@ -266,6 +291,7 @@ impl StandaloneRuntime {
             enabled_plugins: manifest.enabled_plugins,
             world,
             physics,
+            terrain,
             configs,
             assets,
             blueprints,
@@ -319,6 +345,19 @@ pub struct EngineRunner {
     frame_arena: PagedFrameArena,
     profiler: RollingProfiler,
     tick_dag: Vec<ExecutionStage>,
+
+    // Phase 3 (`TDD-007`) Runtime Subsystems (compiled in both `dev` & `shipping-static`!)
+    cell_streamer: WorldCellStreamer,
+    cell_loader: AsyncWorldCellLoader,
+    pawn_skeleton: SkeletonAsset,
+    pawn_anim_graph: AnimGraphDef,
+    pawn_anim_inst: AnimGraphInstance,
+    pawn_skin_palette: Vec<GpuBoneMat3x4>,
+    anim_task_queue: PoseTaskQueue,
+    anim_pose_pool: PoseBufferPool,
+    vfx_system: VfxSystem,
+    hud_manifest: HudLayoutManifest,
+    hud_state: HudTelemetryState,
 }
 
 impl EngineRunner {
@@ -454,6 +493,63 @@ impl EngineRunner {
         };
         audio_router.register_instance("default", audio_backend);
 
+        let pawn_skeleton = SkeletonAsset::preset_biped_humanoid();
+        let pawn_anim_graph = {
+            let mut st = BTreeMap::new();
+            st.insert(
+                "Idle".into(),
+                RuntimeStateMotion::ProceduralGait {
+                    kind: ProceduralGaitKind::BipedHumanoid,
+                    cycle_freq_hz: 0.85,
+                },
+            );
+            st.insert(
+                "Move".into(),
+                RuntimeStateMotion::ProceduralGait {
+                    kind: ProceduralGaitKind::BipedHumanoid,
+                    cycle_freq_hz: 1.95,
+                },
+            );
+            AuthoringGraphDefinition {
+                id: "anim/default_pawn".into(),
+                initial_state: "Idle".into(),
+                states: st,
+                transitions: vec![
+                    (
+                        "Idle".into(),
+                        "Move".into(),
+                        AnimParamSlot::SpeedNorm,
+                        TransitionCmpOp::Greater,
+                        0.08,
+                        0.16,
+                    ),
+                    (
+                        "Move".into(),
+                        "Idle".into(),
+                        AnimParamSlot::SpeedNorm,
+                        TransitionCmpOp::LessEq,
+                        0.05,
+                        0.18,
+                    ),
+                ],
+            }
+            .compile_to_runtime()
+            .expect("compile default pawn AnimGraphDef")
+        };
+        let pawn_anim_inst = AnimGraphInstance::new(pawn_anim_graph.initial_state);
+        let anim_pose_pool = PoseBufferPool::with_capacity(6, &pawn_skeleton);
+        let hud_manifest = {
+            let hud_path = project_root.join("ui").join("combat.hud.ron");
+            if hud_path.is_file() {
+                std::fs::read_to_string(&hud_path)
+                    .ok()
+                    .and_then(|s| HudLayoutManifest::from_ron_str(&s).ok())
+                    .unwrap_or_default()
+            } else {
+                HudLayoutManifest::preset_combat_and_exploration_hud()
+            }
+        };
+
         Ok(Self {
             runtime,
             #[cfg(feature = "wasm-plugins")]
@@ -474,6 +570,17 @@ impl EngineRunner {
             frame_arena: PagedFrameArena::default(),
             profiler: RollingProfiler::new(),
             tick_dag,
+            cell_streamer: WorldCellStreamer::new(),
+            cell_loader: AsyncWorldCellLoader::new(),
+            pawn_skeleton,
+            pawn_anim_graph,
+            pawn_anim_inst,
+            pawn_skin_palette: vec![GpuBoneMat3x4::IDENTITY],
+            anim_task_queue: PoseTaskQueue::default(),
+            anim_pose_pool,
+            vfx_system: VfxSystem::default(),
+            hud_manifest,
+            hud_state: HudTelemetryState::default(),
         })
     }
 
@@ -943,6 +1050,50 @@ impl EngineRunner {
                 500,
             ));
 
+            // Stage 8 Extract: Step `TDD-007` Esoterica AnimGraph, Deterministic VFX, & Reactive Shipping HUD!
+            let anim_params = AnimGraphParams {
+                speed_norm: input.move_dir.length().clamp(0.0, 1.5),
+                move_xy: glam::Vec2::new(input.move_dir.x, -input.move_dir.z),
+                strafe_bank: input.move_dir.x.clamp(-1.0, 1.0),
+                grounded: true,
+                look_at_target_model: None,
+                left_foot_ik_model: None,
+                right_foot_ik_model: None,
+            };
+            if let Ok(pose) = self.pawn_anim_inst.step_and_evaluate(
+                &self.pawn_anim_graph,
+                &self.pawn_skeleton,
+                &[],
+                &[],
+                &anim_params,
+                dt,
+                &mut self.anim_task_queue,
+                &mut self.anim_pose_pool,
+            ) {
+                self.pawn_skin_palette.clear();
+                self.pawn_skin_palette.push(GpuBoneMat3x4::IDENTITY);
+                self.pawn_skin_palette.extend_from_slice(&pose.skin_matrices_3x4);
+            }
+            let active_pawn = first_player_controlled_entity(sim_world);
+            if input.fire_pressed {
+                let muzzle_pos = active_pawn
+                    .and_then(|e| sim_world.get_local_transform(e))
+                    .map(|t| t.position + Vec3::new(0.0, 1.35, -0.5))
+                    .unwrap_or(Vec3::new(0.0, 1.4, -0.5));
+                self.vfx_system.spawn_burst(
+                    &VfxEmitterSpec::from_preset(VfxPreset::WeaponMuzzleFlash),
+                    muzzle_pos,
+                    Vec3::NEG_Z,
+                );
+            }
+            self.vfx_system.step(dt, Vec3::new(0.65, 0.0, 0.25));
+            let dash_cd = rt
+                .configs
+                .get_f32("dash", "cooldown")
+                .unwrap_or(DEFAULT_DASH_COOLDOWN);
+            self.hud_state
+                .sync_from_world(sim_world, Some(&rt.configs), active_pawn, dash_cd);
+
             #[cfg(feature = "bus")]
             if let Some(ref daemon) = self.daemon {
                 if is_pie_step {
@@ -993,6 +1144,84 @@ impl EngineRunner {
             reloaded_configs,
             reloaded_assets,
         }
+    }
+
+    /// Exposes the latest evaluated pawn GPU bone skinning palette (`3x4` row-major matrices).
+    #[allow(dead_code)]
+    pub fn pawn_skin_palette(&self) -> &[GpuBoneMat3x4] {
+        &self.pawn_skin_palette
+    }
+
+    /// Computes a lightweight O(tiles) revision signature over `TerrainWorld` (`0` heap allocs)
+    /// so `ClusteredPhase3Engine` re-uploads clipmap heights & scattered Voxel-Nanite foliage only on change!
+    #[allow(dead_code)]
+    pub fn terrain_revision_signature(&self) -> u64 {
+        let hash_tiles = |t: &TerrainWorld| -> u64 {
+            let mut sig = (t.tile_count() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for (&[cx, cz], tile) in t.tiles() {
+                let k = ((cx as i64 as u64) << 32) ^ (cz as u32 as u64);
+                sig = sig.rotate_left(13) ^ k.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ tile.revision;
+            }
+            sig
+        };
+        #[cfg(feature = "bus")]
+        {
+            hash_tiles(&self.runtime.read().terrain)
+        }
+        #[cfg(not(feature = "bus"))]
+        {
+            hash_tiles(&self.runtime.terrain)
+        }
+    }
+
+    /// Borrows [`TerrainWorld`] mutably (to upload GPU heightgrids & scatter Voxel-Nanite foliage).
+    #[allow(dead_code)]
+    pub fn with_terrain_mut<R>(&mut self, f: impl FnOnce(&mut TerrainWorld) -> R) -> R {
+        #[cfg(feature = "bus")]
+        {
+            let mut rt = self.runtime.write();
+            f(&mut rt.terrain)
+        }
+        #[cfg(not(feature = "bus"))]
+        {
+            f(&mut self.runtime.terrain)
+        }
+    }
+
+    /// Exposes the deterministic [`VfxSystem`] (`TDD-007`).
+    #[allow(dead_code)]
+    pub fn vfx_system(&self) -> &VfxSystem {
+        &self.vfx_system
+    }
+
+    #[allow(dead_code)]
+    pub fn vfx_system_mut(&mut self) -> &mut VfxSystem {
+        &mut self.vfx_system
+    }
+
+    /// Exposes `256m` [`WorldCellStreamer`] & [`AsyncWorldCellLoader`] (`TDD-004` / `TDD-005`).
+    #[allow(dead_code)]
+    pub fn cell_streaming_parts(&mut self) -> (&mut WorldCellStreamer, &mut AsyncWorldCellLoader) {
+        (&mut self.cell_streamer, &mut self.cell_loader)
+    }
+
+    /// Builds post-tonemap sRGB [`UiPrimitiveGpu`] HUD primitives for the given viewport (`shipping-static` ready!).
+    #[allow(dead_code)]
+    pub fn build_shipping_hud_primitives(
+        &self,
+        width_px: f32,
+        height_px: f32,
+        dpi_scale: f32,
+        camera_view_proj: glam::Mat4,
+    ) -> Vec<UiPrimitiveGpu> {
+        build_hud_primitives(
+            &self.hud_manifest,
+            &self.hud_state,
+            width_px,
+            height_px,
+            dpi_scale,
+            camera_view_proj,
+        )
     }
 
     /// Returns the loaded project name.
@@ -1321,7 +1550,7 @@ impl EngineRunner {
 
             #[cfg(feature = "render")]
             "capture" => {
-                use sag_render::{RenderBackend, VisionCaptureRequest, VisionPassKind, WgpuRenderer};
+                use sag_render::{RenderBackend, VisionCaptureRequest, VisionPassKind};
                 let width = params
                     .get("width")
                     .and_then(|v| v.as_u64())
@@ -1448,7 +1677,7 @@ impl EngineRunner {
                     .get("shm")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                match WgpuRenderer::new_headless(req.width, req.height).and_then(|mut r| {
+                match sag_render::with_cached_headless_renderer(req.width, req.height, |r| {
                     r.capture_vision_passes(&req, &frame, &runtime.assets, &out_dir)
                 }) {
                     Ok(res) => {
@@ -2693,7 +2922,7 @@ pub fn build_render_frame_from_world(
     raw_lights.sort_unstable_by_key(|&(eid, _)| eid);
     let point_lights = raw_lights
         .into_iter()
-        .take(sag_render::MAX_POINT_LIGHTS)
+        .take(sag_render::MAX_CLUSTERED_LIGHTS)
         .map(|(_, l)| l)
         .collect();
 
@@ -2708,6 +2937,23 @@ pub fn build_render_frame_from_world(
         fog_color: [0.14, 0.19, 0.26],
         fog_density: 0.007,
     }
+}
+
+fn first_player_controlled_entity(world: &World) -> Option<EntityId> {
+    let mut best: Option<EntityId> = None;
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_PLAYER_CONTROLLED) {
+            continue;
+        }
+        for chunk in arch.chunks() {
+            for &eid in chunk.entities.iter() {
+                if best.is_none_or(|b| eid < b) {
+                    best = Some(eid);
+                }
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]

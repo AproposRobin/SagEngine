@@ -146,8 +146,8 @@ struct PreparedScene {
 /// Primary `wgpu 23` implementation of [`RenderBackend`] supporting both interactive windowed
 /// rendering (with `egui-wgpu` overlay hooks) and headless offscreen Agent Vision captures.
 pub struct WgpuRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     surface: Option<wgpu::Surface<'static>>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
     surface_format: wgpu::TextureFormat,
@@ -276,6 +276,27 @@ impl WgpuRenderer {
         Self::init_with_adapter(adapter, Some(surface), w, h).await
     }
 
+    /// Creates an auxiliary headless `WgpuRenderer` sharing an existing [`crate::shared_context::SharedGpuContext`]
+    /// (`0` duplicate `wgpu::Device` creation — used for Studio `ObjectEditorPreview`, `8x8` `R32Uint` picking,
+    /// and 4-pass Agent Vision captures alongside `ClusteredPhase3Engine`!).
+    pub fn new_on_shared_context(
+        ctx: &crate::shared_context::SharedGpuContext,
+        width: u32,
+        height: u32,
+        surface_format: wgpu::TextureFormat,
+    ) -> Result<Self, RenderError> {
+        Self::init_with_device_queue(
+            Arc::clone(&ctx.device),
+            Arc::clone(&ctx.queue),
+            None,
+            None,
+            surface_format,
+            width.max(1),
+            height.max(1),
+            ctx.pipeline_cache.as_ref(),
+        )
+    }
+
     async fn init_with_adapter(
         adapter: wgpu::Adapter,
         surface: Option<wgpu::Surface<'static>>,
@@ -327,6 +348,30 @@ impl WgpuRenderer {
         } else {
             (wgpu::TextureFormat::Rgba8UnormSrgb, None)
         };
+
+        Self::init_with_device_queue(
+            Arc::new(device),
+            Arc::new(queue),
+            surface,
+            surface_config,
+            surface_format,
+            width,
+            height,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_with_device_queue(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        surface: Option<wgpu::Surface<'static>>,
+        surface_config: Option<wgpu::SurfaceConfiguration>,
+        surface_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        _cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self, RenderError> {
 
         // Uniform buffers
         let frame_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -975,7 +1020,29 @@ impl WgpuRenderer {
     pub fn object_preview_device_and_view(&self) -> Option<(&wgpu::Device, &wgpu::TextureView)> {
         self.object_preview
             .as_ref()
-            .map(|p| (&self.device, &p.color_view))
+            .map(|p| (&*self.device, &p.color_view))
+    }
+
+    /// Synchronizes GPU mesh buffers and pick batch metadata without executing full-frame Phase-2 shading
+    /// (used when `ClusteredPhase3Engine` renders the primary 3D viewport while `WgpuRenderer` services
+    /// on-demand cropped `8x8` `R32Uint` entity picking!).
+    pub fn sync_pick_state(
+        &mut self,
+        frame: &RenderFrameInput,
+        registry: &AssetRegistry,
+    ) -> Result<(), RenderError> {
+        self.sync_meshes_from_registry(frame, registry)?;
+        let (eff_w, eff_h) = self
+            .viewport_rect
+            .map(|r| {
+                let clamped = r.clamp_to_surface(self.width, self.height);
+                (clamped.width, clamped.height)
+            })
+            .unwrap_or((self.width, self.height));
+        let prepared = self.prepare_scene(frame, eff_w, eff_h, false);
+        self.last_pick_batches = prepared.batches;
+        self.pick_id_table = prepared.pick_id_table;
+        Ok(())
     }
 
     /// Renders the isolated Studio 3-point lit `ObjectEditorPreview` target (`<= 1024x1024`, `768x768` nominal)

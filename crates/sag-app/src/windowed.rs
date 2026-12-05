@@ -9,13 +9,19 @@
 //! - **Playtest / CoW PIE (`BridgeMode::Playtest` or `shipping-static`)**: runs deterministic 60 Hz
 //!   simulation on isolated CoW `Pie*` forks (in dev) or standalone world (in `shipping-static`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use glam::Vec3;
+use sag_assets::{BotanicalTreePreset, VoxelDistanceConfig};
 use sag_kernel::FixedClock;
-use sag_render::{CameraMode, CameraUniformData, RenderBackend, WgpuRenderer, HIGHLIGHT_NONE};
+use sag_render::{
+    CameraMode, CameraUniformData, ClusteredPhase3Engine, Phase3SceneInput, RenderFrameInput,
+    RenderStats, SharedGpuContext, SurfaceId, HIGHLIGHT_NONE,
+};
+use sag_terrain::ScatteredFoliageInstanceGpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -27,12 +33,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use winit::window::CursorGrabMode;
 
 #[cfg(all(feature = "director", feature = "bus"))]
-use std::collections::BTreeMap;
-
-#[cfg(all(feature = "director", feature = "bus"))]
 use glam::Vec4;
-#[cfg(all(feature = "director", feature = "bus"))]
-use sag_assets::AssetRegistry;
 #[cfg(all(feature = "director", feature = "bus"))]
 use sag_bus::{
     load_volume_brief, remove_editor_lock_if_owned, save_volume_to_project, write_editor_lock,
@@ -48,7 +49,10 @@ use sag_director::{
     LauncherAction, LauncherState, SelectMode, StudioDockWorkspace, TransformRecord, ViewportRay,
 };
 #[cfg(all(feature = "director", feature = "bus"))]
-use sag_render::{GizmoAxisId, RenderFrameInput, ViewportRect, VisionCaptureRequest, VisionPassKind};
+use sag_render::{
+    build_post_tonemap_gizmo_and_volume_lines, GizmoAxisId, RenderBackend, ViewportRect,
+    VisionCaptureRequest, VisionPassKind, WgpuRenderer,
+};
 #[cfg(all(feature = "director", feature = "bus"))]
 use sag_world::{
     EntityId, LocalTransform, FLAG16_INSTANCE_LOCKED, FLAG16_TRANSFORM_LOCKED, FLAG_HUMAN_LOCKED,
@@ -374,6 +378,7 @@ struct WindowedApp {
     keys: PressedKeys,
     jump_pending: bool,
     dash_pending: bool,
+    fire_pending: bool,
     left_mouse_down: bool,
     right_mouse_down: bool,
     cursor_pos: Option<(f64, f64)>,
@@ -381,11 +386,17 @@ struct WindowedApp {
     #[allow(dead_code)]
     smoothed_fps: f32,
     window: Option<Arc<Window>>,
+    gpu_ctx: Option<SharedGpuContext>,
+    phase3_engine: Option<ClusteredPhase3Engine>,
+    slot_batch_cache: BTreeMap<(String, [u8; 32]), u32>,
+    species_seeded: bool,
+    synced_terrain_sig: Option<u64>,
+    cached_scattered_trees: Vec<ScatteredFoliageInstanceGpu>,
+    last_render_stats: RenderStats,
+    #[cfg(all(feature = "director", feature = "bus"))]
     renderer: Option<WgpuRenderer>,
     #[cfg(all(feature = "director", feature = "bus"))]
     overlay: Option<EguiOverlayRenderer>,
-    #[cfg(all(feature = "director", feature = "bus"))]
-    empty_assets: AssetRegistry,
     fatal_error: Option<AppError>,
 }
 
@@ -419,17 +430,24 @@ impl WindowedApp {
             keys: PressedKeys::default(),
             jump_pending: false,
             dash_pending: false,
+            fire_pending: false,
             left_mouse_down: false,
             right_mouse_down: false,
             cursor_pos: None,
             last_frame: Instant::now(),
             smoothed_fps: 60.0,
             window: None,
+            gpu_ctx: None,
+            phase3_engine: None,
+            slot_batch_cache: BTreeMap::new(),
+            species_seeded: false,
+            synced_terrain_sig: None,
+            cached_scattered_trees: Vec::new(),
+            last_render_stats: RenderStats::default(),
+            #[cfg(all(feature = "director", feature = "bus"))]
             renderer: None,
             #[cfg(all(feature = "director", feature = "bus"))]
             overlay: None,
-            #[cfg(all(feature = "director", feature = "bus"))]
-            empty_assets: AssetRegistry::new(PathBuf::new()),
             fatal_error: None,
         })
     }
@@ -462,8 +480,96 @@ impl WindowedApp {
         self.keys.clear();
         self.jump_pending = false;
         self.dash_pending = false;
+        self.fire_pending = false;
         self.left_mouse_down = false;
         self.right_mouse_down = false;
+    }
+
+    #[allow(dead_code)]
+    fn reset_phase3_project_caches(&mut self) {
+        self.slot_batch_cache.clear();
+        self.species_seeded = false;
+        self.synced_terrain_sig = None;
+        self.cached_scattered_trees.clear();
+        if let Some(ref ctx) = self.gpu_ctx {
+            let (w, h, fmt) = self
+                .phase3_engine
+                .as_ref()
+                .map(|e| (e.width(), e.height(), e.output_format()))
+                .unwrap_or((1280, 720, wgpu::TextureFormat::Bgra8UnormSrgb));
+            self.phase3_engine = Some(ClusteredPhase3Engine::new(ctx, w, h, fmt));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_phase3_scene_caches(
+        session: &mut ActiveSession,
+        gpu_ctx: &SharedGpuContext,
+        p3: &mut ClusteredPhase3Engine,
+        slot_batch_cache: &mut BTreeMap<(String, [u8; 32]), u32>,
+        species_seeded: &mut bool,
+        synced_terrain_sig: &mut Option<u64>,
+        cached_scattered_trees: &mut Vec<ScatteredFoliageInstanceGpu>,
+        frame: &RenderFrameInput,
+    ) -> Vec<(u32, glam::Mat4, u32)> {
+        let cur_sig = session.engine.terrain_revision_signature();
+        if *synced_terrain_sig != Some(cur_sig) {
+            let has_tiles = session.engine.with_terrain_mut(|t| t.tile_count() > 0);
+            if has_tiles && !*species_seeded {
+                for (preset, height_m, seed) in [
+                    (BotanicalTreePreset::AlpineSpruce, 21.0, 2026),
+                    (BotanicalTreePreset::HighlandPine, 19.0, 2027),
+                    (BotanicalTreePreset::BroadleafOak, 16.5, 2028),
+                ] {
+                    if let Ok(dag) = sag_assets::cook_botanical_tree_dag(preset, height_m, seed) {
+                        p3.upload_voxel_nanite_dag(gpu_ctx, &dag);
+                    }
+                }
+                *species_seeded = true;
+            }
+            cached_scattered_trees.clear();
+            session.engine.with_terrain_mut(|terrain| {
+                p3.upload_terrain_world(gpu_ctx, terrain);
+                let cells: Vec<[i32; 2]> = terrain.tiles().map(|(&c, _)| c).collect();
+                for cell_xz in cells {
+                    cached_scattered_trees
+                        .extend_from_slice(terrain.scatter_foliage_for_cell(cell_xz));
+                }
+            });
+            *synced_terrain_sig = Some(cur_sig);
+        }
+
+        session.engine.with_assets(|assets| {
+            let mut opaque_instances = Vec::with_capacity(frame.instances.len());
+            for inst in &frame.instances {
+                let Some(mesh) = assets.get_mesh(&inst.slot_id) else {
+                    continue;
+                };
+                let hash = mesh.content_hash();
+                let key = (inst.slot_id.clone(), hash);
+                let batch_id = if let Some(&existing) = slot_batch_cache.get(&key) {
+                    existing
+                } else if let Ok(cooked) = sag_assets::cook_mesh_data(mesh) {
+                    let is_proxy = matches!(mesh.source, sag_assets::AssetSource::ProceduralProxy);
+                    if let Some(bid) = p3.register_cooked_mesh(
+                        gpu_ctx,
+                        &cooked,
+                        [1.0, 1.0, 1.0, 1.0],
+                        0.08,
+                        if is_proxy { 0.72 } else { 0.58 },
+                    ) {
+                        slot_batch_cache.insert(key, bid);
+                        bid
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+                opaque_instances.push((batch_id, inst.model, inst.highlight_mode & 0xFFFF));
+            }
+            opaque_instances
+        })
     }
 
     fn is_designer_mode(&self) -> bool {
@@ -533,6 +639,7 @@ impl WindowedApp {
                     session.director_state.dock.clamp_floating_windows(rect);
                 }
                 self.reset_input_state();
+                self.reset_phase3_project_caches();
                 self.screen = AppScreen::Active(Box::new(session));
                 self.sync_window_title();
             }
@@ -551,6 +658,7 @@ impl WindowedApp {
             session.shutdown_editor();
         }
         self.reset_input_state();
+        self.reset_phase3_project_caches();
         self.screen = AppScreen::Launcher(Box::new(build_launcher_state()));
         self.sync_window_title();
     }
@@ -609,13 +717,14 @@ impl WindowedApp {
                             move_dir: session.camera.playtest_move_dir(&self.keys),
                             jump_pressed: self.jump_pending,
                             dash_pressed: self.dash_pending,
-                            fire_pressed: false,
+                            fire_pressed: self.fire_pending,
                         }
                     } else {
                         InputFrame::default()
                     };
                     self.jump_pending = false;
                     self.dash_pending = false;
+                    self.fire_pending = false;
                     let _ =
                         session
                             .engine
@@ -657,14 +766,74 @@ impl WindowedApp {
             |_| HIGHLIGHT_NONE,
         );
 
-        if let Some(ref mut renderer) = self.renderer {
-            renderer.set_viewport_rect(None);
-            let render_res = session
-                .engine
-                .with_assets(|assets| renderer.render_frame(&frame, assets));
-            if let Err(err) = render_res {
-                tracing::warn!(error = %err, "Frame render error");
-            }
+        if let (Some(ref mut gpu_ctx), Some(ref mut p3)) =
+            (&mut self.gpu_ctx, &mut self.phase3_engine)
+        {
+            let Ok(Some(surface_tex)) = gpu_ctx.acquire_surface_frame(SurfaceId(0)) else {
+                return;
+            };
+            let surface_view = surface_tex
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let opaque_instances = Self::sync_phase3_scene_caches(
+                session,
+                gpu_ctx,
+                p3,
+                &mut self.slot_batch_cache,
+                &mut self.species_seeded,
+                &mut self.synced_terrain_sig,
+                &mut self.cached_scattered_trees,
+                &frame,
+            );
+            let w = p3.width().max(1);
+            let h = p3.height().max(1);
+            let dpi = self
+                .window
+                .as_ref()
+                .map(|win| win.scale_factor() as f32)
+                .unwrap_or(1.0);
+            let hud_prims = session.engine.build_shipping_hud_primitives(
+                w as f32,
+                h as f32,
+                dpi,
+                cam_data.view_proj((w as f32) / (h as f32)),
+            );
+            let clipmap_rings = sag_terrain::build_clipmap_rings(
+                [cam_data.position.x, cam_data.position.z],
+                6,
+                1.0,
+                65,
+            );
+            let scene_in = Phase3SceneInput {
+                camera: cam_data,
+                sun: frame.sun,
+                point_lights: &frame.point_lights,
+                spot_lights: &[],
+                opaque_instances: &opaque_instances,
+                bone_palettes_3x4: session.engine.pawn_skin_palette(),
+                terrain_clipmap_rings: &clipmap_rings,
+                vnanite_trees: &self.cached_scattered_trees,
+                horizon_vista_cells: &[],
+                voxel_distance_cfg: VoxelDistanceConfig::default(),
+                vfx_particles: session.engine.vfx_system().gpu_particles(),
+                post_tonemap_lines: &[],
+                hud_primitives: &hud_prims,
+                time_sec: (session.engine.tick() as f32) / 60.0,
+                wind_dir_xz: [0.85, 0.52],
+                wind_speed: 1.0,
+                fog_color: frame.fog_color,
+                fog_density: frame.fog_density,
+                bloom_intensity: 0.18,
+                exposure: 1.0,
+            };
+            let tel = p3.render_frame_phase3(gpu_ctx, &scene_in, Some(&surface_view));
+            surface_tex.present();
+            self.last_render_stats = RenderStats {
+                draw_calls: tel.indirect_draw_calls_issued,
+                triangle_count: 0,
+                instance_count: tel.submitted_pbr_instances + tel.submitted_vnanite_trees,
+                gpu_mesh_count: self.slot_batch_cache.len(),
+            };
         }
     }
 
@@ -677,27 +846,50 @@ impl WindowedApp {
             action = overlay.prepare_frame(window, |ctx| draw_launcher_ui(ctx, launcher));
         }
 
-        if let Some(ref mut renderer) = self.renderer {
-            renderer.set_viewport_rect(None);
-            renderer.set_gizmo_overlay(None);
-            let width = renderer.width();
-            let height = renderer.height();
-            let overlay_opt = &mut self.overlay;
-            let bg_frame = RenderFrameInput {
-                fog_color: [0.047, 0.059, 0.086],
-                ..RenderFrameInput::default()
-            };
-            let render_res = renderer.render_frame_with_overlay(
-                &bg_frame,
-                &self.empty_assets,
-                |device, queue, encoder, view| {
-                    if let Some(ref mut ov) = overlay_opt {
-                        ov.render_prepared(device, queue, encoder, view, width, height);
-                    }
-                },
-            );
-            if let Err(err) = render_res {
-                tracing::warn!(error = %err, "Launcher frame render error");
+        if let (Some(ref mut gpu_ctx), Some(ref p3)) = (&mut self.gpu_ctx, &self.phase3_engine) {
+            if let Ok(Some(surface_tex)) = gpu_ctx.acquire_surface_frame(SurfaceId(0)) {
+                let view = surface_tex
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder =
+                    gpu_ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("sag_launcher_encoder"),
+                        });
+                {
+                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("sag_launcher_bg_clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.015,
+                                    g: 0.020,
+                                    b: 0.032,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
+                if let Some(ref mut ov) = self.overlay {
+                    ov.render_prepared(
+                        &gpu_ctx.device,
+                        &gpu_ctx.queue,
+                        &mut encoder,
+                        &view,
+                        p3.width(),
+                        p3.height(),
+                    );
+                }
+                gpu_ctx.queue.submit(std::iter::once(encoder.finish()));
+                surface_tex.present();
             }
         }
 
@@ -750,11 +942,7 @@ impl WindowedApp {
 
     #[cfg(all(feature = "director", feature = "bus"))]
     fn render_dev_frame(&mut self, cam_data: CameraUniformData, scrub_tick: Option<u64>) {
-        let render_stats = self
-            .renderer
-            .as_ref()
-            .map(RenderBackend::stats)
-            .unwrap_or_default();
+        let render_stats = self.last_render_stats;
 
         let (frame, actions) = {
             let AppScreen::Active(ref mut session) = self.screen else {
@@ -933,27 +1121,97 @@ impl WindowedApp {
                 });
             }
 
-            // 4. Configure `MainViewport` scissor hole, `yaw_deg` volumes & 3D Gizmo on `WgpuRenderer`, then submit!
+            // 4. Render 3D viewport via Phase 3 `ClusteredPhase3Engine` (`SharedGpuContext` `SurfaceId(0)`)
+            //    with post-tonemap sRGB 3D Gizmos, `yaw_deg` Volumes, PIE `sag-ui` HUD, and `EguiOverlayRenderer`!
             if let Some(ref mut renderer) = self.renderer {
                 renderer.set_viewport_rect(session.director_state.main_viewport_rect);
-                renderer.set_volume_yaws(volume_yaws);
-                renderer.set_gizmo_overlay(gizmo_spec);
-                let width = renderer.width();
-                let height = renderer.height();
-                let overlay_opt = &mut self.overlay;
-                let render_res = session.engine.with_assets(|assets| {
-                    renderer.render_frame_with_overlay(
+            }
+            if let (Some(ref mut gpu_ctx), Some(ref mut p3)) =
+                (&mut self.gpu_ctx, &mut self.phase3_engine)
+            {
+                if let Ok(Some(surface_tex)) = gpu_ctx.acquire_surface_frame(SurfaceId(0)) {
+                    let surface_view = surface_tex
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let opaque_instances = Self::sync_phase3_scene_caches(
+                        session,
+                        gpu_ctx,
+                        p3,
+                        &mut self.slot_batch_cache,
+                        &mut self.species_seeded,
+                        &mut self.synced_terrain_sig,
+                        &mut self.cached_scattered_trees,
                         &frame,
-                        assets,
+                    );
+                    let w = p3.width().max(1);
+                    let h = p3.height().max(1);
+                    let post_lines = build_post_tonemap_gizmo_and_volume_lines(
+                        cam_data.position,
+                        &frame.volumes,
+                        &volume_yaws,
+                        gizmo_spec.as_ref(),
+                    );
+                    let hud_prims = if !session.director_state.mode.is_designer() {
+                        let dpi = self
+                            .window
+                            .as_ref()
+                            .map(|win| win.scale_factor() as f32)
+                            .unwrap_or(1.0);
+                        session.engine.build_shipping_hud_primitives(
+                            w as f32,
+                            h as f32,
+                            dpi,
+                            cam_data.view_proj((w as f32) / (h as f32)),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let clipmap_rings = sag_terrain::build_clipmap_rings(
+                        [cam_data.position.x, cam_data.position.z],
+                        6,
+                        1.0,
+                        65,
+                    );
+                    let overlay_opt = &mut self.overlay;
+                    let scene_in = Phase3SceneInput {
+                        camera: cam_data,
+                        sun: frame.sun,
+                        point_lights: &frame.point_lights,
+                        spot_lights: &[],
+                        opaque_instances: &opaque_instances,
+                        bone_palettes_3x4: session.engine.pawn_skin_palette(),
+                        terrain_clipmap_rings: &clipmap_rings,
+                        vnanite_trees: &self.cached_scattered_trees,
+                        horizon_vista_cells: &[],
+                        voxel_distance_cfg: VoxelDistanceConfig::default(),
+                        vfx_particles: session.engine.vfx_system().gpu_particles(),
+                        post_tonemap_lines: &post_lines,
+                        hud_primitives: &hud_prims,
+                        time_sec: (session.engine.tick() as f32) / 60.0,
+                        wind_dir_xz: [0.85, 0.52],
+                        wind_speed: 1.0,
+                        fog_color: frame.fog_color,
+                        fog_density: frame.fog_density,
+                        bloom_intensity: 0.18,
+                        exposure: 1.0,
+                    };
+                    let tel = p3.render_frame_phase3_with_overlay(
+                        gpu_ctx,
+                        &scene_in,
+                        Some(&surface_view),
                         |device, queue, encoder, view| {
                             if let Some(ref mut ov) = overlay_opt {
-                                ov.render_prepared(device, queue, encoder, view, width, height);
+                                ov.render_prepared(device, queue, encoder, view, w, h);
                             }
                         },
-                    )
-                });
-                if let Err(err) = render_res {
-                    tracing::warn!(error = %err, "Dev frame render error");
+                    );
+                    surface_tex.present();
+                    self.last_render_stats = RenderStats {
+                        draw_calls: tel.indirect_draw_calls_issued,
+                        triangle_count: 0,
+                        instance_count: tel.submitted_pbr_instances + tel.submitted_vnanite_trees,
+                        gpu_mesh_count: self.slot_batch_cache.len(),
+                    };
                 }
             }
 
@@ -1689,17 +1947,35 @@ impl ApplicationHandler for WindowedApp {
             Ok(win) => {
                 let win = Arc::new(win);
                 let size = win.inner_size();
-                match WgpuRenderer::new_windowed(
+                let w = size.width.max(1);
+                let h = size.height.max(1);
+                let pso_dir = match &self.screen {
+                    AppScreen::Active(s) => Some(s.engine.project_root().join(".sag_cache").join("pso")),
+                    #[cfg(all(feature = "director", feature = "bus"))]
+                    AppScreen::Launcher(_) => None,
+                };
+                match SharedGpuContext::new_with_primary_surface(
+                    SurfaceId(0),
                     Arc::clone(&win),
-                    size.width.max(1),
-                    size.height.max(1),
+                    w,
+                    h,
+                    pso_dir.as_deref(),
                 ) {
-                    Ok(renderer) => {
+                    Ok(gpu_ctx) => {
+                        let srgb_fmt = gpu_ctx
+                            .surface_format(SurfaceId(0))
+                            .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+                        let p3 = ClusteredPhase3Engine::new(&gpu_ctx, w, h, srgb_fmt);
                         #[cfg(all(feature = "director", feature = "bus"))]
                         if self.config.dev_mode {
+                            if let Ok(aux) =
+                                WgpuRenderer::new_on_shared_context(&gpu_ctx, w, h, srgb_fmt)
+                            {
+                                self.renderer = Some(aux);
+                            }
                             self.overlay = Some(EguiOverlayRenderer::new(
-                                renderer.device(),
-                                renderer.surface_format(),
+                                &gpu_ctx.device,
+                                srgb_fmt,
                                 &win,
                             ));
                             let work_rect = Self::work_area_for_window(&win);
@@ -1707,7 +1983,8 @@ impl ApplicationHandler for WindowedApp {
                                 session.director_state.dock.clamp_floating_windows(work_rect);
                             }
                         }
-                        self.renderer = Some(renderer);
+                        self.gpu_ctx = Some(gpu_ctx);
+                        self.phase3_engine = Some(p3);
                         self.window = Some(win);
                     }
                     Err(err) => {
@@ -1744,6 +2021,9 @@ impl ApplicationHandler for WindowedApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if let Some(ref gpu_ctx) = self.gpu_ctx {
+                    let _ = gpu_ctx.flush_pipeline_cache();
+                }
                 #[cfg(all(feature = "director", feature = "bus"))]
                 if let AppScreen::Active(ref mut session) = self.screen {
                     session.shutdown_editor();
@@ -1751,8 +2031,19 @@ impl ApplicationHandler for WindowedApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
-                if let Some(ref mut renderer) = self.renderer {
-                    renderer.resize(new_size.width.max(1), new_size.height.max(1));
+                if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                    gpu_ctx.resize_surface(SurfaceId(0), new_size.width, new_size.height);
+                    if new_size.width > 0 && new_size.height > 0 {
+                        if let Some(ref mut p3) = self.phase3_engine {
+                            p3.resize(gpu_ctx, new_size.width, new_size.height);
+                        }
+                    }
+                }
+                #[cfg(all(feature = "director", feature = "bus"))]
+                if new_size.width > 0 && new_size.height > 0 {
+                    if let Some(ref mut renderer) = self.renderer {
+                        renderer.resize(new_size.width, new_size.height);
+                    }
                 }
                 #[cfg(all(feature = "director", feature = "bus"))]
                 if let (Some(ref win), AppScreen::Active(ref mut session)) =
@@ -1764,7 +2055,15 @@ impl ApplicationHandler for WindowedApp {
                         .clamp_floating_windows(Self::work_area_for_window(win));
                 }
             }
+            WindowEvent::Focused(true) => {
+                if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                    gpu_ctx.set_focused_surface(Some(SurfaceId(0)));
+                }
+            }
             WindowEvent::Focused(false) => {
+                if let Some(ref mut gpu_ctx) = self.gpu_ctx {
+                    gpu_ctx.set_focused_surface(None);
+                }
                 // Prevent stuck keys/mouse buttons or trapped cursor on OS focus loss (`TDD-003` Risk #5).
                 self.reset_input_state();
                 #[cfg(all(feature = "director", feature = "bus"))]
@@ -1882,6 +2181,15 @@ impl ApplicationHandler for WindowedApp {
                     }
                 }
 
+                if button == MouseButton::Left
+                    && state == ElementState::Pressed
+                    && !self.is_designer_mode()
+                    && !egui_consumed
+                    && !self.egui_wants_pointer()
+                {
+                    self.fire_pending = true;
+                }
+
                 #[cfg(all(feature = "director", feature = "bus"))]
                 if button == MouseButton::Left
                     && state == ElementState::Pressed
@@ -1988,6 +2296,11 @@ impl ApplicationHandler for WindowedApp {
                             }
 
                             // Tier 2 (< 0.05 ms CPU) & Tier 3 (< 0.15 ms cropped 8x8 R32Uint GPU pick)
+                            if let Some(ref cached) = session.last_cached_frame {
+                                let _ = session
+                                    .engine
+                                    .with_assets(|assets| renderer.sync_pick_state(cached, assets));
+                            }
                             let px = cx.max(0.0) as u32;
                             let py = cy.max(0.0) as u32;
                             let picked = renderer.pick_entity_at(px, py);

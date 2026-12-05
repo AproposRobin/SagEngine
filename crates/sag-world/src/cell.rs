@@ -1,10 +1,14 @@
 //! `256m` Cell-Relative Coordinates ([`WorldPos`]), HLOD cluster metadata, and asynchronous
 //! [`WorldCell`] streaming (`TDD-001` §3, `TDD-004` §3.2).
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use bytemuck::{Pod, Zeroable};
+use crossbeam_channel::{Receiver, Sender};
 use glam::Vec3;
 use sag_kernel::math;
 use serde::{Deserialize, Serialize};
@@ -185,7 +189,22 @@ impl CellCoord2D {
     }
 }
 
-/// Baked distant Hierarchical LOD (`HLOD`) proxy cluster for unloaded far cells (`TDD-004` / `TDD-005`).
+/// Voxel-Nanite distant canopy vista descriptor attached to an [`HlodClusterProxy`] (`TDD-005` / `TDD-007`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoxelVistaSpec {
+    #[serde(default)]
+    pub tree_archetype_id: Option<String>,
+    #[serde(default)]
+    pub tree_count_estimate: u32,
+    #[serde(default)]
+    pub canopy_density: f32,
+    #[serde(default)]
+    pub canopy_height_range_m: [f32; 2],
+    #[serde(default)]
+    pub deterministic_seed: u64,
+}
+
+/// Baked distant Hierarchical LOD (`HLOD`) proxy cluster + Voxel-Nanite vista handoff for unloaded far cells (`TDD-004` / `TDD-005`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HlodClusterProxy {
     pub cell: CellCoord2D,
@@ -193,6 +212,8 @@ pub struct HlodClusterProxy {
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     pub draw_distance_m: f32,
+    #[serde(default)]
+    pub voxel_vista: Option<VoxelVistaSpec>,
 }
 
 /// On-disk spatial cell manifest (`world/levels/<id>/cells/cell_<x>_<z>.ron`).
@@ -420,5 +441,291 @@ impl WorldCellStreamer {
         }
         self.free_partitions.push(partition);
         removed
+    }
+
+    /// Returns an iterator over all currently loaded `(CellCoord2D, partition)` pairs.
+    pub fn loaded_cells(&self) -> impl Iterator<Item = (CellCoord2D, u8)> + '_ {
+        self.loaded_cells.iter().map(|(&c, &(p, _))| (c, p))
+    }
+
+    /// Evaluates streaming residency around 1..N viewer [`WorldPos`] origins (Multi-PIE safe!),
+    /// enforcing load/unload hysteresis (`unload_radius_cells > load_radius_cells`), attaching up to
+    /// `policy.max_attaches_per_tick` ready tickets from `async_loader`, unloading out-of-range cells,
+    /// and returning mutually-exclusive [`ActiveVistaCell`] HLOD + Voxel-Nanite vista records for
+    /// unloaded distant cells (`0` double-draw between live ECS entities and HLOD proxies!).
+    pub fn step_streaming(
+        &mut self,
+        world: &mut World,
+        viewers: &[WorldPos],
+        policy: WorldCellStreamingPolicy,
+        cell_catalog: &BTreeMap<CellCoord2D, HlodClusterProxy>,
+        cells_dir: Option<&Path>,
+        mut async_loader: Option<&mut AsyncWorldCellLoader>,
+    ) -> CellStreamingReport {
+        let load_r = policy.load_radius_cells.max(0);
+        let unload_r = policy.unload_radius_cells.max(load_r + 1);
+        let vista_r = policy.hlod_vista_radius_cells.max(unload_r);
+        let max_attach = policy.max_attaches_per_tick.max(1);
+
+        let viewer_cells: Vec<CellCoord2D> = if viewers.is_empty() {
+            vec![CellCoord2D::new(0, 0)]
+        } else {
+            viewers
+                .iter()
+                .map(|vp| {
+                    let n = vp.normalize();
+                    CellCoord2D::new(n.cell[0], n.cell[2])
+                })
+                .collect()
+        };
+
+        let min_chebyshev = |c: CellCoord2D| -> i32 {
+            viewer_cells
+                .iter()
+                .map(|vc| (c.cx - vc.cx).abs().max((c.cz - vc.cz).abs()))
+                .min()
+                .unwrap_or(i32::MAX)
+        };
+
+        let min_dist_m = |c: CellCoord2D| -> f32 {
+            let cell_center = WorldPos {
+                cell: [c.cx, 0, c.cz],
+                local: [0.0; 3],
+            };
+            if viewers.is_empty() {
+                let d = Vec3::new(
+                    (c.cx as f32) * WORLD_CELL_SIZE_M,
+                    0.0,
+                    (c.cz as f32) * WORLD_CELL_SIZE_M,
+                );
+                math::sqrt_f32(d.length_squared())
+            } else {
+                viewers
+                    .iter()
+                    .map(|vp| {
+                        let rel = cell_center.relative_to(*vp);
+                        math::sqrt_f32(rel.x * rel.x + rel.z * rel.z)
+                    })
+                    .fold(f32::INFINITY, f32::min)
+            }
+        };
+
+        let mut report = CellStreamingReport::default();
+
+        // 1. Drain ready async cell tickets (if within unload_r; discard stale tickets cleanly).
+        if let Some(loader) = async_loader.as_deref_mut() {
+            for res in loader.drain_ready_tickets(max_attach) {
+                match res {
+                    Ok(ticket) => {
+                        let cell = ticket.manifest.cell;
+                        if min_chebyshev(cell) <= unload_r
+                            && self.attach_ready_cell(world, ticket).is_ok()
+                        {
+                            report.attached_cells.push(cell);
+                        }
+                    }
+                    Err((cell, err)) => {
+                        report.failed_cells.push((cell, err));
+                    }
+                }
+            }
+        }
+
+        // 2. Unload loaded cells strictly beyond `unload_r` of ALL active viewers (hysteresis guard!).
+        let candidates_unload: Vec<CellCoord2D> = self
+            .loaded_cells
+            .keys()
+            .copied()
+            .filter(|&c| min_chebyshev(c) > unload_r)
+            .collect();
+        for c in candidates_unload {
+            self.unload_cell(world, c);
+            report.unloaded_cells.push(c);
+        }
+
+        // 3. Enqueue missing cells within `load_r` that exist on disk or in `cell_catalog`.
+        let mut desired: BTreeSet<CellCoord2D> = BTreeSet::new();
+        for vc in &viewer_cells {
+            for dz in -load_r..=load_r {
+                for dx in -load_r..=load_r {
+                    desired.insert(CellCoord2D::new(vc.cx.saturating_add(dx), vc.cz.saturating_add(dz)));
+                }
+            }
+        }
+        for cell in desired {
+            if self.is_loaded(cell) {
+                continue;
+            }
+            if let (Some(dir), Some(loader)) = (cells_dir, async_loader.as_deref_mut()) {
+                if !loader.is_in_flight(cell) {
+                    let path = dir.join(cell.filename());
+                    if path.is_file() && loader.request_load(cell, path) {
+                        report.requested_loads.push(cell);
+                    }
+                }
+            }
+        }
+
+        // 4. Emit mutually-exclusive HLOD + Voxel-Nanite Vista handoff records for UNLOADED distant cells!
+        let handoff_start_m = (load_r as f32 + 0.5) * WORLD_CELL_SIZE_M;
+        let handoff_span_m = WORLD_CELL_SIZE_M * 0.5;
+        for (&cell, hlod) in cell_catalog {
+            if self.is_loaded(cell) {
+                continue;
+            }
+            let cheb = min_chebyshev(cell);
+            if cheb > vista_r {
+                continue;
+            }
+            let dist_m = min_dist_m(cell);
+            if dist_m > hlod.draw_distance_m.max(WORLD_CELL_SIZE_M) {
+                continue;
+            }
+            let crossfade_alpha = ((dist_m - handoff_start_m) / handoff_span_m).clamp(0.15, 1.0);
+            report.active_vista_cells.push(ActiveVistaCell {
+                cell,
+                hlod: hlod.clone(),
+                distance_m: dist_m,
+                crossfade_alpha,
+            });
+        }
+
+        report
+    }
+}
+
+/// Hysteresis-guarded `256m` `WorldCell` streaming radii (`TDD-004` / `TDD-005`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldCellStreamingPolicy {
+    pub load_radius_cells: i32,
+    pub unload_radius_cells: i32,
+    pub hlod_vista_radius_cells: i32,
+    pub max_attaches_per_tick: usize,
+}
+
+impl Default for WorldCellStreamingPolicy {
+    fn default() -> Self {
+        Self {
+            load_radius_cells: 2,
+            unload_radius_cells: 3,
+            hlod_vista_radius_cells: 10,
+            max_attaches_per_tick: 4,
+        }
+    }
+}
+
+/// Active distant HLOD + Voxel-Nanite vista cell handed off to `sag-render` (`0` overlap with loaded cells).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActiveVistaCell {
+    pub cell: CellCoord2D,
+    pub hlod: HlodClusterProxy,
+    pub distance_m: f32,
+    pub crossfade_alpha: f32,
+}
+
+/// Per-tick telemetry & vista handoff output from [`WorldCellStreamer::step_streaming`].
+#[derive(Clone, Debug, Default)]
+pub struct CellStreamingReport {
+    pub requested_loads: Vec<CellCoord2D>,
+    pub attached_cells: Vec<CellCoord2D>,
+    pub unloaded_cells: Vec<CellCoord2D>,
+    pub failed_cells: Vec<(CellCoord2D, String)>,
+    pub active_vista_cells: Vec<ActiveVistaCell>,
+}
+
+/// Non-blocking off-thread `cell_<x>_<z>.ron` reader delivering [`PreparedCellTicket`]s to Stage 1 (`BusAndNetIngest`).
+pub struct AsyncWorldCellLoader {
+    req_tx: Sender<(CellCoord2D, PathBuf)>,
+    res_rx: Receiver<Result<PreparedCellTicket, (CellCoord2D, String)>>,
+    in_flight: BTreeSet<CellCoord2D>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for AsyncWorldCellLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncWorldCellLoader {
+    pub fn new() -> Self {
+        let (req_tx, req_rx) = crossbeam_channel::bounded::<(CellCoord2D, PathBuf)>(256);
+        let (res_tx, res_rx) =
+            crossbeam_channel::bounded::<Result<PreparedCellTicket, (CellCoord2D, String)>>(256);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_w = Arc::clone(&shutdown);
+        let worker = thread::Builder::new()
+            .name("sag-cell-streamer".into())
+            .spawn(move || {
+                while !shutdown_w.load(Ordering::Relaxed) {
+                    match req_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok((cell, path)) => {
+                            let res = PreparedCellTicket::load_ron_file(&path).map_err(|e| (cell, e.to_string()));
+                            let _ = res_tx.send(res);
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+        Self {
+            req_tx,
+            res_rx,
+            in_flight: BTreeSet::new(),
+            shutdown,
+            worker,
+        }
+    }
+
+    #[inline]
+    pub fn is_in_flight(&self, cell: CellCoord2D) -> bool {
+        self.in_flight.contains(&cell)
+    }
+
+    pub fn request_load(&mut self, cell: CellCoord2D, path: PathBuf) -> bool {
+        if self.in_flight.contains(&cell) {
+            return false;
+        }
+        if self.req_tx.try_send((cell, path)).is_ok() {
+            self.in_flight.insert(cell);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn drain_ready_tickets(
+        &mut self,
+        max_count: usize,
+    ) -> Vec<Result<PreparedCellTicket, (CellCoord2D, String)>> {
+        let mut out = Vec::new();
+        while out.len() < max_count {
+            let Ok(item) = self.res_rx.try_recv() else {
+                break;
+            };
+            match &item {
+                Ok(t) => {
+                    self.in_flight.remove(&t.manifest.cell);
+                }
+                Err((c, _)) => {
+                    self.in_flight.remove(c);
+                }
+            }
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl Drop for AsyncWorldCellLoader {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let (dummy_tx, _) = crossbeam_channel::bounded(1);
+        self.req_tx = dummy_tx;
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
     }
 }

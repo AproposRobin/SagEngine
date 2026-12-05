@@ -8,12 +8,17 @@ license.workspace = true
 [dependencies]
 sag-kernel.workspace = true
 sag-assets.workspace = true
+sag-terrain.workspace = true
+sag-anim.workspace = true
+sag-vfx.workspace = true
+sag-ui.workspace = true
 glam.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true

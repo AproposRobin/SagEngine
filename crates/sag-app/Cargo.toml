@@ -35,6 +35,10 @@ sag-blueprints = { workspace = true }
 sag-sdk = { workspace = true }
 sag-assets = { workspace = true }
 sag-audio = { workspace = true }
+sag-terrain = { workspace = true }
+sag-anim = { workspace = true }
+sag-vfx = { workspace = true }
+sag-ui = { workspace = true }
 
 glam = { workspace = true }
 serde = { workspace = true }

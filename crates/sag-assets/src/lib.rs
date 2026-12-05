@@ -4,6 +4,7 @@
 pub mod cas;
 pub mod cooker;
 pub mod error;
+pub mod foliage_dag;
 pub mod mesh;
 pub mod object_bundle;
 pub mod proxy_gen;
@@ -19,6 +20,12 @@ pub use cooker::{
     LodSlice, PositionUvVertex, ShadingAttrVertex, TexPixelFormat,
 };
 pub use error::AssetError;
+pub use foliage_dag::{
+    cook_botanical_tree_dag, cook_mesh_to_voxel_nanite_dag, synthesize_horizon_vista_cell_bricks,
+    trace_brick_u64_dda, BotanicalTreePreset, BrickDdaHit, CrownSubAssembly, SelectedFoliageBand,
+    SggxMicroflake6B, SparseVoxelBrick4x4x4, VoxelDistanceConfig, VoxelNaniteClusterDag,
+    VoxelScalabilityPreset,
+};
 pub use mesh::{MeshData, ProxyVertex};
 pub use object_bundle::{
     is_valid_archetype_slug, load_object_bundles_from_dir, AlphaMode, AudioFallbackSynth,
@@ -685,6 +692,97 @@ ObjectArchetypeManifest(
                 .iter()
                 .any(|t| matches!(t, CookedAssetReady::Mesh { .. })),
             "expected CookedAssetReady::Mesh ticket from debounced worker"
+        );
+    }
+
+    #[test]
+    fn voxel_nanite_botanical_dag_monotonicity_sggx_and_u64_dda() {
+        for preset in [
+            BotanicalTreePreset::AlpineSpruce,
+            BotanicalTreePreset::HighlandPine,
+            BotanicalTreePreset::BroadleafOak,
+        ] {
+            let dag = cook_botanical_tree_dag(preset, 22.0, 777).expect("cook botanical DAG");
+            assert!(!dag.crown_assemblies.is_empty());
+            assert!(!dag.fine_bricks.is_empty());
+            assert!(!dag.coarse_bricks.is_empty());
+            assert!(dag.cooked_hero_mesh.lod0_triangle_count() >= 60);
+
+            // Verify every brick has non-zero u64 occupancy and strictly monotonic error bounds
+            for fb in &dag.fine_bricks {
+                assert_ne!(fb.occupancy_u64(), 0);
+                assert!(fb.occupied_count() >= 1 && fb.occupied_count() <= 64);
+                assert!(fb.errors_wind_level[0] < fb.errors_wind_level[1]);
+            }
+            let fine_parent = dag.fine_bricks[0].errors_wind_level[1];
+            for cb in &dag.coarse_bricks {
+                assert_ne!(cb.occupancy_u64(), 0);
+                assert!(
+                    (cb.errors_wind_level[0] - fine_parent).abs() < 1e-5,
+                    "Coarse brick self_error must equal fine brick parent_error for crack-free monotonic cut"
+                );
+                assert!(cb.errors_wind_level[0] < cb.errors_wind_level[1]);
+            }
+
+            // Verify 4-band distance tiering across Low & High scalability profiles
+            let high_cfg = VoxelDistanceConfig::from_preset(VoxelScalabilityPreset::High);
+            let low_cfg = VoxelDistanceConfig::from_preset(VoxelScalabilityPreset::Low);
+            assert_eq!(
+                dag.evaluate_band_cut(8.0, 1080.0, 60.0_f32.to_radians(), 0.5, &high_cfg),
+                SelectedFoliageBand::HeroOpaqueMesh { lod_index: 0 }
+            );
+            assert_eq!(
+                dag.evaluate_band_cut(25.0, 1080.0, 60.0_f32.to_radians(), 0.5, &low_cfg),
+                SelectedFoliageBand::FineCrownBricks,
+                "Low preset for older GPUs must switch to u64 Voxel Bricks by 25m!"
+            );
+            assert_eq!(
+                dag.evaluate_band_cut(600.0, 1080.0, 60.0_f32.to_radians(), 0.5, &high_cfg),
+                SelectedFoliageBand::CoarseMacroBricks
+            );
+            assert_eq!(
+                dag.evaluate_band_cut(1800.0, 1080.0, 60.0_f32.to_radians(), 0.5, &high_cfg),
+                SelectedFoliageBand::HorizonCellHlod
+            );
+        }
+
+        // Verify anisotropic SGGX fitting (horizontal leaf disc has larger +Y projected area than +X)
+        let sggx = SggxMicroflake6B::fit_from_normals_weighted(&[
+            (Vec3::new(0.05, 0.99, 0.02), 2.0),
+            (Vec3::new(-0.04, 0.99, -0.03), 2.0),
+        ]);
+        assert!(
+            sggx.projected_area(Vec3::Y) > sggx.projected_area(Vec3::X) * 1.8,
+            "horizontal foliage microflakes must have higher vertical projected area than grazing horizontal"
+        );
+
+        // Verify branchless u64-bitmask 4x4x4 DDA hits occupied sub-voxel in <= 10 steps and misses empty space
+        let mask = SparseVoxelBrick4x4x4::voxel_bit(2, 1, 3);
+        let brick = SparseVoxelBrick4x4x4 {
+            local_center_ext: [0.0, 0.0, 0.0, 2.0], // [-2..+2]^3, voxel size = 1.0m -> cell (2,1,3) is x:[0..1], y:[-1..0], z:[1..2]
+            occupancy_u64_lo_hi: [mask as u32, (mask >> 32) as u32],
+            sggx_and_optics: sggx.pack_gpu_words(200, 180),
+            albedo_sunlit_rgba8: 0xFF33AA44,
+            albedo_shaded_rgba8: 0xFF114422,
+            principal_frame_meta: [0, 1],
+            errors_wind_level: [0.1, 0.4, 0.5, 1.0],
+        };
+        let hit = trace_brick_u64_dda(
+            &brick,
+            Vec3::new(0.5, -0.5, -5.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+        .expect("ray aimed through sub-voxel (2,1,3) must hit");
+        assert_eq!(hit.cell_xyz, [2, 1, 3]);
+        assert!(hit.steps_taken <= 10);
+        assert!(
+            trace_brick_u64_dda(
+                &brick,
+                Vec3::new(-1.5, -1.5, -5.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+            .is_none(),
+            "ray through unoccupied sub-voxels must miss cleanly"
         );
     }
 }

@@ -21,8 +21,9 @@ pub mod spatial;
 pub mod world;
 
 pub use cell::{
-    CellCoord2D, HlodClusterProxy, PreparedCellTicket, WorldCellManifest, WorldCellStreamer,
-    WorldPos, WORLD_CELL_HALF_M, WORLD_CELL_SIZE_M,
+    ActiveVistaCell, AsyncWorldCellLoader, CellCoord2D, CellStreamingReport, HlodClusterProxy,
+    PreparedCellTicket, VoxelVistaSpec, WorldCellManifest, WorldCellStreamer,
+    WorldCellStreamingPolicy, WorldPos, WORLD_CELL_HALF_M, WORLD_CELL_SIZE_M,
 };
 pub use chunk::{
     ArchetypeChunk, ArchetypeStore, ChunkColMut, ChunkColRef, ColumnLayout, RawSoaChunk,
@@ -72,7 +73,7 @@ pub use persistence::{
 pub use physics::{
     CharacterMoveResult, ClearanceReport, ClippingPair, DynamicPhysicsSnapshot, ElevationSlice,
     PhysicsBackend, PhysicsWorld, RapierPhysicsBackend, RaycastHit, ReachabilityReport,
-    SharedStaticPhysics, SightlineReport,
+    SharedStaticPhysics, SightlineReport, TERRAIN_HEIGHTFIELD_ENTITY_ID,
 };
 pub use pie::{PieStartReport, PieWorldMut, WorldInstance, WorldInstanceId, WorldManager};
 pub use schema::{
@@ -2460,5 +2461,193 @@ BlueprintDoc(
             stop_ms < 3.0,
             "500k-entity Stop PIE took {stop_ms:.3} ms (exceeded 3.0 ms gate)"
         );
+    }
+
+    #[test]
+    fn test_terrain_heightfield_collider_axes_pie_fork_and_degenerate_guards() {
+        let mut phys = PhysicsWorld::new();
+        // Reject degenerate dimensions / mismatched slice lengths
+        assert!(!phys.upsert_terrain_heightfield([0, 0], 1, 4, &[0.0; 4], [256.0, 256.0]));
+        assert!(!phys.upsert_terrain_heightfield([0, 0], 4, 4, &[0.0; 15], [256.0, 256.0]));
+        assert!(!phys.upsert_terrain_heightfield([0, 0], 4, 4, &[0.0; 16], [0.0, 256.0]));
+
+        // Build asymmetric 65x65 heightfield on cell (0, 0) spanning [-128..+128] X and Z:
+        // h(x, z) = 10.0 when x > 32.0 and |z| < 16.0; 4.0 when z > 32.0 and |x| < 16.0; NaN at (0,0) sanitized to 0.0.
+        let n = 65usize;
+        let mut heights = vec![0.0f32; n * n];
+        heights[(n / 2) * n + (n / 2)] = f32::NAN;
+        for iz in 0..n {
+            let z = -128.0 + (iz as f32 / (n - 1) as f32) * 256.0;
+            for ix in 0..n {
+                let x = -128.0 + (ix as f32 / (n - 1) as f32) * 256.0;
+                if x > 32.0 && z.abs() < 16.0 {
+                    heights[iz * n + ix] = 10.0;
+                } else if z > 32.0 && x.abs() < 16.0 {
+                    heights[iz * n + ix] = 4.0;
+                }
+            }
+        }
+
+        assert!(phys.upsert_terrain_heightfield([0, 0], n, n, &heights, [256.0, 256.0]));
+        assert_eq!(phys.terrain_tile_count(), 1);
+
+        let hit_pos_x = phys
+            .raycast(Vec3::new(64.0, 50.0, 0.0), Vec3::NEG_Y, 100.0)
+            .expect("ray at +X plateau must hit terrain");
+        assert_eq!(hit_pos_x.entity, TERRAIN_HEIGHTFIELD_ENTITY_ID);
+        assert!(
+            (hit_pos_x.point.y - 10.0).abs() < 0.05,
+            "expected +X plateau y=10.0, got {}",
+            hit_pos_x.point.y
+        );
+
+        let hit_pos_z = phys
+            .raycast(Vec3::new(0.0, 50.0, 64.0), Vec3::NEG_Y, 100.0)
+            .expect("ray at +Z plateau must hit terrain");
+        assert!(
+            (hit_pos_z.point.y - 4.0).abs() < 0.05,
+            "expected +Z plateau y=4.0, got {}",
+            hit_pos_z.point.y
+        );
+
+        // Swept KCC capsule on terrain-only PIE fork
+        let pie_phys = phys.fork_for_pie();
+        let mv = pie_phys.move_capsule_swept(
+            Vec3::new(64.0, 11.2, 0.0),
+            0.4,
+            0.6,
+            0.4,
+            Vec3::new(0.0, -2.0, 0.0),
+            1.0 / 60.0,
+            None,
+        );
+        assert!(mv.grounded, "KCC capsule must land grounded on terrain heightfield");
+
+        assert!(phys.remove_terrain_heightfield([0, 0]));
+        assert_eq!(phys.terrain_tile_count(), 0);
+        assert!(phys.raycast(Vec3::new(64.0, 50.0, 0.0), Vec3::NEG_Y, 100.0).is_none());
+    }
+
+    #[test]
+    fn test_async_world_cell_streaming_hysteresis_and_vista_handoff() {
+        let mut world = World::new();
+        let mut streamer = WorldCellStreamer::new();
+        let mut loader = AsyncWorldCellLoader::new();
+
+        let dir = std::env::temp_dir().join(format!("sag_cell_stream_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cell_0_0 = CellCoord2D::new(0, 0);
+        let cell_2_0 = CellCoord2D::new(2, 0);
+        let cell_5_0 = CellCoord2D::new(5, 0);
+
+        // Write cell_0_0.ron with 1 entity
+        let mut temp_w = World::new();
+        let e = temp_w.spawn_in_partition(0, FLAG_PERSISTENT);
+        temp_w
+            .set_local_transform(
+                e,
+                LocalTransform {
+                    position: Vec3::new(4.0, 1.0, -3.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                },
+            )
+            .unwrap();
+        let exported = export_manifest(&temp_w);
+        let cell_manifest = WorldCellManifest {
+            format_version: 2,
+            cell: cell_0_0,
+            hlod_proxy: None,
+            entities: exported.entities,
+        };
+        let ron_text = ron::ser::to_string_pretty(&cell_manifest, ron::ser::PrettyConfig::default()).unwrap();
+        std::fs::write(dir.join(cell_0_0.filename()), ron_text).unwrap();
+
+        let mut catalog = std::collections::BTreeMap::new();
+        for c in [cell_0_0, cell_2_0, cell_5_0] {
+            catalog.insert(
+                c,
+                HlodClusterProxy {
+                    cell: c,
+                    proxy_mesh_slot: format!("hlod://cell_{}_{}", c.cx, c.cz),
+                    bounds_min: [-128.0, 0.0, -128.0],
+                    bounds_max: [128.0, 48.0, 128.0],
+                    draw_distance_m: 2560.0,
+                    voxel_vista: Some(VoxelVistaSpec {
+                        tree_archetype_id: Some("alpine_spruce".into()),
+                        tree_count_estimate: 640,
+                        canopy_density: 0.78,
+                        canopy_height_range_m: [14.0, 32.0],
+                        deterministic_seed: 42,
+                    }),
+                },
+            );
+        }
+
+        let policy = WorldCellStreamingPolicy {
+            load_radius_cells: 1,
+            unload_radius_cells: 2,
+            hlod_vista_radius_cells: 8,
+            max_attaches_per_tick: 4,
+        };
+
+        // Step 1: Viewer at (0,0) requests async load of cell_0_0; meanwhile all 3 unloaded cells emit vista HLODs
+        let r1 = streamer.step_streaming(
+            &mut world,
+            &[WorldPos::default()],
+            policy,
+            &catalog,
+            Some(&dir),
+            Some(&mut loader),
+        );
+        assert_eq!(r1.requested_loads, vec![cell_0_0]);
+        assert_eq!(r1.active_vista_cells.len(), 3);
+
+        // Wait briefly for background reader to parse cell_0_0.ron
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let r2 = streamer.step_streaming(
+            &mut world,
+            &[WorldPos::default()],
+            policy,
+            &catalog,
+            Some(&dir),
+            Some(&mut loader),
+        );
+        assert_eq!(r2.attached_cells, vec![cell_0_0]);
+        assert!(streamer.is_loaded(cell_0_0));
+        assert_eq!(world.entity_count(), 1);
+        // Mutual exclusion: cell_0_0 is now loaded so ONLY cell_2_0 and cell_5_0 emit vista HLODs!
+        assert_eq!(r2.active_vista_cells.len(), 2);
+        assert!(r2.active_vista_cells.iter().all(|v| v.cell != cell_0_0));
+
+        // Step 3: Viewer moves to cell (2, 0) -> distance to cell_0_0 is 2 <= unload_radius_cells(2) -> hysteresis keeps cell_0_0 loaded!
+        let r3 = streamer.step_streaming(
+            &mut world,
+            &[WorldPos::new([2, 0, 0], [0.0; 3])],
+            policy,
+            &catalog,
+            Some(&dir),
+            Some(&mut loader),
+        );
+        assert!(r3.unloaded_cells.is_empty());
+        assert!(streamer.is_loaded(cell_0_0));
+
+        // Step 4: Viewer moves to cell (3, 0) -> distance 3 > unload_radius_cells(2) -> cell_0_0 unloads and returns to HLOD vista!
+        let r4 = streamer.step_streaming(
+            &mut world,
+            &[WorldPos::new([3, 0, 0], [0.0; 3])],
+            policy,
+            &catalog,
+            Some(&dir),
+            Some(&mut loader),
+        );
+        assert_eq!(r4.unloaded_cells, vec![cell_0_0]);
+        assert!(!streamer.is_loaded(cell_0_0));
+        assert_eq!(world.entity_count(), 0);
+        assert!(r4.active_vista_cells.iter().any(|v| v.cell == cell_0_0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

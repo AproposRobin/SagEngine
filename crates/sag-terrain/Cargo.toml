@@ -1,0 +1,19 @@
+[package]
+name = "sag-terrain"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "GPU Geometry Clipmap Heightfield Terrain, 4-8 Layer Height-Blended PBR Splatmaps, Rapier Heightfield Sync, and Deterministic Voxel-Nanite Foliage Scatter (TDD-007)"
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-assets = { workspace = true }
+sag-world = { workspace = true }
+bytemuck = { workspace = true }
+blake3 = { workspace = true }
+glam = { workspace = true }
+ron = { workspace = true }
+serde = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }

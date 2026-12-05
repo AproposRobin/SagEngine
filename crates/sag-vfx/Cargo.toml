@@ -1,0 +1,15 @@
+[package]
+name = "sag-vfx"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Deterministic GPU compute & instanced particle/ribbon VFX system with forest & combat presets (TDD-007)"
+
+[dependencies]
+sag-kernel = { workspace = true }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+ron = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

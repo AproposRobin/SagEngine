@@ -19,6 +19,7 @@ ron = { workspace = true }
 rapier3d = { workspace = true }
 smallvec = { workspace = true }
 blake3 = { workspace = true }
+crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

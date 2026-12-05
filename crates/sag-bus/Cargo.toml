@@ -11,6 +11,7 @@ sag-config.workspace = true
 sag-world.workspace = true
 sag-blueprints.workspace = true
 sag-assets.workspace = true
+sag-terrain.workspace = true
 sag-sdk.workspace = true
 bytemuck.workspace = true
 glam.workspace = true

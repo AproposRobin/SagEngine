@@ -1,0 +1,16 @@
+[package]
+name = "sag-ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-editor-dependency shipping runtime HUD, responsive anchor/flex layout, SDF primitives, procedural bitmap-vector text, and 3D world-space markers (TDD-007)"
+
+[dependencies]
+sag-config = { workspace = true }
+sag-world = { workspace = true }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+ron = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

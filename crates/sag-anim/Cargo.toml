@@ -1,0 +1,19 @@
+[package]
+name = "sag-anim"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Esoterica-inspired data-oriented skeletal animation: SoA AnimClip, flat bytecode AnimGraph, PoseTaskQueue, SyncTrack, 2-bone/look-at IK, Dual-Quat/3x4 skinning, and procedural creature locomotion (TDD-007)"
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-assets = { workspace = true }
+sag-world = { workspace = true }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+half = { workspace = true }
+ron = { workspace = true }
+serde = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
