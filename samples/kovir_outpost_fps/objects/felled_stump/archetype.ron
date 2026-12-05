@@ -1,0 +1,46 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "felled_stump",
+    display_name: "Photogrammetry Felled Pine Stump",
+    semantic_role: Cover,
+    config_refs: [],
+    bounds_local: Aabb(
+        min: (
+            -1.4313565,
+            0.0,
+            -1.5967916,
+        ),
+        max: (
+            1.4313565,
+            1.15,
+            1.5967916,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Cylinder(
+        radius: 0.55,
+        half_height: 0.58,
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://cover/felled_stump"),
+)

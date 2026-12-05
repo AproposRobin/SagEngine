@@ -25,6 +25,15 @@ pub struct RecentProject {
     pub last_opened_utc: u64,
 }
 
+/// Bundled showcase sample project card displayed on the Startup Project Launcher.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BundledSampleEntry {
+    pub slug: String,
+    pub title: String,
+    pub subtitle: String,
+    pub path: PathBuf,
+}
+
 /// Starter template offered when scaffolding a brand-new Sagittarius v2.0 project.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default, Serialize, Deserialize)]
 pub enum ProjectTemplate {
@@ -86,6 +95,7 @@ pub enum LauncherAction {
 #[derive(Clone, Debug)]
 pub struct LauncherState {
     pub recent: Vec<RecentProject>,
+    pub bundled_samples: Vec<BundledSampleEntry>,
     pub sample_available: bool,
     pub new_name: String,
     pub new_parent_dir: String,
@@ -97,6 +107,7 @@ impl Default for LauncherState {
     fn default() -> Self {
         Self {
             recent: Vec::new(),
+            bundled_samples: Vec::new(),
             sample_available: false,
             new_name: "my_sagittarius_game".to_string(),
             new_parent_dir: String::new(),
@@ -116,12 +127,22 @@ impl LauncherState {
     ) -> Self {
         Self {
             recent,
+            bundled_samples: Vec::new(),
             sample_available,
             new_name: "my_sagittarius_game".to_string(),
             new_parent_dir: default_parent_dir.into(),
             new_template: ProjectTemplate::Arena3D,
             error_banner: None,
         }
+    }
+
+    /// Attaches discovered bundled sample worlds (`Kovir Outpost FPS`, `Whispering Woods`, `Arena Proving Ground`).
+    pub fn with_bundled_samples(mut self, bundled_samples: Vec<BundledSampleEntry>) -> Self {
+        if !bundled_samples.is_empty() {
+            self.sample_available = true;
+        }
+        self.bundled_samples = bundled_samples;
+        self
     }
 }
 
@@ -242,45 +263,104 @@ fn draw_quick_actions_and_recent(
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Explore the bundled playable 3D proving ground or open any existing project folder.",
+                "Explore the bundled Phase 3 flagship worlds in 1 click or open any existing project folder.",
             )
             .color(COLOR_MUTED)
             .size(12.0),
         );
         ui.add_space(10.0);
 
-        ui.horizontal_wrapped(|ui| {
-            let sample_btn = ui.add_enabled(
-                state.sample_available,
-                egui::Button::new(
-                    RichText::new("Launch Arena Proving Ground")
-                        .strong()
-                        .size(13.0),
-                )
-                .min_size(egui::vec2(210.0, 32.0)),
-            );
-            if sample_btn.clicked() {
-                *action = Some(LauncherAction::OpenBuiltInSample);
+        if !state.bundled_samples.is_empty() {
+            for (sidx, sample) in state.bundled_samples.iter().enumerate() {
+                ui.push_id(("bundled_sample", sidx), |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(15, 20, 30))
+                        .stroke(Stroke::new(1.0_f32, COLOR_CARD_BORDER))
+                        .rounding(6.0)
+                        .inner_margin(9.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&sample.title)
+                                            .strong()
+                                            .color(Color32::WHITE)
+                                            .size(13.5),
+                                    );
+                                    ui.label(
+                                        RichText::new(&sample.subtitle)
+                                            .color(COLOR_MUTED)
+                                            .size(11.0),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Launch").strong().size(12.5),
+                                                )
+                                                .min_size(egui::vec2(76.0, 28.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            *action = Some(LauncherAction::OpenProject(
+                                                sample.path.clone(),
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+                ui.add_space(6.0);
             }
-
+            ui.add_space(4.0);
             if ui
                 .add(
                     egui::Button::new(RichText::new("Open Project Folder...").size(13.0))
-                        .min_size(egui::vec2(160.0, 32.0)),
+                        .min_size(egui::vec2(170.0, 30.0)),
                 )
                 .clicked()
             {
                 *action = Some(LauncherAction::BrowseFolder);
             }
-        });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let sample_btn = ui.add_enabled(
+                    state.sample_available,
+                    egui::Button::new(
+                        RichText::new("Launch Arena Proving Ground")
+                            .strong()
+                            .size(13.0),
+                    )
+                    .min_size(egui::vec2(210.0, 32.0)),
+                );
+                if sample_btn.clicked() {
+                    *action = Some(LauncherAction::OpenBuiltInSample);
+                }
 
-        if !state.sample_available {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Bundled sample not found in samples/arena_proving_ground.")
-                    .color(COLOR_MUTED)
-                    .size(11.0),
-            );
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Open Project Folder...").size(13.0))
+                            .min_size(egui::vec2(160.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    *action = Some(LauncherAction::BrowseFolder);
+                }
+            });
+
+            if !state.sample_available {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Bundled samples not found in samples/.")
+                        .color(COLOR_MUTED)
+                        .size(11.0),
+                );
+            }
         }
     });
 

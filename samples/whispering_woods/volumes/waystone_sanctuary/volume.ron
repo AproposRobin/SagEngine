@@ -1,0 +1,17 @@
+InformativeVolume(
+    id: "vol/waystone_sanctuary",
+    name: "Ancient Mossy Waystone Sanctuary",
+    shape: OrientedBox(center: (0.0, 7.0, -24.0), half_extents: (14.0, 7.0, 14.0), yaw_deg: 0.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.4,
+        max_jump_gap_m: 3.0,
+        max_dynamic_entities: 24,
+        role_tags: ["landmark_shrine", "bioluminescent_froxel", "fireflies"],
+        portals: [
+            PortalDef(name: "glade_south", pos: (0.0, 2.2, -14.0), facing_deg: 180.0),
+        ],
+    ),
+    locked: false,
+)

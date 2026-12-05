@@ -10,8 +10,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use sag_anim::GpuBoneMat3x4;
 use sag_assets::{
-    synthesize_horizon_vista_cell_bricks, AssetId, CookedMesh, PositionUvVertex, ShadingAttrVertex,
-    SparseVoxelBrick4x4x4, VoxelDistanceConfig, VoxelNaniteClusterDag,
+    synthesize_horizon_vista_cell_bricks, AssetId, AssetRegistry, CookedMesh, CookedTexture,
+    PositionUvVertex, ShadingAttrVertex, SparseVoxelBrick4x4x4, TexPixelFormat,
+    VoxelDistanceConfig, VoxelNaniteClusterDag,
 };
 use sag_terrain::{ScatteredFoliageInstanceGpu, TerrainClipmapRingGpu, TerrainWorld};
 use sag_ui::UiPrimitiveGpu;
@@ -19,10 +20,11 @@ use sag_vfx::GpuVfxParticle;
 use wgpu::util::DeviceExt;
 
 use crate::phase3_shaders::{
-    build_clustered_pbr_bindless_wgsl, build_clustered_pbr_portable_wgsl, FROXEL_LIGHT_CULL_WGSL,
-    GPU_CULL_HIZ_WGSL, GTAO_PHASE3_WGSL, HIZ_DOWNSAMPLE_WGSL, HIZ_SEED_FROM_DEPTH_WGSL,
-    OPAQUE_MERGE_P2_WGSL, POST_TONEMAP_LINE_PHASE3_WGSL, SHADOW_CSM_PHASE3_WGSL,
-    SKY_AND_POST_PHASE3_WGSL, TAA_RESOLVE_PHASE3_WGSL, TERRAIN_CLIPMAP_PHASE3_WGSL,
+    build_clustered_pbr_bindless_wgsl, build_clustered_pbr_portable_wgsl,
+    build_terrain_clipmap_bindless_wgsl, build_terrain_clipmap_portable_wgsl,
+    FROXEL_LIGHT_CULL_WGSL, GPU_CULL_HIZ_WGSL, GTAO_PHASE3_WGSL, HIZ_DOWNSAMPLE_WGSL,
+    HIZ_SEED_FROM_DEPTH_WGSL, OPAQUE_MERGE_P2_WGSL, POST_TONEMAP_LINE_PHASE3_WGSL,
+    SHADOW_CSM_PHASE3_WGSL, SKY_AND_POST_PHASE3_WGSL, TAA_RESOLVE_PHASE3_WGSL,
     VFX_PARTICLE_PHASE3_WGSL, VNANITE_BAND0_HERO_WGSL, VNANITE_BRICK_WGSL, VNANITE_CULL_WGSL,
     VNANITE_MERGE_P2_WGSL,
 };
@@ -30,7 +32,7 @@ use crate::render_graph::{build_phase3_viewport_render_graph, TransientTextureHe
 use crate::shared_context::{GpuCapabilityTier, SharedGpuContext};
 use crate::types::{
     CameraMode, CameraUniformData, DirectionalLightInput, GizmoAxisId, GizmoDrawSpec,
-    GizmoModeKind, PointLightInput, VolumeOverlayBox,
+    GizmoModeKind, PointLightInput, RenderError, VolumeOverlayBox,
 };
 
 pub const SHADOW_ATLAS_DIM: u32 = 4096;
@@ -700,6 +702,7 @@ pub struct ClusteredPhase3Engine {
     prev_cam_world_pos: Vec3,
 
     mesh_id_lookup: BTreeMap<AssetId, u32>,
+    tex_id_lookup: BTreeMap<AssetId, u32>,
     persistent_obj_count: usize,
     persistent_obj_anchor: Vec3,
     persistent_batch_template: Vec<DrawIndexedIndirectPod>,
@@ -1114,9 +1117,13 @@ impl ClusteredPhase3Engine {
             label: Some("sag_vnanite_band0_mod"),
             source: wgpu::ShaderSource::Wgsl(VNANITE_BAND0_HERO_WGSL.into()),
         });
+        let terrain_wgsl = match ctx.capability_tier {
+            GpuCapabilityTier::BindlessIndirect => build_terrain_clipmap_bindless_wgsl(),
+            GpuCapabilityTier::PortableArrayIndirect => build_terrain_clipmap_portable_wgsl(),
+        };
         let terrain_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sag_terrain_clipmap_mod"),
-            source: wgpu::ShaderSource::Wgsl(TERRAIN_CLIPMAP_PHASE3_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(terrain_wgsl.into()),
         });
         let post_line_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sag_post_line_mod"),
@@ -1931,7 +1938,7 @@ impl ClusteredPhase3Engine {
         });
         let terrain_pbr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sag_terrain_pbr_pl"),
-            bind_group_layouts: &[&terrain_pbr_bgl],
+            bind_group_layouts: &[&terrain_pbr_bgl, &mat_tex_bgl],
             push_constant_ranges: &[],
         });
         let terrain_pbr_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2475,6 +2482,7 @@ impl ClusteredPhase3Engine {
             prev_view_proj_rev_z: Mat4::IDENTITY,
             prev_cam_world_pos: Vec3::ZERO,
             mesh_id_lookup: BTreeMap::new(),
+            tex_id_lookup: BTreeMap::new(),
             persistent_obj_count: 0,
             persistent_obj_anchor: Vec3::ZERO,
             persistent_batch_template: Vec::new(),
@@ -2601,6 +2609,157 @@ impl ClusteredPhase3Engine {
             }
         }
         Some(slot as u32)
+    }
+
+    /// Uploads a [`CookedTexture`] (including its full hardware mip pyramid on Tier-1 Bindless GPUs)
+    /// into the 64-slot PBR texture table, deduplicating by `AssetId` across shared materials & splats.
+    pub fn register_cooked_texture(
+        &mut self,
+        ctx: &SharedGpuContext,
+        cooked: &CookedTexture,
+    ) -> Option<u32> {
+        if let Some(&existing) = self.tex_id_lookup.get(&cooked.asset_id) {
+            return Some(existing);
+        }
+        let first_mip = cooked.mips.first()?;
+        let is_srgb = matches!(cooked.format, TexPixelFormat::Rgba8Srgb);
+
+        let slot_idx = match self.capability_tier {
+            GpuCapabilityTier::BindlessIndirect => {
+                if self.mat_tex_used >= MAT_TEXTURE_SLOTS {
+                    return None;
+                }
+                let w = cooked.width.max(1);
+                let h = cooked.height.max(1);
+                let mip_count = (cooked.mips.len() as u32).max(1);
+                let fmt = if is_srgb {
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
+                let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sag_bindless_cooked_tex"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: mip_count,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                for (mi, mip) in cooked.mips.iter().enumerate() {
+                    let mw = mip.width.max(1);
+                    let mh = mip.height.max(1);
+                    let need = (mw as usize) * (mh as usize) * 4;
+                    if mip.bytes.len() >= need {
+                        ctx.queue.write_texture(
+                            wgpu::ImageCopyTexture {
+                                texture: &tex,
+                                mip_level: mi as u32,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &mip.bytes[..need],
+                            wgpu::ImageDataLayout {
+                                offset: 0,
+                                bytes_per_row: Some(mw * 4),
+                                rows_per_image: Some(mh),
+                            },
+                            wgpu::Extent3d {
+                                width: mw,
+                                height: mh,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+                let slot = self.mat_tex_used;
+                self.mat_tex_used += 1;
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                self._mat_bindless_textures.push(tex);
+                self.mat_bindless_views[slot] = view;
+                let refs: Vec<&wgpu::TextureView> = self.mat_bindless_views.iter().collect();
+                self.mat_tex_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sag_mat_bindless_bg"),
+                    layout: &self.mat_tex_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureViewArray(&refs),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.mat_repeat_sampler),
+                        },
+                    ],
+                });
+                slot as u32
+            }
+            GpuCapabilityTier::PortableArrayIndirect => self.register_rgba8_material_texture(
+                ctx,
+                first_mip.width,
+                first_mip.height,
+                &first_mip.bytes,
+                is_srgb,
+            )?,
+        };
+
+        self.tex_id_lookup.insert(cooked.asset_id, slot_idx);
+        Some(slot_idx)
+    }
+
+    /// Resolves and uploads PBR `MaterialSlot` factors + cooked `(albedo, normal, ORM)` textures
+    /// from [`AssetRegistry`] onto `mesh_batch_idx` (`0` = fallback white albedo, `1` = flat normal, `2` = neutral ORM).
+    pub fn upload_material_slot_textures(
+        &mut self,
+        ctx: &SharedGpuContext,
+        assets: &AssetRegistry,
+        slot_id: &str,
+        mesh_batch_idx: u32,
+    ) {
+        let Some((mat_slot, base_h, norm_h, orm_h)) =
+            assets.resolve_primary_material_textures(slot_id)
+        else {
+            return;
+        };
+        let albedo_slot = base_h
+            .and_then(|h| self.register_cooked_texture(ctx, h))
+            .unwrap_or(0);
+        let normal_slot = norm_h
+            .and_then(|h| self.register_cooked_texture(ctx, h))
+            .unwrap_or(1);
+        let orm_slot = orm_h
+            .and_then(|h| self.register_cooked_texture(ctx, h))
+            .unwrap_or(2);
+        let uv_scale = mat_slot.uv_scale_offset[0]
+            .max(mat_slot.uv_scale_offset[1])
+            .max(0.01);
+
+        let Some(mesh) = self.registered_meshes.get(mesh_batch_idx as usize) else {
+            return;
+        };
+        let mat_id = mesh.material_id as usize;
+        if let Some(mat) = self.materials_cpu.get_mut(mat_id) {
+            mat.base_color = mat_slot.factors.base_color;
+            mat.mr_emissive_proxy = [
+                mat_slot.factors.metallic,
+                mat_slot.factors.roughness,
+                mat_slot.factors.emissive,
+                0.0,
+            ];
+            mat.tex_indices = [
+                albedo_slot,
+                normal_slot,
+                orm_slot,
+                (uv_scale * 1000.0).round() as u32,
+            ];
+            ctx.queue
+                .write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(&self.materials_cpu));
+        }
     }
 
     /// Assigns PBR texture slots (`albedo`, `normal`, `ORM`) and UV tiling scale to a registered MegaMesh.
@@ -2801,6 +2960,16 @@ impl ClusteredPhase3Engine {
     /// Uploads a [`TerrainWorld`]'s `257x257` heightgrids and 8-layer PBR splatmaps into an O(1)
     /// open-addressed spatial hash GPU table for zero-CPU-stitching GPU Clipmap Terrain rendering!
     pub fn upload_terrain_world(&mut self, ctx: &SharedGpuContext, terrain: &TerrainWorld) {
+        self.upload_terrain_world_with_assets(ctx, terrain, None);
+    }
+
+    /// Uploads a [`TerrainWorld`] plus any optional CC0 PBR splat textures declared in `splat_palette[i].albedo_tex`!
+    pub fn upload_terrain_world_with_assets(
+        &mut self,
+        ctx: &SharedGpuContext,
+        terrain: &TerrainWorld,
+        mut assets: Option<&mut AssetRegistry>,
+    ) {
         let mut hash_table = vec![TerrainTileMetaGpu::default(); TERRAIN_HASH_CAP];
         let mut samples = Vec::new();
         let mut inserted = 0u32;
@@ -2857,20 +3026,100 @@ impl ClusteredPhase3Engine {
                     contents: bytemuck::cast_slice(&samples),
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 });
-        let pal: [TerrainSplatLayerGpu; 8] = std::array::from_fn(|i| {
-            let p = &terrain.splat_palette[i];
-            TerrainSplatLayerGpu {
+        let mut pal = [TerrainSplatLayerGpu::default(); 8];
+        for (i, p) in terrain.splat_palette.iter().enumerate() {
+            let mut tex_flag = 0.0f32;
+            if let (Some(rel), Some(reg)) = (p.albedo_tex.as_deref(), assets.as_deref_mut()) {
+                if let Some(th) = reg.load_or_cook_project_texture(rel, true) {
+                    let cooked: CookedTexture = (**th).clone();
+                    if let Some(slot) = self.register_cooked_texture(ctx, &cooked) {
+                        tex_flag = (slot + 1) as f32;
+                    }
+                }
+            }
+            pal[i] = TerrainSplatLayerGpu {
                 albedo_rough: [
                     p.base_color_rgb[0],
                     p.base_color_rgb[1],
                     p.base_color_rgb[2],
                     p.roughness,
                 ],
-                metal_scale_hbias: [p.metallic, p.uv_scale_per_m, p.intrinsic_height_bias, 0.0],
-            }
-        });
+                metal_scale_hbias: [p.metallic, p.uv_scale_per_m, p.intrinsic_height_bias, tex_flag],
+            };
+        }
         ctx.queue
             .write_buffer(&self.terrain_palette_buf, 0, bytemuck::cast_slice(&pal));
+    }
+
+    /// Synchronously reads back the rendered `headless_out_tex` (`Rgba8UnormSrgb`) as tightly packed RGBA8 bytes.
+    pub fn readback_headless_rgba8(&self, ctx: &SharedGpuContext) -> Result<Vec<u8>, RenderError> {
+        let w = self.width.max(1);
+        let h = self.height.max(1);
+        let unpadded_bpr = w * 4;
+        let padded_bpr = unpadded_bpr.div_ceil(256) * 256;
+        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sag_phase3_headless_readback"),
+            size: (padded_bpr * h) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sag_phase3_headless_copy_enc"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &self.headless_out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &staging,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        ctx.device.poll(wgpu::Maintain::Wait);
+        let mapped = slice.get_mapped_range();
+        let mut out = Vec::with_capacity((unpadded_bpr * h) as usize);
+        for row in 0..(h as usize) {
+            let start = row * (padded_bpr as usize);
+            out.extend_from_slice(&mapped[start..start + (unpadded_bpr as usize)]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok(out)
+    }
+
+    /// Saves the last rendered Phase 3 headless frame directly to a `.png` file on disk.
+    pub fn save_headless_png(
+        &self,
+        ctx: &SharedGpuContext,
+        path: &std::path::Path,
+    ) -> Result<(), RenderError> {
+        let rgba = self.readback_headless_rgba8(ctx)?;
+        let img = image::RgbaImage::from_raw(self.width.max(1), self.height.max(1), rgba)
+            .ok_or_else(|| {
+                RenderError::Backend("failed to construct Phase 3 RgbaImage".to_string())
+            })?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        img.save(path)?;
+        Ok(())
     }
 
     /// Reads back `(band0_hero_instances, band1_and_band2_visible_bricks)` written by GPU `cs_cull_vnanite_trees`!
@@ -4652,6 +4901,7 @@ impl ClusteredPhase3Engine {
             if clipmap_verts_per_ring > 0 {
                 rpass.set_pipeline(&self.terrain_pbr_pipe);
                 rpass.set_bind_group(0, &terrain_pbr_bg, &[]);
+                rpass.set_bind_group(1, &self.mat_tex_bg, &[]);
                 rpass.draw(0..clipmap_verts_per_ring, 0..(clipmap_ring_count as u32));
             }
             if obj_count > 0 && active_lod_batches > 0 {

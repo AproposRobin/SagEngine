@@ -1,0 +1,42 @@
+BlueprintDoc(
+    id: "bp/outpost_sentinel",
+    schema_version: 2,
+    target_archetype: "outpost_sentinel",
+    state_machine: StateMachineDef(
+        initial: "Idle",
+        states: {
+            "Idle": StateDef(
+                on_enter: [
+                    SetBlackboardFloat(key: "alert_level", value: 0.0),
+                    Transition("Patrol"),
+                ],
+                on_tick: [],
+            ),
+            "Patrol": StateDef(
+                on_tick: [
+                    SenseRadius(tag: "Player", radius: "@cfg.combat.detect_range", out: "target"),
+                    IfHas(var: "target", then: [
+                        Transition("Engage"),
+                    ]),
+                ],
+            ),
+            "Engage": StateDef(
+                on_enter: [
+                    SetBlackboardFloat(key: "alert_level", value: 1.0),
+                ],
+                on_tick: [
+                    RotateToward(target: "target", speed_deg: "@cfg.combat.turn_speed"),
+                    MoveToward(target: "target", speed: "@cfg.combat.chase_speed"),
+                    IfLineOfSight(target: "target", then: [
+                        CooldownGate(key: "halberd_strike", seconds: "@cfg.combat.attack_cooldown", actions: [
+                            PlayOwnedAudio(slot: "clang"),
+                        ]),
+                    ]),
+                    IfLostTarget(target: "target", timeout: "@cfg.combat.lose_target_timeout", then: [
+                        Transition("Patrol"),
+                    ]),
+                ],
+            ),
+        },
+    ),
+)

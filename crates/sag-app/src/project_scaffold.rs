@@ -8,7 +8,7 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "director")]
-use sag_director::{ProjectTemplate, RecentProject};
+use sag_director::{BundledSampleEntry, ProjectTemplate, RecentProject};
 
 #[cfg(feature = "director")]
 use crate::engine::AppError;
@@ -16,42 +16,35 @@ use crate::engine::AppError;
 #[cfg(feature = "director")]
 const MAX_RECENT_PROJECTS: usize = 12;
 
-/// Searches standard bundled and repository locations for the built-in `arena_proving_ground` sample.
-///
-/// Search order:
-/// 1. `<exe_dir>/samples/arena_proving_ground`
-/// 2. `<cwd>/samples/arena_proving_ground`
-/// 3. `<exe_dir>/../../samples/arena_proving_ground`
-/// 4. `<exe_dir>/../../../samples/arena_proving_ground`
-/// 5. `<workspace_root>/samples/arena_proving_ground` (compile-time dev fallback)
-pub fn locate_bundled_sample() -> Option<PathBuf> {
+/// Searches standard bundled and repository locations for a built-in sample directory under `samples/<slug>`.
+pub fn locate_bundled_sample_by_slug(slug: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
 
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join("samples").join("arena_proving_ground"));
+            candidates.push(exe_dir.join("samples").join(slug));
             if let Some(up2) = exe_dir.parent().and_then(Path::parent) {
-                candidates.push(up2.join("samples").join("arena_proving_ground"));
+                candidates.push(up2.join("samples").join(slug));
             }
             if let Some(up3) = exe_dir
                 .parent()
                 .and_then(Path::parent)
                 .and_then(Path::parent)
             {
-                candidates.push(up3.join("samples").join("arena_proving_ground"));
+                candidates.push(up3.join("samples").join(slug));
             }
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("samples").join("arena_proving_ground"));
+        candidates.push(cwd.join("samples").join(slug));
     }
 
     if let Some(workspace_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
     {
-        candidates.push(workspace_root.join("samples").join("arena_proving_ground"));
+        candidates.push(workspace_root.join("samples").join(slug));
     }
 
     for candidate in candidates {
@@ -62,6 +55,69 @@ pub fn locate_bundled_sample() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Searches standard bundled and repository locations for the built-in `arena_proving_ground` sample.
+pub fn locate_bundled_sample() -> Option<PathBuf> {
+    locate_bundled_sample_by_slug("arena_proving_ground")
+}
+
+/// Locates a co-located packaged game project (`<exe_dir>/project.sag.ron` in `sag build --release`
+/// `dist/` directories, or `<cwd>/project.sag.ron` when launched inside a project directory),
+/// falling back to the bundled sample project.
+pub fn locate_staged_or_bundled_project() -> Option<PathBuf> {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if exe_dir.join("project.sag.ron").is_file() {
+                return Some(normalize_display_path(
+                    std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf()),
+                ));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("project.sag.ron").is_file() && !cwd.join("Cargo.toml").is_file() {
+            return Some(normalize_display_path(
+                std::fs::canonicalize(&cwd).unwrap_or(cwd),
+            ));
+        }
+    }
+    locate_bundled_sample()
+}
+
+/// Discovers all bundled flagship sample worlds (`Kovir Outpost FPS`, `Whispering Woods`, `Arena Proving Ground`)
+/// available on disk for 1-click Startup Project Launcher opening.
+#[cfg(feature = "director")]
+pub fn discover_bundled_samples() -> Vec<BundledSampleEntry> {
+    let specs = [
+        (
+            "kovir_outpost_fps",
+            "Kovir Outpost FPS",
+            "Alpine mountain pass concept FPS — Voxel-Nanite spruces, Froxel braziers & crossbow combat.",
+        ),
+        (
+            "whispering_woods",
+            "Whispering Woods",
+            "20,000+ multi-species Voxel-Nanite SGGX forest & living wildlife ecology open world.",
+        ),
+        (
+            "arena_proving_ground",
+            "Arena Proving Ground",
+            "3D tactical arena proving ground — CoW Multi-PIE, Wasmtime Tier-2 dash & AI volumes.",
+        ),
+    ];
+    let mut out = Vec::with_capacity(specs.len());
+    for (slug, title, subtitle) in specs {
+        if let Some(path) = locate_bundled_sample_by_slug(slug) {
+            out.push(BundledSampleEntry {
+                slug: slug.to_string(),
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                path,
+            });
+        }
+    }
+    out
 }
 
 /// Strips Windows `\\?\` verbatim prefixes so paths display and serialize cleanly.

@@ -1,0 +1,24 @@
+(
+    name: "hud",
+    schema_version: 1,
+    fields: {
+        "ammo_text": (
+            value: String("12 / 72 BOLTS"),
+            default_value: String("12 / 72 BOLTS"),
+            min: None,
+            max: None,
+            unit: None,
+            description: "Repeating crossbow magazine & quiver readout",
+            human_tuned: false,
+        ),
+        "objective": (
+            value: String("BREACH KOVIR GATEHOUSE & CLEAR SENTINELS"),
+            default_value: String("BREACH KOVIR GATEHOUSE & CLEAR SENTINELS"),
+            min: None,
+            max: None,
+            unit: None,
+            description: "Active tactical objective prompt",
+            human_tuned: false,
+        ),
+    },
+)

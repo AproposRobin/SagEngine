@@ -1,0 +1,42 @@
+(
+    name: "dash",
+    schema_version: 1,
+    fields: {
+        "dash_cooldown": (
+            value: Float(1.25),
+            default_value: Float(1.25),
+            min: Some(0.2),
+            max: Some(5.0),
+            unit: Some("s"),
+            description: "Quick trail sprint burst cooldown",
+            human_tuned: false,
+        ),
+        "dash_distance": (
+            value: Float(3.8),
+            default_value: Float(3.8),
+            min: Some(1.0),
+            max: Some(15.0),
+            unit: Some("m"),
+            description: "Trail burst distance",
+            human_tuned: false,
+        ),
+        "dash_duration": (
+            value: Float(0.22),
+            default_value: Float(0.22),
+            min: Some(0.05),
+            max: Some(1.0),
+            unit: Some("s"),
+            description: "Trail burst duration",
+            human_tuned: false,
+        ),
+        "dash_end_momentum": (
+            value: Float(0.60),
+            default_value: Float(0.60),
+            min: Some(0.0),
+            max: Some(1.5),
+            unit: Some("ratio"),
+            description: "Post-burst carry",
+            human_tuned: false,
+        ),
+    },
+)

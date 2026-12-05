@@ -1,0 +1,37 @@
+BlueprintDoc(
+    id: "bp/grazing_stag",
+    schema_version: 2,
+    target_archetype: "red_stag",
+    state_machine: StateMachineDef(
+        initial: "Grazing",
+        states: {
+            "Grazing": StateDef(
+                on_tick: [
+                    SenseRadius(tag: "Predator", radius: "@cfg.wildlife.flee_radius", out: "threat"),
+                    IfHas(var: "threat", then: [
+                        Transition("Startled"),
+                    ]),
+                    SenseRadius(tag: "Player", radius: "@cfg.wildlife.flee_radius", out: "visitor"),
+                    IfHas(var: "visitor", then: [
+                        RotateToward(target: "visitor", speed_deg: 95.0),
+                    ]),
+                ],
+            ),
+            "Startled": StateDef(
+                on_enter: [
+                    PlayOwnedAudio(slot: "hoof"),
+                ],
+                on_tick: [
+                    SenseRadius(tag: "SafeSanctuary", radius: 60.0, out: "sanctuary"),
+                    IfHas(var: "sanctuary", then: [
+                        RotateToward(target: "sanctuary", speed_deg: 180.0),
+                        MoveToward(target: "sanctuary", speed: "@cfg.wildlife.stag_flee_speed"),
+                    ]),
+                    IfLostTarget(target: "threat", timeout: 4.0, then: [
+                        Transition("Grazing"),
+                    ]),
+                ],
+            ),
+        },
+    ),
+)

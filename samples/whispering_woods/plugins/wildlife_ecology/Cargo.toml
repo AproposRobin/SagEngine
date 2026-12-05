@@ -1,0 +1,13 @@
+[package]
+name = "wildlife_ecology"
+version = "0.1.0"
+edition = "2021"
+authors = ["Anthony Travis"]
+license = "MIT OR Apache-2.0"
+description = "Tier-2 deterministic wildlife ecology & soaring avian thermal plugin for Whispering Woods."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sag-sdk = { path = "../../../../crates/sag-sdk" }

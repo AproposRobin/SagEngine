@@ -1,0 +1,84 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "rune_target",
+    display_name: "Destructible Kovir Rune Target",
+    semantic_role: Interactive,
+    config_refs: [
+        "combat",
+    ],
+    bounds_local: Aabb(
+        min: (
+            -0.5653844,
+            0.0,
+            -0.43873826,
+        ),
+        max: (
+            0.5653844,
+            2.05,
+            0.43873826,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Box(
+        half_extents: (
+            0.52,
+            1.02,
+            0.35,
+        ),
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {
+            "default": MaterialSlot(
+                base_color_tex: Some("assets/textures/weathered_planks/weathered_planks_diff_1k.jpg"),
+                normal_tex: Some("assets/textures/weathered_planks/weathered_planks_nor_gl_1k.jpg"),
+                orm_tex: Some("assets/textures/weathered_planks/weathered_planks_arm_1k.jpg"),
+                emissive_tex: None,
+                factors: PbrFactors(
+                    base_color: (
+                        1.0,
+                        1.0,
+                        1.0,
+                        1.0,
+                    ),
+                    metallic: 0.18,
+                    roughness: 0.58,
+                    emissive: 2.6,
+                ),
+                uv_scale_offset: (
+                    1.2,
+                    1.2,
+                    0.0,
+                    0.0,
+                ),
+                alpha_mode: Opaque,
+                double_sided: false,
+            ),
+        },
+        audio: {
+            "hit": AudioSlot(
+                fallback_synth: MetalClang,
+                override_file: None,
+                gain_db: -3.0,
+                max_distance_m: 30.0,
+            ),
+        },
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://interactive/rune_target"),
+)

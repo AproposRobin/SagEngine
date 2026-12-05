@@ -24,6 +24,8 @@ members = [
   "crates/sag-director",
   "crates/sag-app",
   "samples/arena_proving_ground/plugins/player_dash",
+  "samples/kovir_outpost_fps/plugins/outpost_fps_combat",
+  "samples/whispering_woods/plugins/wildlife_ecology",
 ]
 
 [workspace.package]

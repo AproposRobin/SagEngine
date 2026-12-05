@@ -1,0 +1,26 @@
+BlueprintDoc(
+    id: "bp/prowling_wolf",
+    schema_version: 2,
+    target_archetype: "timber_wolf",
+    state_machine: StateMachineDef(
+        initial: "Prowling",
+        states: {
+            "Prowling": StateDef(
+                on_tick: [
+                    SenseRadius(tag: "Deer", radius: "@cfg.wildlife.wolf_sense_radius", out: "prey"),
+                    IfHas(var: "prey", then: [
+                        Transition("Stalking"),
+                    ]),
+                ],
+            ),
+            "Stalking": StateDef(
+                on_tick: [
+                    RotateToward(target: "prey", speed_deg: 150.0),
+                    IfLostTarget(target: "prey", timeout: 5.0, then: [
+                        Transition("Prowling"),
+                    ]),
+                ],
+            ),
+        },
+    ),
+)

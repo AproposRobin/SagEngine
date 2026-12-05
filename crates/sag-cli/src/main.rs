@@ -142,7 +142,7 @@ enum Commands {
     /// [15] Offscreen multi-pass vision capture (`rgb`, `depth`, `semantic_id` / `seg`, `navmesh`) + semantic legend.
     Capture {
         /// Camera pose spec (`x,y,z->tx,ty,tz` or preset name).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         camera: Option<String>,
         /// Optional volume ID to frame automatically.
         #[arg(long)]
@@ -1150,13 +1150,10 @@ fn locate_engine_binary(bin_stem: &str, prefer_release: bool, with_net: bool) ->
         .parent()
         .and_then(Path::parent);
 
-    // 1. When `prefer_release` is true and workspace `target/release` is available, prefer (or build) release binary first!
+    // 1. When `prefer_release` is true and workspace `Cargo.toml` is available, let Cargo verify/build the exact feature profile (`shipping-mp` vs `shipping-static`) first!
     if prefer_release {
         if let Some(ws_root) = ws_root_opt {
             let rel_cand = ws_root.join("target").join("release").join(&file_name);
-            if rel_cand.is_file() {
-                return Some(rel_cand);
-            }
             if !cfg!(test) && ws_root.join("Cargo.toml").is_file() {
                 let mut cmd = Command::new("cargo");
                 cmd.current_dir(ws_root).arg("build").arg("--release");
@@ -1610,6 +1607,130 @@ fn execute_cli(cli: Cli) -> Result<serde_json::Value, CliError> {
             code: -32001,
             message: format!("[{}] {}", diag.code, diag.message),
             data: Some(serde_json::to_value(diag).unwrap_or_default()),
+        }));
+    }
+
+    // Offline `sag capture` delegates directly to `sag-app --capture-out` for full Phase 3 GPU rendering!
+    if method == "capture" {
+        if let Some(app_bin) = locate_engine_binary("sag-app", false, false) {
+            let out_dir = params
+                .get("out_dir")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    cli.project
+                        .join(".sag_cache")
+                        .join("captures")
+                        .join("offline")
+                });
+            let passes_csv = params
+                .get("passes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "rgb,semantic_id".to_string());
+
+            let mut cmd = std::process::Command::new(app_bin);
+            cmd.arg("--project")
+                .arg(&cli.project)
+                .arg("--capture-out")
+                .arg(&out_dir)
+                .arg("--capture-passes")
+                .arg(&passes_csv);
+            if let Some(cam) = params
+                .get("camera")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                cmd.arg(format!("--capture-camera={cam}"));
+            }
+            if let Some(vol) = params
+                .get("volume")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                cmd.arg("--capture-volume").arg(vol);
+            }
+            if let Ok(output) = cmd.output() {
+                if output.status.success() {
+                    let json_slice = output
+                        .stdout
+                        .iter()
+                        .position(|&b| b == b'{')
+                        .map(|idx| &output.stdout[idx..])
+                        .unwrap_or(&output.stdout);
+                    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(json_slice) {
+                        if params.get("shm").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            let mut runtime = ProjectRuntime::load_project(&cli.project)?;
+                            let mut shm_map = serde_json::Map::new();
+                            if let Some(files_obj) =
+                                val.get("files").and_then(|f| f.as_object()).cloned()
+                            {
+                                for (k, fp) in files_obj {
+                                    if let Some(fp_str) = fp.as_str() {
+                                        if let Ok(bytes) = std::fs::read(fp_str) {
+                                            if let Ok(desc) = runtime.shm.write_payload(&bytes) {
+                                                if let Ok(dv) = serde_json::to_value(desc) {
+                                                    shm_map.insert(k, dv);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "shm_descriptors".to_string(),
+                                    serde_json::Value::Object(shm_map),
+                                );
+                            }
+                        }
+                        return Ok(val);
+                    }
+                } else {
+                    let err_txt = String::from_utf8_lossy(&output.stderr);
+                    return Err(CliError::Message(format!(
+                        "offline Phase 3 capture failed: {}",
+                        err_txt.trim()
+                    )));
+                }
+            }
+        }
+    }
+
+    if method == "plugin.build" {
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let plugin_dir = cli.project.join("plugins").join(name);
+        if !plugin_dir.join("Cargo.toml").is_file() {
+            return Err(CliError::Message(format!(
+                "[SAG_E038_PLUGIN_NOT_FOUND] Plugin manifest not found at {}",
+                plugin_dir.join("Cargo.toml").display()
+            )));
+        }
+        let cache_dir = cli.project.join(".sag_cache").join("plugin_build");
+        let built = sag_plugins::IncrementalWasmBuilder::new(&cache_dir)
+            .build_plugin(&plugin_dir)
+            .map_err(|e| CliError::Message(format!("WASM plugin build failed: {e}")))?;
+        let out_dir = cli.project.join(".sag_cache").join("plugins");
+        std::fs::create_dir_all(&out_dir)?;
+        let out_wasm = out_dir.join(format!("{name}.wasm"));
+        std::fs::write(&out_wasm, &built.wasm_bytes)?;
+        return Ok(serde_json::json!({
+            "built": true,
+            "mode": "offline",
+            "plugin": name,
+            "wasm_path": out_wasm.display().to_string(),
+            "wasm_bytes": built.wasm_bytes.len(),
+            "elapsed_ms": built.elapsed_ms,
         }));
     }
 

@@ -1,0 +1,548 @@
+LevelManifest(
+  format_version: 2,
+  tick: 0,
+  game_mode: Some(GameModeRules(
+    mode_id: "whispering_woods",
+    default_pawn_archetype: "forest_wanderer",
+    player_count_min: 1,
+    player_count_max: 4,
+    respawn_delay_sec: 2.0,
+    allow_spectator_fallback: true,
+  )),
+  entities: [
+    EntityRecord(
+      id: EntityId(4294967297),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 2.2, 12.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      player_start: Some(PlayerStart(
+        clearance_radius: 0.45,
+        clearance_height: 1.85,
+        spawn_yaw_rad: 0.0,
+        player_index: 0,
+        team_id: 0,
+        flags: 0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeTrailPlayerStart",
+        role: "spawn",
+        slot_id: "",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["PlayerStart", "spawn"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967298),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 3.0, 10.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 100.0,
+        max: 100.0,
+      )),
+      dash_state: Some(DashState(
+        remaining_cd: 0.0,
+        active_timer: 0.0,
+      )),
+      player_controlled: Some(PlayerControlled(
+        move_speed: 7.4,
+        jump_force: 7.8,
+        grounded: true,
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Dynamic,
+        collider: Capsule(radius: 0.4, half_height: 0.52),
+        ccd: true,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "ForestWanderer",
+        role: "player",
+        slot_id: "slot://char/forest_wanderer",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+        config_refs: ["movement", "dash"],
+      )),
+      tags: ["Player"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967299),
+      local_transform: Some(LocalTransform(
+        position: (0.0, 2.8, -24.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.85, 2.55, 1.85)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "AncientWaystoneShrine",
+        role: "interactive",
+        slot_id: "slot://goal/waystone_shrine",
+        volume_id: Some("vol/waystone_sanctuary"),
+        blueprint_id: None,
+      )),
+      tags: ["waystone", "shrine", "SafeSanctuary", "landmark"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967300),
+      local_transform: Some(LocalTransform(
+        position: (-5.8, 2.0, -9.5),
+        rotation: (0.0, 0.382683, 0.0, 0.923880),
+        scale: (1.05, 1.05, 1.05),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 120.0,
+        max: 120.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "RoyalRedStag",
+        role: "wildlife",
+        slot_id: "slot://wildlife/red_stag",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: Some("bp/grazing_stag"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Deer", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967301),
+      local_transform: Some(LocalTransform(
+        position: (-2.2, 2.0, -13.5),
+        rotation: (0.0, 0.866025, 0.0, 0.5),
+        scale: (0.95, 0.95, 0.95),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 120.0,
+        max: 120.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeRedStagB",
+        role: "wildlife",
+        slot_id: "slot://wildlife/red_stag",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: Some("bp/grazing_stag"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Deer", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967302),
+      local_transform: Some(LocalTransform(
+        position: (6.4, 2.0, -11.0),
+        rotation: (0.0, -0.5, 0.0, 0.866025),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 120.0,
+        max: 120.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeRedStagC",
+        role: "wildlife",
+        slot_id: "slot://wildlife/red_stag",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: Some("bp/grazing_stag"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Deer", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967303),
+      local_transform: Some(LocalTransform(
+        position: (10.2, 2.0, -15.5),
+        rotation: (0.0, -0.707107, 0.0, 0.707107),
+        scale: (0.88, 0.88, 0.88),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 120.0,
+        max: 120.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "YoungRedHind",
+        role: "wildlife",
+        slot_id: "slot://wildlife/red_stag",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: Some("bp/grazing_stag"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Deer", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967304),
+      local_transform: Some(LocalTransform(
+        position: (-3.4, 2.0, -3.2),
+        rotation: (0.0, 0.965926, 0.0, 0.258819),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 55.0,
+        max: 55.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "CuriousRedFoxA",
+        role: "wildlife",
+        slot_id: "slot://wildlife/red_fox",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: Some("bp/curious_fox"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Fox", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967305),
+      local_transform: Some(LocalTransform(
+        position: (4.2, 2.0, -5.0),
+        rotation: (0.0, -0.923880, 0.0, 0.382683),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 55.0,
+        max: 55.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "CuriousRedFoxB",
+        role: "wildlife",
+        slot_id: "slot://wildlife/red_fox",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: Some("bp/curious_fox"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Fox", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967306),
+      local_transform: Some(LocalTransform(
+        position: (-20.5, 2.0, -17.0),
+        rotation: (0.0, 0.707107, 0.0, 0.707107),
+        scale: (1.08, 1.08, 1.08),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 85.0,
+        max: 85.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "AlphaTimberWolf",
+        role: "wildlife",
+        slot_id: "slot://wildlife/timber_wolf",
+        volume_id: Some("vol/predator_ridge"),
+        blueprint_id: Some("bp/prowling_wolf"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Predator", "Wolf", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967307),
+      local_transform: Some(LocalTransform(
+        position: (-23.8, 2.0, -13.0),
+        rotation: (0.0, 0.642788, 0.0, 0.766044),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 85.0,
+        max: 85.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "PackTimberWolfB",
+        role: "wildlife",
+        slot_id: "slot://wildlife/timber_wolf",
+        volume_id: Some("vol/predator_ridge"),
+        blueprint_id: Some("bp/prowling_wolf"),
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Predator", "Wolf", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967308),
+      local_transform: Some(LocalTransform(
+        position: (-9.0, 25.0, -28.0),
+        rotation: (0.0, 0.382683, 0.0, 0.923880),
+        scale: (1.35, 1.35, 1.35),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 30.0,
+        max: 30.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SoaringForestHawkA",
+        role: "wildlife",
+        slot_id: "slot://wildlife/forest_hawk",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Hawk", "avian", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967309),
+      local_transform: Some(LocalTransform(
+        position: (13.0, 29.0, -34.0),
+        rotation: (0.0, -0.5, 0.0, 0.866025),
+        scale: (1.35, 1.35, 1.35),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 30.0,
+        max: 30.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SoaringForestHawkB",
+        role: "wildlife",
+        slot_id: "slot://wildlife/forest_hawk",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Hawk", "avian", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967310),
+      local_transform: Some(LocalTransform(
+        position: (2.0, 32.0, -42.0),
+        rotation: (0.0, 0.707107, 0.0, 0.707107),
+        scale: (1.25, 1.25, 1.25),
+      )),
+      velocity: Some(Velocity(
+        linear: (0.0, 0.0, 0.0),
+        angular: (0.0, 0.0, 0.0),
+      )),
+      health: Some(Health(
+        current: 30.0,
+        max: 30.0,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SoaringForestHawkC",
+        role: "wildlife",
+        slot_id: "slot://wildlife/forest_hawk",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+        config_refs: ["wildlife"],
+      )),
+      tags: ["Hawk", "avian", "wildlife"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967311),
+      local_transform: Some(LocalTransform(
+        position: (-7.8, 2.0, -5.8),
+        rotation: (0.0, 0.258819, 0.0, 0.965926),
+        scale: (1.15, 1.15, 1.15),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.5, 1.2, 1.5)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeMossyBoulderWest",
+        role: "cover",
+        slot_id: "slot://cover/mossy_boulder",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["boulder", "cover"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967312),
+      local_transform: Some(LocalTransform(
+        position: (8.8, 2.0, -7.2),
+        rotation: (0.0, -0.608761, 0.0, 0.793353),
+        scale: (1.2, 1.2, 1.2),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (1.5, 1.2, 1.5)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeMossyBoulderEast",
+        role: "cover",
+        slot_id: "slot://cover/mossy_boulder",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["boulder", "cover"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967313),
+      local_transform: Some(LocalTransform(
+        position: (-5.2, 2.0, -1.8),
+        rotation: (0.0, 0.5, 0.0, 0.866025),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      physics_body: Some(PhysicsBody(
+        kind: Static,
+        collider: Box(half_extents: (0.48, 0.45, 2.3)),
+        ccd: false,
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SunlitNurseLog",
+        role: "cover",
+        slot_id: "slot://cover/mossy_fallen_log",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["log", "cover"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967314),
+      local_transform: Some(LocalTransform(
+        position: (5.8, 2.0, -2.5),
+        rotation: (0.0, 0.130526, 0.0, 0.991445),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "AncientGladeStump",
+        role: "prop",
+        slot_id: "slot://prop/mossy_stump",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["stump", "prop"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967315),
+      local_transform: Some(LocalTransform(
+        position: (-3.6, 2.6, -20.5),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SanctuaryLanternWest",
+        role: "prop",
+        slot_id: "slot://prop/trail_lantern",
+        volume_id: Some("vol/waystone_sanctuary"),
+        blueprint_id: None,
+      )),
+      tags: ["lantern", "light"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967316),
+      local_transform: Some(LocalTransform(
+        position: (3.6, 2.6, -20.5),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "SanctuaryLanternEast",
+        role: "prop",
+        slot_id: "slot://prop/trail_lantern",
+        volume_id: Some("vol/waystone_sanctuary"),
+        blueprint_id: None,
+      )),
+      tags: ["lantern", "light"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967317),
+      local_transform: Some(LocalTransform(
+        position: (-6.4, 2.0, -3.5),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.15, 1.15, 1.15),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeFernClusterA",
+        role: "foliage",
+        slot_id: "slot://foliage/forest_fern",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["foliage", "fern"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967318),
+      local_transform: Some(LocalTransform(
+        position: (7.2, 2.0, -4.2),
+        rotation: (0.0, 0.5, 0.0, 0.866025),
+        scale: (1.2, 1.2, 1.2),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeFernClusterB",
+        role: "foliage",
+        slot_id: "slot://foliage/forest_fern",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["foliage", "fern"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967319),
+      local_transform: Some(LocalTransform(
+        position: (-15.5, 2.0, -19.0),
+        rotation: (0.0, 0.0, 0.0, 1.0),
+        scale: (1.05, 1.05, 1.05),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeRimAncientOak",
+        role: "foliage",
+        slot_id: "slot://foliage/ancient_mossy_oak",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["foliage", "tree"],
+    ),
+    EntityRecord(
+      id: EntityId(4294967320),
+      local_transform: Some(LocalTransform(
+        position: (15.0, 2.0, -18.5),
+        rotation: (0.0, 0.382683, 0.0, 0.923880),
+        scale: (1.0, 1.0, 1.0),
+      )),
+      semantic_meta: Some(SemanticMeta(
+        name: "GladeRimSilverBirch",
+        role: "foliage",
+        slot_id: "slot://foliage/silver_birch",
+        volume_id: Some("vol/sunlit_glade"),
+        blueprint_id: None,
+      )),
+      tags: ["foliage", "tree"],
+    ),
+  ],
+)

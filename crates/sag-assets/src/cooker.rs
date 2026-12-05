@@ -814,10 +814,24 @@ pub fn import_glb_bundle(
 ) -> Result<ImportedGltfBundle, AssetError> {
     let (document, buffers, images) = gltf::import(path)?;
 
+    let mut linear_image_indices = std::collections::BTreeSet::new();
+    for mat in document.materials() {
+        if let Some(t) = mat.normal_texture() {
+            linear_image_indices.insert(t.texture().source().index());
+        }
+        if let Some(t) = mat.pbr_metallic_roughness().metallic_roughness_texture() {
+            linear_image_indices.insert(t.texture().source().index());
+        }
+        if let Some(t) = mat.occlusion_texture() {
+            linear_image_indices.insert(t.texture().source().index());
+        }
+    }
+
     let mut embedded_textures = BTreeMap::new();
     for (img_idx, img_data) in images.iter().enumerate() {
         let rgba = gltf_image_to_rgba8(img_data);
-        if let Ok(cooked) = cook_rgba8_to_mips(img_data.width, img_data.height, rgba, true) {
+        let is_srgb = !linear_image_indices.contains(&img_idx);
+        if let Ok(cooked) = cook_rgba8_to_mips(img_data.width, img_data.height, rgba, is_srgb) {
             embedded_textures.insert(format!("embedded_tex_{img_idx}"), cooked);
         }
     }
@@ -1038,8 +1052,10 @@ fn extract_mesh_v2(
             .map(|c| c.into_rgba_f32().collect())
             .unwrap_or_default();
 
-        let mat_color = primitive.material().pbr_metallic_roughness().base_color_factor();
-        let tint_color = if mat_color != [1.0, 1.0, 1.0, 1.0] {
+        let pbr = primitive.material().pbr_metallic_roughness();
+        let mat_color = pbr.base_color_factor();
+        let has_base_tex = pbr.base_color_texture().is_some();
+        let tint_color = if has_base_tex || mat_color != [1.0, 1.0, 1.0, 1.0] {
             mat_color
         } else {
             fallback_color

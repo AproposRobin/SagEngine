@@ -1,0 +1,68 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "red_fox",
+    display_name: "CC0 Woodland Red Fox",
+    semantic_role: Character,
+    config_refs: [
+        "wildlife",
+    ],
+    bounds_local: Aabb(
+        min: (
+            -0.10835333,
+            0.0,
+            -0.66563916,
+        ),
+        max: (
+            0.10835333,
+            0.68,
+            0.66563916,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Capsule(
+        radius: 0.25,
+        half_height: 0.25,
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [
+        SocketDef(
+            name: "head_look",
+            translation: (
+                0.0,
+                0.56,
+                -0.38,
+            ),
+            rotation_quat: (
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            scale: (
+                1.0,
+                1.0,
+                1.0,
+            ),
+        ),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://wildlife/red_fox"),
+)

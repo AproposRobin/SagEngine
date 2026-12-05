@@ -121,7 +121,7 @@ impl VfxEmitterSpec {
                 gravity_accel_mps2: [0.0, 0.01, 0.0],
                 drag_per_sec: 0.15,
                 turbulence_amp_freq: [0.15, 0.4],
-                color_start_hdr: [0.72, 0.80, 0.88, 0.18],
+                color_start_hdr: [0.72, 0.80, 0.88, 0.038],
                 color_end_hdr: [0.68, 0.76, 0.86, 0.0],
                 velocity_stretch: 0.0,
                 soft_depth_fade_m: 2.20,

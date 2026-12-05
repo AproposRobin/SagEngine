@@ -1,0 +1,13 @@
+[package]
+name = "outpost_fps_combat"
+version = "0.1.0"
+edition = "2021"
+authors = ["Anthony Travis"]
+license = "MIT OR Apache-2.0"
+description = "Tier-2 deterministic combat & sentinel patrol plugin for Kovir Outpost FPS."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sag-sdk = { path = "../../../../crates/sag-sdk" }

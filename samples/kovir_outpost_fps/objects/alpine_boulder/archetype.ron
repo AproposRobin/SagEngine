@@ -1,0 +1,43 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "alpine_boulder",
+    display_name: "Photogrammetry Alpine Boulder",
+    semantic_role: Cover,
+    config_refs: [],
+    bounds_local: Aabb(
+        min: (
+            -1.4890559,
+            0.0,
+            -2.1424365,
+        ),
+        max: (
+            1.4890559,
+            2.35,
+            2.1424365,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: ConvexHull,
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://cover/alpine_boulder"),
+)

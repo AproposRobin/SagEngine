@@ -1,0 +1,80 @@
+HudLayoutManifest(
+    schema_version: 1,
+    id: "ui/kovir_fps_hud",
+    safe_area_margin_pct: 0.03,
+    clusters: [
+        HudClusterNode(
+            id: "top_compass_and_objective",
+            anchor: TopCenter(offset_px: (0.0, 0.0)),
+            direction: Column(gap_px: 8.0),
+            widgets: [
+                Compass(width_px: 380.0, height_px: 26.0),
+                ObjectiveBanner(bind_text_key: "@controller.objective", font_scale: 1.6),
+            ],
+        ),
+        HudClusterNode(
+            id: "center_crossbow_reticle",
+            anchor: Center(offset_px: (0.0, 0.0)),
+            direction: Column(gap_px: 0.0),
+            widgets: [
+                Reticle(
+                    base_gap_px: 6.0,
+                    arm_len_px: 10.0,
+                    thickness_px: 2.0,
+                    color_srgb: (0.94, 0.98, 1.0, 0.90),
+                ),
+            ],
+        ),
+        HudClusterNode(
+            id: "bottom_left_ranger_vitals",
+            anchor: BottomLeft(offset_px: (0.0, 0.0)),
+            direction: Column(gap_px: 7.0),
+            widgets: [
+                ProgressBar(
+                    bind_key: "@pawn.health_ratio",
+                    size_px: (240.0, 15.0),
+                    fill_srgb: (0.86, 0.24, 0.22, 0.95),
+                    bg_srgb: (0.08, 0.09, 0.12, 0.84),
+                    corner_radius: 3.0,
+                    label: Some("VIGOR"),
+                ),
+                ProgressBar(
+                    bind_key: "@pawn.stamina_ratio",
+                    size_px: (200.0, 10.0),
+                    fill_srgb: (0.94, 0.76, 0.24, 0.95),
+                    bg_srgb: (0.08, 0.09, 0.12, 0.80),
+                    corner_radius: 3.0,
+                    label: Some("STAMINA"),
+                ),
+                ProgressBar(
+                    bind_key: "@pawn.dash_ready_ratio",
+                    size_px: (160.0, 8.0),
+                    fill_srgb: (0.28, 0.82, 0.98, 0.95),
+                    bg_srgb: (0.08, 0.09, 0.12, 0.78),
+                    corner_radius: 3.0,
+                    label: Some("EVADE"),
+                ),
+            ],
+        ),
+        HudClusterNode(
+            id: "bottom_right_crossbow_quiver",
+            anchor: BottomRight(offset_px: (0.0, 0.0)),
+            direction: Column(gap_px: 6.0),
+            widgets: [
+                TextLabel(
+                    text_or_bind: "@pawn.ammo_text",
+                    font_scale: 1.9,
+                    color_srgb: (0.96, 0.92, 0.80, 0.98),
+                ),
+                ProgressBar(
+                    bind_key: "@pawn.ammo_ratio",
+                    size_px: (180.0, 10.0),
+                    fill_srgb: (0.92, 0.68, 0.22, 0.95),
+                    bg_srgb: (0.08, 0.09, 0.12, 0.82),
+                    corner_radius: 3.0,
+                    label: Some("QUIVER"),
+                ),
+            ],
+        ),
+    ],
+)

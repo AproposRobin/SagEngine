@@ -1,0 +1,75 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "mossy_fallen_log",
+    display_name: "Mossy Fallen Nurse Log",
+    semantic_role: Cover,
+    config_refs: [],
+    bounds_local: Aabb(
+        min: (
+            -0.5253569,
+            0.0,
+            -2.5412102,
+        ),
+        max: (
+            0.5253569,
+            0.92,
+            2.5412102,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Box(
+        half_extents: (
+            0.48,
+            0.45,
+            2.3,
+        ),
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {
+            "default": MaterialSlot(
+                base_color_tex: Some("assets/textures/pine_bark/pine_bark_diff_1k.jpg"),
+                normal_tex: Some("assets/textures/pine_bark/pine_bark_nor_gl_1k.jpg"),
+                orm_tex: Some("assets/textures/pine_bark/pine_bark_arm_1k.jpg"),
+                emissive_tex: None,
+                factors: PbrFactors(
+                    base_color: (
+                        1.0,
+                        1.0,
+                        1.0,
+                        1.0,
+                    ),
+                    metallic: 0.02,
+                    roughness: 0.86,
+                    emissive: 0.0,
+                ),
+                uv_scale_offset: (
+                    2.2,
+                    2.2,
+                    0.0,
+                    0.0,
+                ),
+                alpha_mode: Opaque,
+                double_sided: false,
+            ),
+        },
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://cover/mossy_fallen_log"),
+)

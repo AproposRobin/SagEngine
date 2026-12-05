@@ -1,0 +1,114 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "forest_wanderer",
+    display_name: "Woodland Explorer",
+    semantic_role: Character,
+    config_refs: [
+        "movement",
+        "dash",
+    ],
+    bounds_local: Aabb(
+        min: (
+            -0.38832507,
+            0.0,
+            -0.20085321,
+        ),
+        max: (
+            0.38832507,
+            1.8399999,
+            0.20085321,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Capsule(
+        radius: 0.4,
+        half_height: 0.52,
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {
+            "footstep": AudioSlot(
+                fallback_synth: Footstep,
+                override_file: None,
+                gain_db: -8.0,
+                max_distance_m: 18.0,
+            ),
+        },
+        vfx: {},
+    ),
+    sockets: [
+        SocketDef(
+            name: "head_look",
+            translation: (
+                0.0,
+                1.66,
+                -0.1,
+            ),
+            rotation_quat: (
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            scale: (
+                1.0,
+                1.0,
+                1.0,
+            ),
+        ),
+        SocketDef(
+            name: "hand_r",
+            translation: (
+                0.3,
+                1.05,
+                -0.16,
+            ),
+            rotation_quat: (
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            scale: (
+                1.0,
+                1.0,
+                1.0,
+            ),
+        ),
+        SocketDef(
+            name: "muzzle",
+            translation: (
+                0.24,
+                1.35,
+                -0.45,
+            ),
+            rotation_quat: (
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            scale: (
+                1.0,
+                1.0,
+                1.0,
+            ),
+        ),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://char/forest_wanderer"),
+)

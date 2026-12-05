@@ -1,0 +1,9 @@
+(
+    name: "Whispering Woods",
+    engine_version: "2.0.0",
+    start_level: "world/levels/main.ron",
+    enabled_plugins: [
+        "wildlife_ecology",
+    ],
+    target_mode: "3d-first",
+)

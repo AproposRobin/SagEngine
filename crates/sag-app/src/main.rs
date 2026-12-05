@@ -53,26 +53,127 @@ struct Cli {
     /// Initial viewport height in pixels (windowed mode).
     #[arg(long, default_value_t = 720)]
     height: u32,
+
+    /// Render a headless Phase 3 vision capture into this output directory and exit with JSON.
+    #[arg(long)]
+    capture_out: Option<PathBuf>,
+
+    /// Optional camera spec (`x,y,z->tx,ty,tz`) for `--capture-out`.
+    #[arg(long, allow_hyphen_values = true)]
+    capture_camera: Option<String>,
+
+    /// Optional volume ID to frame for `--capture-out`.
+    #[arg(long)]
+    capture_volume: Option<String>,
+
+    /// Comma-separated vision passes (`rgb,depth,semantic_id,navmesh`) for `--capture-out`.
+    #[arg(long, default_value = "rgb")]
+    capture_passes: String,
+
+    /// Render `sag-ui` runtime HUD overlay onto `rgb.png` during `--capture-out`.
+    #[arg(long)]
+    capture_hud: bool,
 }
 
-fn init_tracing() {
+fn init_tracing(to_stderr: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    if to_stderr {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init();
+    }
 }
 
 fn resolve_headless_project(project: Option<PathBuf>) -> PathBuf {
     project.unwrap_or_else(|| {
-        project_scaffold::locate_bundled_sample()
+        project_scaffold::locate_staged_or_bundled_project()
             .unwrap_or_else(|| PathBuf::from("samples/arena_proving_ground"))
     })
 }
 
 fn main() -> ExitCode {
-    init_tracing();
     let cli = Cli::parse();
+    init_tracing(cli.capture_out.is_some());
+
+    if let Some(ref out_dir) = cli.capture_out {
+        #[cfg(feature = "render")]
+        {
+            let project_root = resolve_headless_project(cli.project);
+            let mut engine = match sag_app::engine::EngineRunner::load(&project_root, false) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("sag-app capture load error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(t) = cli.ticks {
+                let dt = sag_kernel::DEFAULT_FIXED_DT;
+                let inp = sag_app::engine::InputFrame::default();
+                for _ in 0..t {
+                    let _ = engine.step_fixed(&inp, dt, false);
+                }
+            }
+            let mut passes = Vec::new();
+            for p in cli.capture_passes.split(',') {
+                let kind = match p.trim().to_ascii_lowercase().as_str() {
+                    "rgb" | "color" => Some(sag_render::VisionPassKind::Rgb),
+                    "depth" => Some(sag_render::VisionPassKind::Depth),
+                    "semantic_id" | "seg" | "segmentation" | "id" => {
+                        Some(sag_render::VisionPassKind::SemanticId)
+                    }
+                    "navmesh" | "navmesh_wireframe" | "wireframe" => {
+                        Some(sag_render::VisionPassKind::NavmeshWireframe)
+                    }
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    if !passes.contains(&k) {
+                        passes.push(k);
+                    }
+                }
+            }
+            if passes.is_empty() {
+                passes.push(sag_render::VisionPassKind::Rgb);
+            }
+            let req = sag_render::VisionCaptureRequest {
+                width: cli.width.clamp(64, 2048),
+                height: cli.height.clamp(64, 2048),
+                passes,
+            };
+            return match engine.capture_phase3_vision_passes(
+                &req,
+                cli.capture_camera.as_deref(),
+                cli.capture_volume.as_deref(),
+                cli.capture_hud,
+                out_dir,
+            ) {
+                Ok(res) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("sag-app capture error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            let _ = out_dir;
+            eprintln!("sag-app compiled without 'render' feature");
+            return ExitCode::FAILURE;
+        }
+    }
 
     if cli.headless || cli.daemon_test {
         let project_root = resolve_headless_project(cli.project);

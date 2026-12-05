@@ -3199,6 +3199,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "outpost_fps_combat"
+version = "0.1.0"
+dependencies = [
+ "sag-sdk",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4009,6 +4016,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "glam 0.29.3",
+ "libloading",
  "parking_lot",
  "rfd",
  "ron",
@@ -5953,6 +5961,13 @@ checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
 dependencies = [
  "bytemuck",
  "safe_arch",
+]
+
+[[package]]
+name = "wildlife_ecology"
+version = "0.1.0"
+dependencies = [
+ "sag-sdk",
 ]
 
 [[package]]

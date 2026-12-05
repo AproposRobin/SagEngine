@@ -1,0 +1,42 @@
+(
+    name: "dash",
+    schema_version: 1,
+    fields: {
+        "dash_cooldown": (
+            value: Float(1.15),
+            default_value: Float(1.15),
+            min: Some(0.2),
+            max: Some(5.0),
+            unit: Some("s"),
+            description: "Ranger sidestep dodge cooldown",
+            human_tuned: true,
+        ),
+        "dash_distance": (
+            value: Float(4.0),
+            default_value: Float(4.0),
+            min: Some(1.0),
+            max: Some(15.0),
+            unit: Some("m"),
+            description: "Ranger sidestep dodge distance",
+            human_tuned: false,
+        ),
+        "dash_duration": (
+            value: Float(0.20),
+            default_value: Float(0.20),
+            min: Some(0.05),
+            max: Some(1.0),
+            unit: Some("s"),
+            description: "Dodge burst duration",
+            human_tuned: false,
+        ),
+        "dash_end_momentum": (
+            value: Float(0.55),
+            default_value: Float(0.55),
+            min: Some(0.0),
+            max: Some(1.5),
+            unit: Some("ratio"),
+            description: "Post-dodge momentum carry",
+            human_tuned: false,
+        ),
+    },
+)

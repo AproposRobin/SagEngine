@@ -1,0 +1,45 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "forest_hawk",
+    display_name: "Soaring Red-Tailed Forest Hawk",
+    semantic_role: Environment,
+    config_refs: [
+        "wildlife",
+    ],
+    bounds_local: Aabb(
+        min: (
+            -0.7917535,
+            0.0,
+            -0.3934685,
+        ),
+        max: (
+            0.7917535,
+            0.36,
+            0.3934685,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: None,
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://wildlife/forest_hawk"),
+)

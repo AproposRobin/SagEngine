@@ -1,0 +1,36 @@
+HudLayoutManifest(
+    schema_version: 1,
+    id: "ui/whispering_woods_explorer_hud",
+    safe_area_margin_pct: 0.035,
+    clusters: [
+        HudClusterNode(
+            id: "top_explorer_compass",
+            anchor: TopCenter(offset_px: (0.0, 0.0)),
+            direction: Column(gap_px: 8.0),
+            widgets: [
+                Compass(width_px: 340.0, height_px: 24.0),
+                ObjectiveBanner(bind_text_key: "@controller.objective", font_scale: 1.5),
+            ],
+        ),
+        HudClusterNode(
+            id: "bottom_left_stamina",
+            anchor: BottomLeft(offset_px: (0.0, 0.0)),
+            direction: Column(gap_px: 6.0),
+            widgets: [
+                TextLabel(
+                    text_or_bind: "@pawn.ammo_text",
+                    font_scale: 1.4,
+                    color_srgb: (0.76, 0.96, 0.84, 0.92),
+                ),
+                ProgressBar(
+                    bind_key: "@pawn.dash_ready_ratio",
+                    size_px: (165.0, 8.0),
+                    fill_srgb: (0.30, 0.92, 0.72, 0.92),
+                    bg_srgb: (0.06, 0.10, 0.09, 0.72),
+                    corner_radius: 4.0,
+                    label: Some("STRIDE"),
+                ),
+            ],
+        ),
+    ],
+)

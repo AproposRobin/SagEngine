@@ -460,8 +460,10 @@ pub enum BotanicalTreePreset {
     AlpineSpruce,
     /// Sub-alpine Scots Pine (exposed lower trunk, umbrella upper crown sub-assemblies).
     HighlandPine,
-    /// Dense Broadleaf Forest Oak / Birch (forked limbs + sunlit layered leaf-cluster domes).
+    /// Dense Broadleaf Forest Oak (forked limbs + sunlit layered leaf-cluster domes).
     BroadleafOak,
+    /// Slender White-Bark Silver Birch (chalk-white trunk + airy golden-lime crown).
+    SilverBirch,
 }
 
 /// Reusable botanical Crown Sub-Assembly (e.g., a branch whorl or leaf dome) instanced in tree space.
@@ -616,7 +618,7 @@ fn push_tapered_limb(
     }
 }
 
-/// Appends crisp 3D opaque botanical needle-whorl / leaf-cluster octahedra & fronds (0 alpha-cards!).
+/// Appends crisp 3D multi-layered opaque botanical needle-whorl / leaf-cluster sprays (0 alpha-cards!).
 fn push_foliage_cluster_geometry(
     verts: &mut Vec<ProxyVertex>,
     indices: &mut Vec<u32>,
@@ -626,13 +628,18 @@ fn push_foliage_cluster_geometry(
     sunlit_color: [f32; 4],
     shaded_color: [f32; 4],
 ) {
-    let local_pts = [
-        (Vec3::new(0.0, radii.y, 0.0), sunlit_color),
-        (Vec3::new(0.0, -radii.y * 0.75, 0.0), shaded_color),
-        (Vec3::new(radii.x, 0.05 * radii.y, 0.0), sunlit_color),
-        (Vec3::new(-radii.x, 0.05 * radii.y, 0.0), sunlit_color),
-        (Vec3::new(0.0, 0.05 * radii.y, radii.z), sunlit_color),
-        (Vec3::new(0.0, 0.05 * radii.y, -radii.z), shaded_color),
+    let sub_lobes = [
+        (Vec3::ZERO, Vec3::ONE, Quat::IDENTITY),
+        (
+            Vec3::new(radii.x * 0.34, radii.y * 0.22, radii.z * 0.26),
+            Vec3::new(0.72, 0.78, 0.72),
+            Quat::from_euler(glam::EulerRot::YXZ, 0.95, 0.18, -0.14),
+        ),
+        (
+            Vec3::new(-radii.x * 0.32, -radii.y * 0.14, -radii.z * 0.28),
+            Vec3::new(0.76, 0.72, 0.76),
+            Quat::from_euler(glam::EulerRot::YXZ, -1.05, -0.15, 0.16),
+        ),
     ];
     let faces: [[usize; 3]; 8] = [
         [0, 4, 2],
@@ -644,21 +651,40 @@ fn push_foliage_cluster_geometry(
         [1, 3, 5],
         [1, 4, 3],
     ];
-    for f in faces {
-        let b = verts.len() as u32;
-        let p0 = center + rot * local_pts[f[0]].0;
-        let p1 = center + rot * local_pts[f[1]].0;
-        let p2 = center + rot * local_pts[f[2]].0;
-        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-        for (vi, &idx) in f.iter().enumerate() {
-            verts.push(ProxyVertex {
-                position: [p0, p1, p2][vi].to_array(),
-                normal: n.to_array(),
-                uv: Vec2::new((vi & 1) as f32, ((vi >> 1) & 1) as f32).to_array(),
-                color: local_pts[idx].1,
-            });
+    for (lobe_off, lobe_scale, lobe_rot) in sub_lobes {
+        let r = radii * lobe_scale;
+        let c = center + rot * lobe_off;
+        let rq = rot * lobe_rot;
+        let mid_col = [
+            sunlit_color[0] * 0.76 + shaded_color[0] * 0.24,
+            sunlit_color[1] * 0.76 + shaded_color[1] * 0.24,
+            sunlit_color[2] * 0.76 + shaded_color[2] * 0.24,
+            1.0,
+        ];
+        let local_pts = [
+            (Vec3::new(0.0, r.y, 0.0), sunlit_color),
+            (Vec3::new(0.0, -r.y * 0.72, 0.0), shaded_color),
+            (Vec3::new(r.x, 0.04 * r.y, 0.0), mid_col),
+            (Vec3::new(-r.x, 0.04 * r.y, 0.0), mid_col),
+            (Vec3::new(0.0, 0.04 * r.y, r.z), sunlit_color),
+            (Vec3::new(0.0, 0.04 * r.y, -r.z), shaded_color),
+        ];
+        for f in faces {
+            let b = verts.len() as u32;
+            let p0 = c + rq * local_pts[f[0]].0;
+            let p1 = c + rq * local_pts[f[1]].0;
+            let p2 = c + rq * local_pts[f[2]].0;
+            let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            for (vi, &idx) in f.iter().enumerate() {
+                verts.push(ProxyVertex {
+                    position: [p0, p1, p2][vi].to_array(),
+                    normal: n.to_array(),
+                    uv: Vec2::new((vi & 1) as f32, ((vi >> 1) & 1) as f32).to_array(),
+                    color: local_pts[idx].1,
+                });
+            }
+            indices.extend_from_slice(&[b, b + 1, b + 2]);
         }
-        indices.extend_from_slice(&[b, b + 1, b + 2]);
     }
 }
 
@@ -1012,37 +1038,73 @@ pub fn cook_botanical_tree_dag(
     let mut indices = Vec::new();
     let mut assemblies = Vec::new();
 
-    let bark_col = [0.24, 0.17, 0.12, 1.0];
+    let bark_col = match preset {
+        BotanicalTreePreset::SilverBirch => [0.84, 0.83, 0.79, 1.0],
+        _ => [0.24, 0.17, 0.12, 1.0],
+    };
     let (name, sunlit_col, shaded_col) = match preset {
         BotanicalTreePreset::AlpineSpruce => (
             format!("alpine_spruce_{seed}"),
-            [0.19, 0.42, 0.18, 1.0],
-            [0.06, 0.16, 0.09, 1.0],
+            [0.12, 0.29, 0.12, 1.0],
+            [0.03, 0.09, 0.05, 1.0],
         ),
         BotanicalTreePreset::HighlandPine => (
             format!("highland_pine_{seed}"),
-            [0.24, 0.46, 0.20, 1.0],
-            [0.08, 0.18, 0.10, 1.0],
+            [0.16, 0.34, 0.14, 1.0],
+            [0.04, 0.11, 0.06, 1.0],
         ),
         BotanicalTreePreset::BroadleafOak => (
             format!("broadleaf_oak_{seed}"),
-            [0.30, 0.54, 0.19, 1.0],
-            [0.09, 0.21, 0.09, 1.0],
+            [0.21, 0.41, 0.13, 1.0],
+            [0.05, 0.13, 0.05, 1.0],
+        ),
+        BotanicalTreePreset::SilverBirch => (
+            format!("silver_birch_{seed}"),
+            [0.34, 0.49, 0.15, 1.0],
+            [0.09, 0.18, 0.06, 1.0],
         ),
     };
 
     // Primary trunk
-    let trunk_r = h * 0.032;
-    push_tapered_limb(
-        &mut verts,
-        &mut indices,
-        Vec3::ZERO,
-        Vec3::new(0.0, h * 0.92, 0.0),
-        trunk_r,
-        trunk_r * 0.16,
-        7,
-        bark_col,
-    );
+    let trunk_r = if preset == BotanicalTreePreset::SilverBirch {
+        h * 0.022
+    } else {
+        h * 0.032
+    };
+    if preset == BotanicalTreePreset::SilverBirch {
+        // Dark fissured birch basal bark collar + chalk-white upper stem
+        push_tapered_limb(
+            &mut verts,
+            &mut indices,
+            Vec3::ZERO,
+            Vec3::new(0.0, h * 0.16, 0.0),
+            trunk_r * 1.18,
+            trunk_r * 0.92,
+            7,
+            [0.22, 0.20, 0.19, 1.0],
+        );
+        push_tapered_limb(
+            &mut verts,
+            &mut indices,
+            Vec3::new(0.0, h * 0.15, 0.0),
+            Vec3::new(0.0, h * 0.92, 0.0),
+            trunk_r * 0.92,
+            trunk_r * 0.15,
+            7,
+            bark_col,
+        );
+    } else {
+        push_tapered_limb(
+            &mut verts,
+            &mut indices,
+            Vec3::ZERO,
+            Vec3::new(0.0, h * 0.92, 0.0),
+            trunk_r,
+            trunk_r * 0.16,
+            7,
+            bark_col,
+        );
+    }
 
     match preset {
         BotanicalTreePreset::AlpineSpruce | BotanicalTreePreset::HighlandPine => {
@@ -1161,6 +1223,54 @@ pub fn cook_botanical_tree_dag(
                 shaded_col,
             );
         }
+        BotanicalTreePreset::SilverBirch => {
+            let boughs = 8u32;
+            for b in 0..boughs {
+                let tf = b as f32 / (boughs - 1) as f32;
+                let yaw = (b as f32) * 2.39996 + ((seed & 0xFF) as f32) * 0.02;
+                let fork_y = h * (0.34 + 0.48 * tf);
+                let reach = h * (0.20 * (1.0 - tf * 0.42));
+                let tip = Vec3::new(yaw.cos() * reach, fork_y + h * 0.14, yaw.sin() * reach);
+                push_tapered_limb(
+                    &mut verts,
+                    &mut indices,
+                    Vec3::new(0.0, fork_y, 0.0),
+                    tip,
+                    trunk_r * 0.45 * (1.0 - tf * 0.4),
+                    trunk_r * 0.12,
+                    5,
+                    bark_col,
+                );
+                let dome_r = Vec3::new(h * 0.13, h * 0.11, h * 0.13);
+                let rot = Quat::from_rotation_y(yaw * 0.6) * Quat::from_rotation_z(-0.12);
+                push_foliage_cluster_geometry(
+                    &mut verts,
+                    &mut indices,
+                    tip,
+                    dome_r,
+                    rot,
+                    sunlit_col,
+                    shaded_col,
+                );
+                assemblies.push(CrownSubAssembly {
+                    name: format!("birch_plume_{b}"),
+                    local_origin: tip,
+                    local_rotation: rot,
+                    local_scale: h * 0.13,
+                    wind_stiffness: (0.42 + 0.50 * tf).clamp(0.2, 1.0),
+                    fine_brick_range: [0, 0],
+                });
+            }
+            push_foliage_cluster_geometry(
+                &mut verts,
+                &mut indices,
+                Vec3::new(0.0, h * 0.91, 0.0),
+                Vec3::new(h * 0.14, h * 0.13, h * 0.14),
+                Quat::IDENTITY,
+                sunlit_col,
+                shaded_col,
+            );
+        }
     }
 
     let bounds = Aabb::from_points(verts.iter().map(|v| v.position));
@@ -1171,7 +1281,7 @@ pub fn cook_botanical_tree_dag(
         std::collections::BTreeMap::new(),
         AssetSource::ProceduralProxy,
     );
-    cook_mesh_to_voxel_nanite_dag(name, mesh, assemblies, sunlit_col, shaded_col, 4)
+    cook_mesh_to_voxel_nanite_dag(name, mesh, assemblies, sunlit_col, shaded_col, 7)
 }
 
 /// Synthesizes a `4 x 4` (`16`-brick) Band-2 `256m` `WorldCell` Horizon Canopy HLOD brick template

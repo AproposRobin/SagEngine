@@ -1,0 +1,17 @@
+InformativeVolume(
+    id: "vol/sunlit_glade",
+    name: "Sunlit Wildlife Glade Clearing",
+    shape: OrientedBox(center: (0.0, 8.0, -6.0), half_extents: (26.0, 9.0, 24.0), yaw_deg: 0.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.6,
+        max_jump_gap_m: 3.0,
+        max_dynamic_entities: 48,
+        role_tags: ["wildlife_glade", "grazing_herd", "sunlit_meadow"],
+        portals: [
+            PortalDef(name: "waystone_north", pos: (0.0, 2.5, -18.0), facing_deg: 0.0),
+        ],
+    ),
+    locked: false,
+)

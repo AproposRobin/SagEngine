@@ -20,7 +20,8 @@ pub use gizmo::{
     GizmoSnapConfig, TransformMode, TransformSpace, ViewportRay,
 };
 pub use launcher::{
-    draw_launcher_ui, LauncherAction, LauncherState, ProjectTemplate, RecentProject,
+    draw_launcher_ui, BundledSampleEntry, LauncherAction, LauncherState, ProjectTemplate,
+    RecentProject,
 };
 pub use overlay::{
     apply_director_theme, build_mesh_zone_overlays, build_volume_overlays,

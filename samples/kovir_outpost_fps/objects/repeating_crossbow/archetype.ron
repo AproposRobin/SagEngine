@@ -1,0 +1,72 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "repeating_crossbow",
+    display_name: "Kovir Repeating Crossbow",
+    semantic_role: Environment,
+    config_refs: [
+        "combat",
+    ],
+    bounds_local: Aabb(
+        min: (
+            -0.29866123,
+            0.0,
+            -0.4328932,
+        ),
+        max: (
+            0.29866123,
+            0.3,
+            0.4328932,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: None,
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {
+            "bolt": AudioSlot(
+                fallback_synth: LaserZap,
+                override_file: None,
+                gain_db: -3.0,
+                max_distance_m: 36.0,
+            ),
+        },
+        vfx: {},
+    ),
+    sockets: [
+        SocketDef(
+            name: "muzzle",
+            translation: (
+                0.0,
+                0.18,
+                -0.46,
+            ),
+            rotation_quat: (
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            scale: (
+                1.0,
+                1.0,
+                1.0,
+            ),
+        ),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://weapon/repeating_crossbow"),
+)

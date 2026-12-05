@@ -35,8 +35,6 @@ use sag_kernel::{
     SystemDescriptor, TickDag, TickGroup,
 };
 use sag_sdk::{ACTION_DASH, ACTION_FIRE, ACTION_JUMP};
-#[cfg(not(feature = "bus"))]
-use sag_terrain::TerrainCellTile;
 use sag_terrain::TerrainWorld;
 use sag_ui::{build_hud_primitives, HudLayoutManifest, HudTelemetryState, UiPrimitiveGpu};
 use sag_vfx::{VfxEmitterSpec, VfxPreset, VfxSystem};
@@ -47,8 +45,8 @@ use sag_world::{
     COMP_BIT_ARCHETYPE_INSTANCE, COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM,
     COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PAWN, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED,
     COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS, COMP_ID_ARCHETYPE_INSTANCE, COMP_ID_DASH_STATE,
-    COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN, COMP_ID_PLAYER_CONTROLLED, COMP_ID_SEMANTIC_META,
-    COMP_ID_VELOCITY,
+    COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN, COMP_ID_PHYSICS_BODY, COMP_ID_PLAYER_CONTROLLED,
+    COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY,
 };
 use thiserror::Error;
 
@@ -78,9 +76,79 @@ use sag_world::{ColumnPatchPlan, ComponentId, ComponentSchema, FieldDescriptor, 
 use sag_assets::AssetKind;
 #[cfg(feature = "render")]
 use sag_render::{
-    CameraUniformData, DirectionalLightInput, MeshInstanceInput, PointLightInput, RenderFrameInput,
+    CameraMode, CameraUniformData, ClusteredPhase3Engine, DirectionalLightInput,
+    HorizonVistaCellInput, MeshInstanceInput, Phase3SceneInput, PointLightInput, RenderBackend,
+    RenderFrameInput, SharedGpuContext, VisionCaptureRequest, VisionCaptureResult, VisionPassKind,
     VolumeOverlayBox,
 };
+
+/// Project-tunable Phase 3 sky, fog, bloom, exposure, and wind settings (`configs/atmosphere.ron`).
+#[derive(Copy, Clone, Debug)]
+pub struct SceneAtmosphereParams {
+    pub sun_dir: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub sun_intensity: f32,
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    pub bloom_intensity: f32,
+    pub exposure: f32,
+    pub wind_dir_xz: [f32; 2],
+    pub wind_speed: f32,
+}
+
+impl Default for SceneAtmosphereParams {
+    fn default() -> Self {
+        Self {
+            sun_dir: [-0.45, -0.78, -0.42],
+            sun_color: [1.0, 0.94, 0.84],
+            sun_intensity: 3.6,
+            fog_color: [0.34, 0.44, 0.56],
+            fog_density: 0.0018,
+            bloom_intensity: 0.18,
+            exposure: 1.05,
+            wind_dir_xz: [0.85, 0.52],
+            wind_speed: 1.0,
+        }
+    }
+}
+
+pub fn read_atmosphere_params(configs: &ConfigStore) -> SceneAtmosphereParams {
+    let d = SceneAtmosphereParams::default();
+    let get = |k: &str, fb: f32| configs.get_f32("atmosphere", k).unwrap_or(fb);
+    let raw_dir = Vec3::new(
+        get("sun_dir_x", d.sun_dir[0]),
+        get("sun_dir_y", d.sun_dir[1]),
+        get("sun_dir_z", d.sun_dir[2]),
+    )
+    .normalize_or_zero();
+    let sun_dir = if raw_dir.length_squared() > 0.25 {
+        raw_dir.to_array()
+    } else {
+        d.sun_dir
+    };
+    SceneAtmosphereParams {
+        sun_dir,
+        sun_color: [
+            get("sun_color_r", d.sun_color[0]),
+            get("sun_color_g", d.sun_color[1]),
+            get("sun_color_b", d.sun_color[2]),
+        ],
+        sun_intensity: get("sun_intensity", d.sun_intensity).clamp(0.05, 24.0),
+        fog_color: [
+            get("fog_color_r", d.fog_color[0]),
+            get("fog_color_g", d.fog_color[1]),
+            get("fog_color_b", d.fog_color[2]),
+        ],
+        fog_density: get("fog_density", d.fog_density).clamp(0.0, 0.15),
+        bloom_intensity: get("bloom_intensity", d.bloom_intensity).clamp(0.0, 1.5),
+        exposure: get("exposure", d.exposure).clamp(0.15, 4.0),
+        wind_dir_xz: [
+            get("wind_dir_x", d.wind_dir_xz[0]),
+            get("wind_dir_z", d.wind_dir_xz[1]),
+        ],
+        wind_speed: get("wind_speed", d.wind_speed).clamp(0.0, 12.0),
+    }
+}
 
 const DEFAULT_GRAVITY: f32 = 22.0;
 const DEFAULT_MOVE_SPEED: f32 = 7.5;
@@ -277,19 +345,7 @@ impl StandaloneRuntime {
         world.sync_hierarchy();
         let mut physics = PhysicsWorld::new();
         physics.rebuild_from_world(&world);
-        let mut terrain = TerrainWorld::default();
-        if let Ok(entries) = std::fs::read_dir(root.join(".sag_cache").join("terrain")) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    if let Ok(tile) = TerrainCellTile::from_sagter_bytes(&bytes) {
-                        terrain.insert_tile(tile);
-                    }
-                }
-            }
-            let _ = terrain.sync_dirty_cells_to_physics(&mut physics);
-        }
+        let terrain = TerrainWorld::load_from_project_dir(root, &mut physics);
 
         sync_blueprint_attachments(&world, &mut blueprints);
 
@@ -337,6 +393,13 @@ struct StaticV2PluginEntry {
     exec_fn: StaticV2ExecFn,
 }
 
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+struct ShippingDylibPluginEntry {
+    manifest: PluginManifestDto,
+    vtable: sag_sdk::SagDylibVtable,
+    _library: libloading::Library,
+}
+
 /// Core Sagittarius simulation host coordinating ECS, physics, blueprints, plugins,
 /// hot-reload watchers, 256-tick rolling perf digests, work-stealing `JobPool`, and optional `sag-bus` IPC daemon.
 pub struct EngineRunner {
@@ -350,10 +413,14 @@ pub struct EngineRunner {
     #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
     static_v2_plugins: Vec<StaticV2PluginEntry>,
     #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+    shipping_dylib_plugins: Vec<ShippingDylibPluginEntry>,
+    #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
     static_plugins: Vec<Box<dyn SagBatchPlugin>>,
 
     config_watcher: Option<ConfigWatcher>,
     asset_watcher: Option<AssetOverrideWatcher>,
+    landscape_mtime: Option<std::time::SystemTime>,
+    hud_mtime: Option<std::time::SystemTime>,
 
     #[cfg(feature = "bus")]
     daemon: Option<BusDaemon>,
@@ -384,6 +451,11 @@ pub struct EngineRunner {
     vfx_system: VfxSystem,
     hud_manifest: HudLayoutManifest,
     hud_state: HudTelemetryState,
+    has_combat_weapon: bool,
+    crossbow_fire_cd: f32,
+    crossbow_reload_cd: f32,
+    crossbow_mag: u32,
+    crossbow_reserve: u32,
 }
 
 impl EngineRunner {
@@ -394,7 +466,7 @@ impl EngineRunner {
         #[cfg(feature = "bus")]
         let runtime = Arc::new(RwLock::new(ProjectRuntime::load_project(&project_root)?));
         #[cfg(not(feature = "bus"))]
-        let runtime = StandaloneRuntime::load_project(&project_root)?;
+        let mut runtime = StandaloneRuntime::load_project(&project_root)?;
 
         let (config_watcher, asset_watcher) = if start_watchers {
             let cfg_dir = project_root.join("configs");
@@ -470,34 +542,46 @@ impl EngineRunner {
             );
 
             for plugin_name in &enabled_plugins {
-                if let Some(wasm_path) = locate_prebuilt_wasm(&project_root, plugin_name) {
-                    match std::fs::read(&wasm_path) {
-                        Ok(bytes) => {
-                            match mgr.hot_swap_wasm(plugin_name, &bytes, &world_clone, &configs_clone) {
-                                Ok(report) => {
-                                    tracing::info!(
-                                        plugin = %report.plugin_name,
-                                        path = %wasm_path.display(),
-                                        max_fuel = report.max_fuel_used,
-                                        "Loaded prebuilt WASM plugin"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        plugin = %plugin_name,
-                                        path = %wasm_path.display(),
-                                        error = %err,
-                                        "Prebuilt WASM plugin failed smoke test"
-                                    );
-                                }
-                            }
+                let wasm_bytes_opt = if let Some(wasm_path) =
+                    locate_prebuilt_wasm(&project_root, plugin_name)
+                {
+                    std::fs::read(&wasm_path).ok()
+                } else if plugin_name != "player_dash" {
+                    let plugin_dir = project_root.join("plugins").join(plugin_name);
+                    if plugin_dir.join("Cargo.toml").is_file() {
+                        let cache_dir = project_root.join(".sag_cache").join("plugin_build");
+                        IncrementalWasmBuilder::new(&cache_dir)
+                            .build_plugin(&plugin_dir)
+                            .ok()
+                            .map(|out| out.wasm_bytes)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(bytes) = wasm_bytes_opt {
+                    match mgr.hot_swap_wasm(plugin_name, &bytes, &world_clone, &configs_clone) {
+                        Ok(report) => {
+                            #[cfg(feature = "bus")]
+                            mgr.sync_wasm_schemas_into_world(
+                                plugin_name,
+                                &mut runtime.write().world,
+                            );
+                            #[cfg(not(feature = "bus"))]
+                            mgr.sync_wasm_schemas_into_world(plugin_name, &mut runtime.world);
+                            tracing::info!(
+                                plugin = %report.plugin_name,
+                                max_fuel = report.max_fuel_used,
+                                "Loaded Tier-2 WASM plugin"
+                            );
                         }
                         Err(err) => {
                             tracing::warn!(
                                 plugin = %plugin_name,
-                                path = %wasm_path.display(),
                                 error = %err,
-                                "Failed to read prebuilt WASM plugin"
+                                "Tier-2 WASM plugin failed smoke test"
                             );
                         }
                     }
@@ -509,6 +593,29 @@ impl EngineRunner {
         #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
         let static_v2_plugins: Vec<StaticV2PluginEntry> = Vec::new();
         #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+        let shipping_dylib_plugins: Vec<ShippingDylibPluginEntry> = {
+            #[cfg(feature = "bus")]
+            let enabled = runtime.read().enabled_plugins.clone();
+            #[cfg(not(feature = "bus"))]
+            let enabled = runtime.enabled_plugins.clone();
+            let mut loaded = Vec::new();
+            for plugin_name in &enabled {
+                #[cfg(feature = "bus")]
+                let res = load_shipping_dylib_plugin(
+                    &project_root,
+                    plugin_name,
+                    &mut runtime.write().world,
+                );
+                #[cfg(not(feature = "bus"))]
+                let res =
+                    load_shipping_dylib_plugin(&project_root, plugin_name, &mut runtime.world);
+                if let Some(entry) = res {
+                    loaded.push(entry);
+                }
+            }
+            loaded
+        };
+        #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
         let static_plugins: Vec<Box<dyn SagBatchPlugin>> = Vec::new();
 
         let mut audio_router = MultiPieAudioFocusRouter::new("default");
@@ -518,6 +625,48 @@ impl EngineRunner {
             Box::new(NullAudioBackend::new())
         };
         audio_router.register_instance("default", audio_backend);
+        if start_watchers {
+            #[cfg(feature = "bus")]
+            let (has_forest_wind, shrine_pos_opt) = {
+                let rt = runtime.read();
+                (rt.terrain.tile_count() > 0, find_shrine_audio_pos(&rt.world))
+            };
+            #[cfg(not(feature = "bus"))]
+            let (has_forest_wind, shrine_pos_opt) = (
+                runtime.terrain.tile_count() > 0,
+                find_shrine_audio_pos(&runtime.world),
+            );
+            if let Some(b) = audio_router.backend_mut("default") {
+                if has_forest_wind {
+                    let _ = b.play_spatial(
+                        None,
+                        None,
+                        SynthPreset::AmbientWind,
+                        SpatialVoiceParams {
+                            position: Vec3::new(0.0, 6.0, 0.0),
+                            gain_db: -14.0,
+                            max_distance_m: 250.0,
+                            looping: true,
+                            ..SpatialVoiceParams::default()
+                        },
+                    );
+                }
+                if let Some(spos) = shrine_pos_opt {
+                    let _ = b.play_spatial(
+                        None,
+                        None,
+                        SynthPreset::PortalHum,
+                        SpatialVoiceParams {
+                            position: spos + Vec3::new(0.0, 2.2, 0.0),
+                            gain_db: -12.5,
+                            max_distance_m: 44.0,
+                            looping: true,
+                            ..SpatialVoiceParams::default()
+                        },
+                    );
+                }
+            }
+        }
 
         let pawn_skeleton = SkeletonAsset::preset_biped_humanoid();
         let pawn_anim_graph = {
@@ -564,17 +713,48 @@ impl EngineRunner {
         };
         let pawn_anim_inst = AnimGraphInstance::new(pawn_anim_graph.initial_state);
         let anim_pose_pool = PoseBufferPool::with_capacity(6, &pawn_skeleton);
-        let hud_manifest = {
-            let hud_path = project_root.join("ui").join("combat.hud.ron");
-            if hud_path.is_file() {
-                std::fs::read_to_string(&hud_path)
-                    .ok()
-                    .and_then(|s| HudLayoutManifest::from_ron_str(&s).ok())
-                    .unwrap_or_default()
-            } else {
-                HudLayoutManifest::preset_combat_and_exploration_hud()
-            }
+        let hud_manifest = discover_project_hud_manifest(&project_root);
+        let landscape_mtime = file_mtime(&project_root.join("world").join("terrain").join("landscape.ron"));
+        let hud_mtime = discover_project_hud_mtime(&project_root);
+        let mut vfx_system = VfxSystem::default();
+        let mut hud_state = HudTelemetryState::default();
+        let has_combat_weapon = {
+            #[cfg(feature = "bus")]
+            let rt_ref = runtime.read();
+            #[cfg(feature = "bus")]
+            let (w_ref, t_ref, c_ref) = (&rt_ref.world, &rt_ref.terrain, &rt_ref.configs);
+            #[cfg(not(feature = "bus"))]
+            let (w_ref, t_ref, c_ref) = (&runtime.world, &runtime.terrain, &runtime.configs);
+
+            seed_world_vfx_emitters(w_ref, t_ref, c_ref, &mut vfx_system);
+            let active_pawn = first_player_controlled_entity(w_ref);
+            let dash_cd = c_ref
+                .get_f32("dash", "cooldown")
+                .unwrap_or(DEFAULT_DASH_COOLDOWN);
+            let has_weapon = c_ref.get_doc("combat").is_some()
+                || !w_ref.sparse().entities_with_tag("weapon").is_empty();
+            sync_hud_state_extended(
+                &mut hud_state,
+                w_ref,
+                c_ref,
+                active_pawn,
+                dash_cd,
+                has_weapon.then_some((12, 72)),
+            );
+            has_weapon
         };
+        let mut pawn_skin_palette = vec![GpuBoneMat3x4::IDENTITY];
+        {
+            #[cfg(feature = "bus")]
+            let rt_ref = runtime.read();
+            #[cfg(not(feature = "bus"))]
+            let rt_ref = &runtime;
+            append_wildlife_and_creature_skin_palettes(
+                &rt_ref.world,
+                0.0,
+                &mut pawn_skin_palette,
+            );
+        }
 
         Ok(Self {
             runtime,
@@ -583,9 +763,13 @@ impl EngineRunner {
             #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
             static_v2_plugins,
             #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+            shipping_dylib_plugins,
+            #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
             static_plugins,
             config_watcher,
             asset_watcher,
+            landscape_mtime,
+            hud_mtime,
             #[cfg(feature = "bus")]
             daemon: None,
             pie_manager: None,
@@ -605,12 +789,17 @@ impl EngineRunner {
             pawn_skeleton,
             pawn_anim_graph,
             pawn_anim_inst,
-            pawn_skin_palette: vec![GpuBoneMat3x4::IDENTITY],
+            pawn_skin_palette,
             anim_task_queue: PoseTaskQueue::default(),
             anim_pose_pool,
-            vfx_system: VfxSystem::default(),
+            vfx_system,
             hud_manifest,
-            hud_state: HudTelemetryState::default(),
+            hud_state,
+            has_combat_weapon,
+            crossbow_fire_cd: 0.0,
+            crossbow_reload_cd: 0.0,
+            crossbow_mag: 12,
+            crossbow_reserve: 72,
         })
     }
 
@@ -751,8 +940,14 @@ impl EngineRunner {
 
         self.pie_runtimes.clear();
         for &inst_id in &report.instances_spawned {
+            let pie_audio: Box<dyn AudioBackend> =
+                if self.config_watcher.is_some() && inst_id == primary {
+                    Box::new(KiraAudioBackend::new_or_fallback())
+                } else {
+                    Box::new(NullAudioBackend::new())
+                };
             self.audio_router
-                .register_instance(inst_id.as_cli_slug(), Box::new(NullAudioBackend::new()));
+                .register_instance(inst_id.as_cli_slug(), pie_audio);
             if let Some(pw) = wm.instance(inst_id) {
                 let mut pie_phys = forked_phys_proto.fork_for_pie();
                 if editor_body_count <= 50_000 {
@@ -824,6 +1019,10 @@ impl EngineRunner {
 
         self.pie_config = Some(cfg.clone());
         self.pie_manager = Some(wm);
+        self.crossbow_fire_cd = 0.0;
+        self.crossbow_reload_cd = 0.0;
+        self.crossbow_mag = 12;
+        self.crossbow_reserve = 72;
         Ok(report)
     }
 
@@ -845,6 +1044,10 @@ impl EngineRunner {
         }
         self.focused_pie_instance = WorldInstanceId::EditorAuthored;
         self.audio_router.set_focused_instance("default");
+        self.crossbow_fire_cd = 0.0;
+        self.crossbow_reload_cd = 0.0;
+        self.crossbow_mag = 12;
+        self.crossbow_reserve = 72;
         #[cfg(feature = "bus")]
         if let Some(ref daemon) = self.daemon {
             daemon.router().clear_pie_instances();
@@ -891,6 +1094,28 @@ impl EngineRunner {
 
         if let Some(ref cw) = self.config_watcher {
             let _ = cw.drain_reloads(&mut rt.configs);
+            let root = rt.project_root.clone();
+            let land_path = root.join("world").join("terrain").join("landscape.ron");
+            let cur_land_mt = file_mtime(&land_path);
+            if cur_land_mt.is_some() && cur_land_mt != self.landscape_mtime {
+                self.landscape_mtime = cur_land_mt;
+                let mut reloaded = TerrainWorld::load_from_project_dir(&root, &mut rt.physics);
+                let rev_bump = (cur_land_mt
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(1, |d| d.subsec_nanos() as u64 + d.as_secs()))
+                    | 1;
+                for c in reloaded.tiles().map(|(&c, _)| c).collect::<Vec<_>>() {
+                    if let Some(tile) = reloaded.get_tile_mut(c) {
+                        tile.revision = tile.revision.wrapping_add(rev_bump);
+                    }
+                }
+                rt.terrain = reloaded;
+            }
+            let cur_hud_mt = discover_project_hud_mtime(&root);
+            if cur_hud_mt.is_some() && cur_hud_mt != self.hud_mtime {
+                self.hud_mtime = cur_hud_mt;
+                self.hud_manifest = discover_project_hud_manifest(&root);
+            }
         }
         if let Some(ref aw) = self.asset_watcher {
             let _ = aw.drain_changes(&mut rt.assets);
@@ -1022,6 +1247,11 @@ impl EngineRunner {
                         self.pawn_skin_palette.push(GpuBoneMat3x4::IDENTITY);
                         self.pawn_skin_palette
                             .extend_from_slice(&pose.skin_matrices_3x4);
+                        append_wildlife_and_creature_skin_palettes(
+                            &rt.world,
+                            (rt.world.tick() as f32) * dt,
+                            &mut self.pawn_skin_palette,
+                        );
                     }
 
                     bp_events_count = 0;
@@ -1153,6 +1383,49 @@ impl EngineRunner {
             sim_world.route_controller_inputs(&[(0, sdk_inp)]);
             sim_world.step_kcc_pawns(dt, gravity);
             apply_player_input(sim_world, &rt.configs, input, dt);
+            let (aim_yaw, aim_pitch) = self.focused_aim_yaw_pitch;
+            if aim_yaw.abs() > 1e-6 || aim_pitch.abs() > 1e-6 {
+                orient_pawn_and_viewmodel_to_aim(sim_world, aim_yaw, aim_pitch);
+            }
+            if self.has_combat_weapon {
+                self.crossbow_fire_cd = (self.crossbow_fire_cd - dt).max(0.0);
+                if self.crossbow_reload_cd > 0.0 {
+                    self.crossbow_reload_cd = (self.crossbow_reload_cd - dt).max(0.0);
+                    if self.crossbow_reload_cd <= 0.0 && self.crossbow_mag == 0 && self.crossbow_reserve > 0 {
+                        let refill = self.crossbow_reserve.min(12);
+                        self.crossbow_mag = refill;
+                        self.crossbow_reserve -= refill;
+                    }
+                }
+                if input.fire_pressed
+                    && self.crossbow_fire_cd <= 0.0
+                    && self.crossbow_reload_cd <= 0.0
+                    && self.crossbow_mag > 0
+                {
+                    let fire_cd = rt
+                        .configs
+                        .get_f32("combat", "fire_cooldown_sec")
+                        .unwrap_or(0.28)
+                        .clamp(0.05, 4.0);
+                    let bolt_speed = rt
+                        .configs
+                        .get_f32("combat", "bolt_speed")
+                        .unwrap_or(62.0)
+                        .clamp(8.0, 200.0);
+                    let active_pawn = first_player_controlled_entity(sim_world);
+                    let fwd = compute_aim_forward_det(sim_world, active_pawn, aim_yaw, aim_pitch);
+                    let muzzle_pos = active_pawn
+                        .and_then(|e| sim_world.get_local_transform(e))
+                        .map(|t| t.position + Vec3::new(0.0, 1.38, 0.0) + fwd * 0.72)
+                        .unwrap_or(Vec3::new(0.0, 1.4, -0.5));
+                    spawn_crossbow_bolt_det(sim_world, muzzle_pos, fwd, bolt_speed);
+                    self.crossbow_mag -= 1;
+                    self.crossbow_fire_cd = fire_cd;
+                    if self.crossbow_mag == 0 && self.crossbow_reserve > 0 {
+                        self.crossbow_reload_cd = 0.85;
+                    }
+                }
+            }
             let pre_us = t1.elapsed().as_micros() as u64;
             systems.push(self.profiler.record_system(
                 "fixed_sim_pre",
@@ -1210,11 +1483,22 @@ impl EngineRunner {
             }
             #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
             {
-                if self.static_v2_plugins.is_empty() && self.static_plugins.is_empty() {
+                if self.static_v2_plugins.is_empty()
+                    && self.shipping_dylib_plugins.is_empty()
+                    && self.static_plugins.is_empty()
+                {
                     apply_builtin_dash(sim_world, &rt.configs, input, dt);
                 } else {
                     run_static_v2_plugins(
                         &self.static_v2_plugins,
+                        sim_world,
+                        &rt.configs,
+                        action_bits,
+                        input.move_dir.to_array(),
+                        dt,
+                    );
+                    run_shipping_dylib_plugins(
+                        &self.shipping_dylib_plugins,
                         sim_world,
                         &rt.configs,
                         action_bits,
@@ -1244,11 +1528,28 @@ impl EngineRunner {
                 2_000,
             ));
 
-            // Stage 5: FixedSimPhysics (Rapier3D step + kinematic non-body velocity integration)
+            // Stage 5: FixedSimPhysics (Rapier3D step + kinematic non-body velocity integration + bolt impacts)
             let t4 = Instant::now();
             sim_phys.step(sim_world, dt);
             keep_player_capsules_upright(sim_world);
             integrate_non_physics_velocities(sim_world, self.job_pool, dt);
+            snap_kinematic_creatures_to_terrain(sim_world, &rt.terrain, dt);
+            let bolt_impacts = if self.has_combat_weapon {
+                let bolt_dmg = rt
+                    .configs
+                    .get_f32("combat", "bolt_damage")
+                    .unwrap_or(50.0)
+                    .max(1.0);
+                step_ballistic_bolts_and_destructibles(
+                    sim_world,
+                    sim_phys,
+                    &rt.terrain,
+                    bolt_dmg,
+                    dt,
+                )
+            } else {
+                Vec::new()
+            };
             let phys_us = t4.elapsed().as_micros() as u64;
             systems.push(self.profiler.record_system(
                 "fixed_sim_physics",
@@ -1307,26 +1608,121 @@ impl EngineRunner {
                 self.pawn_skin_palette.clear();
                 self.pawn_skin_palette.push(GpuBoneMat3x4::IDENTITY);
                 self.pawn_skin_palette.extend_from_slice(&pose.skin_matrices_3x4);
+                append_wildlife_and_creature_skin_palettes(
+                    sim_world,
+                    (current_tick as f32) * dt,
+                    &mut self.pawn_skin_palette,
+                );
             }
             let active_pawn = first_player_controlled_entity(sim_world);
+            self.hud_state.hitmarker_alpha = (self.hud_state.hitmarker_alpha - dt * 3.0).max(0.0);
+            if self.hud_state.hitmarker_alpha <= 0.01 {
+                self.hud_state.hitmarker_critical = false;
+            }
+            let audio_key = if is_pie_step {
+                focused_pie.as_cli_slug()
+            } else {
+                "default".to_string()
+            };
             if input.fire_pressed {
+                let (aim_yaw, aim_pitch) = self.focused_aim_yaw_pitch;
+                let fwd = compute_aim_forward_det(sim_world, active_pawn, aim_yaw, aim_pitch);
                 let muzzle_pos = active_pawn
                     .and_then(|e| sim_world.get_local_transform(e))
-                    .map(|t| t.position + Vec3::new(0.0, 1.35, -0.5))
+                    .map(|t| t.position + Vec3::new(0.0, 1.38, 0.0) + fwd * 0.65)
                     .unwrap_or(Vec3::new(0.0, 1.4, -0.5));
                 self.vfx_system.spawn_burst(
                     &VfxEmitterSpec::from_preset(VfxPreset::WeaponMuzzleFlash),
                     muzzle_pos,
-                    Vec3::NEG_Z,
+                    fwd,
                 );
+                self.vfx_system.spawn_burst(
+                    &VfxEmitterSpec::from_preset(VfxPreset::WeaponTracerRibbon),
+                    muzzle_pos + fwd * 0.4,
+                    fwd,
+                );
+                if !self.has_combat_weapon {
+                    if let Some(hit) = sim_phys.raycast(muzzle_pos + fwd * 0.8, fwd, 120.0) {
+                        self.vfx_system.spawn_burst(
+                            &VfxEmitterSpec::from_preset(VfxPreset::WeaponImpactSparks),
+                            hit.point,
+                            hit.normal,
+                        );
+                        self.hud_state.hitmarker_alpha = 0.90;
+                    }
+                }
+                let eff_key = if self.audio_router.backend_mut(&audio_key).is_some() {
+                    audio_key.as_str()
+                } else {
+                    "default"
+                };
+                if let Some(b) = self.audio_router.backend_mut(eff_key) {
+                    let _ = b.play_spatial(
+                        None,
+                        None,
+                        SynthPreset::LaserZap,
+                        SpatialVoiceParams {
+                            position: muzzle_pos,
+                            gain_db: -4.0,
+                            pitch: 1.15,
+                            max_distance_m: 45.0,
+                            ..SpatialVoiceParams::default()
+                        },
+                    );
+                }
             }
-            self.vfx_system.step(dt, Vec3::new(0.65, 0.0, 0.25));
+            for imp in &bolt_impacts {
+                self.vfx_system.spawn_burst(
+                    &VfxEmitterSpec::from_preset(VfxPreset::WeaponImpactSparks),
+                    imp.point,
+                    imp.normal,
+                );
+                if imp.hit_actor {
+                    self.hud_state.hitmarker_alpha = 0.95;
+                    self.hud_state.hitmarker_critical |= imp.defeated;
+                    let eff_key = if self.audio_router.backend_mut(&audio_key).is_some() {
+                        audio_key.as_str()
+                    } else {
+                        "default"
+                    };
+                    if let Some(b) = self.audio_router.backend_mut(eff_key) {
+                        let _ = b.play_spatial(
+                            None,
+                            None,
+                            SynthPreset::StoneThud,
+                            SpatialVoiceParams {
+                                position: imp.point,
+                                gain_db: -3.0,
+                                pitch: if imp.defeated { 0.88 } else { 1.18 },
+                                max_distance_m: 50.0,
+                                ..SpatialVoiceParams::default()
+                            },
+                        );
+                    }
+                }
+            }
+            let atmo = read_atmosphere_params(&rt.configs);
+            self.vfx_system.step(
+                dt,
+                Vec3::new(
+                    atmo.wind_dir_xz[0] * atmo.wind_speed * 0.5,
+                    0.0,
+                    atmo.wind_dir_xz[1] * atmo.wind_speed * 0.5,
+                ),
+            );
             let dash_cd = rt
                 .configs
                 .get_f32("dash", "cooldown")
                 .unwrap_or(DEFAULT_DASH_COOLDOWN);
-            self.hud_state
-                .sync_from_world(sim_world, Some(&rt.configs), active_pawn, dash_cd);
+            sync_hud_state_extended(
+                &mut self.hud_state,
+                sim_world,
+                &rt.configs,
+                active_pawn,
+                dash_cd,
+                self.has_combat_weapon
+                    .then_some((self.crossbow_mag, self.crossbow_reserve)),
+            );
 
             #[cfg(feature = "bus")]
             if let Some(ref daemon) = self.daemon {
@@ -1392,7 +1788,10 @@ impl EngineRunner {
     #[allow(dead_code)]
     pub fn terrain_revision_signature(&self) -> u64 {
         let hash_tiles = |t: &TerrainWorld| -> u64 {
-            let mut sig = (t.tile_count() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut sig = (t.tile_count() as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((t.scatter_rules.len() as u64) << 24)
+                ^ ((t.horizon_vista_cells.len() as u64) << 40);
             for (&[cx, cz], tile) in t.tiles() {
                 let k = ((cx as i64 as u64) << 32) ^ (cz as u32 as u64);
                 sig = sig.rotate_left(13) ^ k.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ tile.revision;
@@ -1406,6 +1805,19 @@ impl EngineRunner {
         #[cfg(not(feature = "bus"))]
         {
             hash_tiles(&self.runtime.terrain)
+        }
+    }
+
+    /// Reads project atmosphere tuning (`configs/atmosphere.ron`) or default alpine/forest parameters.
+    #[allow(dead_code)]
+    pub fn atmosphere_params(&self) -> SceneAtmosphereParams {
+        #[cfg(feature = "bus")]
+        {
+            read_atmosphere_params(&self.runtime.read().configs)
+        }
+        #[cfg(not(feature = "bus"))]
+        {
+            read_atmosphere_params(&self.runtime.configs)
         }
     }
 
@@ -1457,6 +1869,12 @@ impl EngineRunner {
             dpi_scale,
             camera_view_proj,
         )
+    }
+
+    /// Returns the live runtime [`HudTelemetryState`].
+    #[inline]
+    pub fn hud_telemetry_state(&self) -> &HudTelemetryState {
+        &self.hud_state
     }
 
     /// Returns the loaded project name.
@@ -1568,6 +1986,11 @@ impl EngineRunner {
                 .static_v2_plugins
                 .iter()
                 .map(|p| p.manifest.plugin_name.clone())
+                .chain(
+                    self.shipping_dylib_plugins
+                        .iter()
+                        .map(|p| p.manifest.plugin_name.clone()),
+                )
                 .chain(self.static_plugins.iter().map(|p| p.name().to_string()))
                 .collect();
             names.sort();
@@ -1578,6 +2001,88 @@ impl EngineRunner {
         {
             Vec::new()
         }
+    }
+
+    /// Returns `true` when the loaded project's `GameModeRules::mode_id` selects a first-person camera (`*fps*`).
+    #[allow(dead_code)]
+    pub fn is_first_person_mode(&self) -> bool {
+        let check_world = |w: &World| -> bool {
+            w.game_mode_rules().is_some_and(|gm| {
+                let low = gm.mode_id.to_ascii_lowercase();
+                low.contains("fps") || low.contains("first_person")
+            })
+        };
+        #[cfg(feature = "bus")]
+        {
+            check_world(&self.runtime.read().world)
+        }
+        #[cfg(not(feature = "bus"))]
+        {
+            check_world(&self.runtime.world)
+        }
+    }
+
+    /// Returns the raw `EntityId(u64)` of the primary local possessed `Pawn` / `PlayerControlled` entity.
+    #[cfg(feature = "render")]
+    pub fn local_player_entity_raw(&self) -> Option<u64> {
+        if self.is_pie_active() {
+            if let Some(raw) = self.player_entity_raw_for_instance(self.focused_pie_instance) {
+                return Some(raw);
+            }
+        }
+        #[cfg(feature = "bus")]
+        let rt_guard = self.runtime.read();
+        #[cfg(feature = "bus")]
+        let fallback_world = &rt_guard.world;
+        #[cfg(not(feature = "bus"))]
+        let fallback_world = &self.runtime.world;
+
+        let world = self
+            .pie_manager
+            .as_ref()
+            .and_then(|wm| wm.instance(self.focused_pie_instance))
+            .unwrap_or(fallback_world);
+        first_player_controlled_entity(world).map(EntityId::raw)
+    }
+
+    /// Returns the raw `EntityId(u64)` of the player pawn in `inst_id`.
+    #[cfg(feature = "render")]
+    pub fn player_entity_raw_for_instance(&self, inst_id: WorldInstanceId) -> Option<u64> {
+        let wm = self.pie_manager.as_ref()?;
+        let world = wm.instance(inst_id)?;
+        #[cfg(feature = "net")]
+        if let Some(ref cluster) = self.pie_net_cluster {
+            if let Some(pawn_eid) = cluster.possessed_pawn_for_instance(inst_id, wm) {
+                return Some(pawn_eid.raw());
+            }
+        }
+        let target_idx = match inst_id {
+            WorldInstanceId::PieClient(idx) => Some(idx),
+            _ => None,
+        };
+        let mut fallback: Option<EntityId> = None;
+        for eid in world.entities_with_component(COMP_ID_PAWN) {
+            if let Some(pawn) = world.get_pawn(eid) {
+                if !pawn.controller.is_invalid() {
+                    if let Some(want_idx) = target_idx {
+                        if world
+                            .get_player_controller(pawn.controller)
+                            .is_some_and(|pc| pc.player_index == want_idx)
+                        {
+                            return Some(eid.raw());
+                        }
+                    } else {
+                        return Some(eid.raw());
+                    }
+                }
+            }
+            if fallback.is_none() {
+                fallback = Some(eid);
+            }
+        }
+        fallback
+            .or_else(|| first_player_controlled_entity(world))
+            .map(EntityId::raw)
     }
 
     /// Returns `(remaining_cd, configured_cooldown)` for the primary `PlayerControlled` entity,
@@ -1810,9 +2315,10 @@ impl EngineRunner {
             .and_then(|wm| wm.instance(inst_id))
             .unwrap_or(&rt.world);
 
-        build_render_frame_from_world(
+        build_render_frame_from_world_with_configs(
             world_ref,
             &mut rt.assets,
+            Some(&rt.configs),
             camera,
             false,
             Vec::new(),
@@ -1855,14 +2361,115 @@ impl EngineRunner {
             &rt.world
         };
 
-        build_render_frame_from_world(
+        build_render_frame_from_world_with_configs(
             world_ref,
             &mut rt.assets,
+            Some(&rt.configs),
             camera,
             show_wireframes,
             volumes,
             highlight_fn,
         )
+    }
+
+    /// Borrows the live `AssetRegistry` mutably inside a closure for GPU texture/terrain cooking.
+    #[cfg(feature = "render")]
+    pub fn with_assets_mut<R>(&mut self, f: impl FnOnce(&mut AssetRegistry) -> R) -> R {
+        #[cfg(feature = "bus")]
+        {
+            let mut rt = self.runtime.write();
+            f(&mut rt.assets)
+        }
+        #[cfg(not(feature = "bus"))]
+        {
+            f(&mut self.runtime.assets)
+        }
+    }
+
+    /// Renders multi-pass vision captures (`rgb` via full Phase 3 `ClusteredPhase3Engine` + `depth`/`semantic_id`/`navmesh`).
+    #[cfg(feature = "render")]
+    pub fn capture_phase3_vision_passes(
+        &mut self,
+        req: &VisionCaptureRequest,
+        camera_spec: Option<&str>,
+        volume_key: Option<&str>,
+        include_hud: bool,
+        out_dir: &Path,
+    ) -> Result<VisionCaptureResult, AppError> {
+        #[cfg(feature = "bus")]
+        let mut rt_guard = self.runtime.write();
+        #[cfg(feature = "bus")]
+        let rt = &mut *rt_guard;
+        #[cfg(not(feature = "bus"))]
+        let rt = &mut self.runtime;
+
+        let camera = if let Some(spec) = camera_spec.filter(|s| !s.trim().is_empty()) {
+            parse_capture_camera_spec(spec).unwrap_or_default()
+        } else {
+            #[cfg(feature = "bus")]
+            {
+                if let Some(vk) = volume_key.filter(|s| !s.trim().is_empty()) {
+                    let alt_key = format!("vol/{vk}");
+                    if let Some(vol) = rt.volumes.get(vk).or_else(|| rt.volumes.get(&alt_key)) {
+                        let (mn, mx) = vol.shape.aabb();
+                        let center = (mn + mx) * 0.5;
+                        let ext = (mx - mn).max(Vec3::splat(2.0));
+                        CameraUniformData {
+                            position: center
+                                + Vec3::new(0.0, ext.y.max(4.0) * 1.1, ext.length().max(8.0) * 1.1),
+                            target: center,
+                            up: Vec3::Y,
+                            ..CameraUniformData::default()
+                        }
+                    } else {
+                        CameraUniformData::default()
+                    }
+                } else {
+                    CameraUniformData::default()
+                }
+            }
+            #[cfg(not(feature = "bus"))]
+            {
+                let _ = volume_key;
+                CameraUniformData::default()
+            }
+        };
+
+        #[cfg(feature = "bus")]
+        let vol_boxes: Vec<VolumeOverlayBox> = rt
+            .volumes
+            .values()
+            .map(|v| {
+                let (mn, mx) = v.shape.aabb();
+                VolumeOverlayBox {
+                    volume_id: v.id.clone(),
+                    center: (mn + mx) * 0.5,
+                    half_extents: (mx - mn) * 0.5,
+                    color: [0.25, 0.80, 1.0, 0.85],
+                    selected: false,
+                }
+            })
+            .collect();
+        #[cfg(not(feature = "bus"))]
+        let vol_boxes: Vec<VolumeOverlayBox> = Vec::new();
+
+        let want_wire = req.passes.contains(&VisionPassKind::NavmeshWireframe);
+        let hud_opt = include_hud.then_some((&self.hud_manifest, &self.hud_state));
+        capture_phase3_vision_passes_from_parts(
+            req,
+            &rt.world,
+            &mut rt.terrain,
+            &mut rt.assets,
+            &rt.configs,
+            hud_opt,
+            Some(self.vfx_system.gpu_particles()),
+            Some(&self.pawn_skin_palette),
+            camera,
+            want_wire,
+            vol_boxes,
+            out_dir,
+        )
+        .map_err(|e| AppError::Message(e.to_string()))
     }
 
     /// Borrows the live `AssetRegistry` inside a closure for rendering.
@@ -1929,7 +2536,7 @@ impl EngineRunner {
 
             #[cfg(feature = "render")]
             "capture" => {
-                use sag_render::{RenderBackend, VisionCaptureRequest, VisionPassKind};
+                use sag_render::{VisionCaptureRequest, VisionPassKind};
                 let width = params
                     .get("width")
                     .and_then(|v| v.as_u64())
@@ -2044,21 +2651,46 @@ impl EngineRunner {
                     .collect();
 
                 let want_wire = req.passes.contains(&VisionPassKind::NavmeshWireframe);
-                let frame = build_render_frame_from_world(
-                    &runtime.world,
-                    &mut runtime.assets,
-                    camera,
-                    want_wire,
-                    vol_boxes,
-                    |_| sag_render::HIGHLIGHT_NONE,
-                );
+                let include_hud = params
+                    .get("hud")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let hud_manifest_tmp;
+                let mut hud_state_tmp = HudTelemetryState::default();
+                let hud_opt = if include_hud {
+                    hud_manifest_tmp = discover_project_hud_manifest(&runtime.project_root);
+                    let active_pawn = first_player_controlled_entity(&runtime.world);
+                    let has_weapon = runtime.configs.get_doc("combat").is_some();
+                    sync_hud_state_extended(
+                        &mut hud_state_tmp,
+                        &runtime.world,
+                        &runtime.configs,
+                        active_pawn,
+                        DEFAULT_DASH_COOLDOWN,
+                        has_weapon.then_some((12, 72)),
+                    );
+                    Some((&hud_manifest_tmp, &hud_state_tmp))
+                } else {
+                    None
+                };
                 let use_shm = params
                     .get("shm")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                match sag_render::with_cached_headless_renderer(req.width, req.height, |r| {
-                    r.capture_vision_passes(&req, &frame, &runtime.assets, &out_dir)
-                }) {
+                match capture_phase3_vision_passes_from_parts(
+                    &req,
+                    &runtime.world,
+                    &mut runtime.terrain,
+                    &mut runtime.assets,
+                    &runtime.configs,
+                    hud_opt,
+                    None,
+                    None,
+                    camera,
+                    want_wire,
+                    vol_boxes,
+                    &out_dir,
+                ) {
                     Ok(res) => {
                         let mut val = serde_json::to_value(&res).unwrap_or_default();
                         if use_shm {
@@ -3025,6 +3657,178 @@ fn run_static_v2_plugins(
     }
 }
 
+/// Loads a pre-compiled standalone shipping `cdylib` (`<project>/plugins/<stem>.dll`) when
+/// `sag-app` is built in stripped `shipping-static` / `shipping-mp` mode.
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn load_shipping_dylib_plugin(
+    project_root: &Path,
+    plugin_name: &str,
+    world: &mut World,
+) -> Option<ShippingDylibPluginEntry> {
+    let ext = if cfg!(target_os = "windows") {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let lib_stem = plugin_name.replace('-', "_");
+    let file_name = format!("{lib_stem}.{ext}");
+    let mut candidates = vec![project_root.join("plugins").join(&file_name)];
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("plugins").join(&file_name));
+        }
+    }
+    let dylib_path = candidates.into_iter().find(|p| p.is_file())?;
+
+    // SAFETY: Loading packaged Tier-2 `cdylib` built against `sag_sdk::SAG_ABI_VERSION`.
+    let lib = unsafe { libloading::Library::new(&dylib_path).ok()? };
+    let vtable = unsafe {
+        let sym: libloading::Symbol<'_, unsafe extern "C" fn() -> sag_sdk::SagDylibVtable> =
+            lib.get(b"sag_dylib_entry_v2\0").ok()?;
+        sym()
+    };
+    if vtable.abi_version != sag_sdk::SAG_ABI_VERSION {
+        return None;
+    }
+    let mut json_len = 0usize;
+    let json_ptr = (vtable.manifest_json_fn)(&mut json_len as *mut usize);
+    if json_ptr.is_null() || json_len == 0 {
+        return None;
+    }
+    let manifest_bytes = unsafe { std::slice::from_raw_parts(json_ptr, json_len) };
+    let manifest: PluginManifestDto = serde_json::from_slice(manifest_bytes).ok()?;
+    sync_static_manifest_into_world(world, &manifest);
+    Some(ShippingDylibPluginEntry {
+        manifest,
+        vtable,
+        _library: lib,
+    })
+}
+
+/// Executes packaged shipping `cdylib` (`SagDylibVtable`) systems directly over `ChunkPage` columns.
+#[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
+fn run_shipping_dylib_plugins(
+    plugins: &[ShippingDylibPluginEntry],
+    world: &mut World,
+    configs: &ConfigStore,
+    action_bits: u32,
+    move_dir: [f32; 3],
+    dt: f32,
+) {
+    if plugins.is_empty() {
+        return;
+    }
+    for entry in plugins {
+        sync_static_manifest_into_world(world, &entry.manifest);
+        let (cfg_entries, cfg_payload) =
+            build_static_config_slab(configs, &entry.manifest.configs);
+        let tick = world.tick();
+        let mut deferred_cmds = Vec::new();
+
+        for (sys_idx, sys) in entry.manifest.systems.iter().enumerate() {
+            inject_static_pawn_input(world, &sys.reads, action_bits, move_dir);
+
+            let mut sys_cols: Vec<(ComponentId, bool)> = Vec::new();
+            for r in &sys.reads {
+                if let Some(cid) = resolve_static_component_id(world, r) {
+                    sys_cols.push((cid, false));
+                }
+            }
+            for w in &sys.writes {
+                if let Some(cid) = resolve_static_component_id(world, w) {
+                    sys_cols.push((cid, true));
+                }
+            }
+            let excluded: Vec<ComponentId> = sys
+                .without
+                .iter()
+                .filter_map(|n| resolve_static_component_id(world, n))
+                .collect();
+            let required: Vec<ComponentId> = sys_cols.iter().map(|&(c, _)| c).collect();
+
+            for arch in world.archetypes_mut() {
+                if !arch.has_all_components(&required) || arch.has_any_component(&excluded) {
+                    continue;
+                }
+                let col_layouts: Vec<_> = sys_cols
+                    .iter()
+                    .map(|&(cid, writable)| (*arch.column_layout_by_id(cid).unwrap(), writable))
+                    .collect();
+                let any_writable = col_layouts.iter().any(|&(_, w)| w);
+
+                for chunk in arch.chunks_mut() {
+                    let row_count = chunk.len as usize;
+                    if row_count == 0 {
+                        continue;
+                    }
+                    let page_base_ptr: *mut u8 = if any_writable {
+                        chunk.page.make_mut_bytes().as_mut_ptr()
+                    } else {
+                        chunk.page.as_bytes().as_ptr() as *mut u8
+                    };
+
+                    let mut borrows: Vec<RawColBorrow> = col_layouts
+                        .iter()
+                        .map(|&(layout, writable)| RawColBorrow {
+                            ptr: unsafe { page_base_ptr.add(layout.byte_offset) },
+                            elem_size: layout.elem_size,
+                            byte_cap: row_count * layout.elem_size,
+                            writable,
+                            written: false,
+                        })
+                        .collect();
+
+                    let mut cmds = vec![RawPluginCommand::default(); 64];
+                    let n_cmds = unsafe {
+                        (entry.vtable.exec_system_fn)(
+                            sys_idx,
+                            row_count,
+                            dt,
+                            tick,
+                            0x5A61_77A2_u64,
+                            cfg_entries.as_ptr(),
+                            cfg_entries.len(),
+                            cfg_payload.as_ptr(),
+                            cfg_payload.len(),
+                            borrows.as_mut_ptr(),
+                            borrows.len(),
+                            cmds.as_mut_ptr(),
+                            cmds.len(),
+                        )
+                    };
+                    for ((layout, _), borrow) in col_layouts.iter().zip(borrows.iter()) {
+                        if borrow.written {
+                            chunk.mark_column_written(layout, tick);
+                        }
+                    }
+                    if n_cmds < cmds.len() {
+                        cmds.truncate(n_cmds);
+                        deferred_cmds.extend(cmds);
+                    }
+                }
+            }
+        }
+
+        for cmd in deferred_cmds {
+            match cmd.kind {
+                RawPluginCommand::KIND_DESPAWN => {
+                    world.despawn(EntityId(cmd.entity_raw));
+                }
+                RawPluginCommand::KIND_SPAWN_AT => {
+                    let e = world.spawn();
+                    let _ = world.set_local_transform(
+                        e,
+                        LocalTransform::from_position(Vec3::from_array(cmd.vec_xyz)),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Executes statically linked legacy `SagBatchPlugin`s directly with zero `wasmtime` dependency.
 #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
 fn run_static_plugins(
@@ -3151,8 +3955,8 @@ fn locate_prebuilt_wasm(project_root: &Path, plugin_name: &str) -> Option<PathBu
 }
 
 /// Parses `"x,y,z->tx,ty,tz"` (or `"x,y,z:tx,ty,tz"` / `"x,y,z,tx,ty,tz"`) into a [`CameraUniformData`].
-#[cfg(all(feature = "bus", feature = "render"))]
-fn parse_capture_camera_spec(spec: &str) -> Option<CameraUniformData> {
+#[cfg(feature = "render")]
+pub fn parse_capture_camera_spec(spec: &str) -> Option<CameraUniformData> {
     let parse_vec3 = |s: &str| -> Option<Vec3> {
         let mut parts = s.split(',').map(|x| x.trim().parse::<f32>().ok());
         let x = parts.next()??;
@@ -3187,6 +3991,623 @@ fn parse_capture_camera_spec(spec: &str) -> Option<CameraUniformData> {
     })
 }
 
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn discover_project_hud_mtime(project_root: &Path) -> Option<std::time::SystemTime> {
+    let ui_dir = project_root.join("ui");
+    for preferred in ["fps_hud.hud.ron", "explorer_hud.hud.ron", "combat.hud.ron"] {
+        let p = ui_dir.join(preferred);
+        if let Some(mt) = file_mtime(&p) {
+            return Some(mt);
+        }
+    }
+    None
+}
+
+fn find_shrine_audio_pos(world: &World) -> Option<Vec3> {
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_SEMANTIC_META)
+            || !arch.has_component(COMP_ID_LOCAL_TRANSFORM)
+        {
+            continue;
+        }
+        let Some(col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+            continue;
+        };
+        for chunk in arch.chunks() {
+            let Some(sems) = chunk.semantic.as_ref() else {
+                continue;
+            };
+            let lts = chunk.column_slice::<LocalTransform>(col_lt);
+            for (i, meta) in sems.iter().enumerate() {
+                let low = format!("{} {}", meta.name, meta.slot_id).to_ascii_lowercase();
+                if low.contains("shrine") || low.contains("waystone") {
+                    return Some(lts[i].position);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compute_aim_forward_det(
+    world: &World,
+    active_pawn: Option<EntityId>,
+    aim_yaw: f32,
+    aim_pitch: f32,
+) -> Vec3 {
+    if aim_yaw.abs() > 1e-6 || aim_pitch.abs() > 1e-6 {
+        let cp = sag_kernel::math::cos_f32(aim_pitch);
+        let dir = Vec3::new(
+            -sag_kernel::math::sin_f32(aim_yaw) * cp,
+            sag_kernel::math::sin_f32(aim_pitch),
+            -sag_kernel::math::cos_f32(aim_yaw) * cp,
+        );
+        if let Some(n) = normalize_vec3_det(dir) {
+            return n;
+        }
+    }
+    if let Some(eid) = active_pawn {
+        if let Some(lt) = world.get_local_transform(eid) {
+            let fwd = lt.rotation * Vec3::NEG_Z;
+            if let Some(n) = normalize_vec3_det(fwd) {
+                return n;
+            }
+        }
+    }
+    Vec3::NEG_Z
+}
+
+fn orient_pawn_and_viewmodel_to_aim(world: &mut World, aim_yaw: f32, aim_pitch: f32) {
+    if let Some(pawn_eid) = first_player_controlled_entity(world) {
+        if let Some(lt) = world.get_local_transform_mut(pawn_eid) {
+            lt.rotation = Quat::from_array(sag_kernel::math::quat_normalize_det(
+                Quat::from_rotation_y(aim_yaw).to_array(),
+            ));
+        }
+    }
+    let mut vm_ids = world.sparse().entities_with_tag("viewmodel");
+    vm_ids.sort_unstable();
+    for vm_eid in vm_ids {
+        if let Some(lt) = world.get_local_transform_mut(vm_eid) {
+            lt.rotation = Quat::from_array(sag_kernel::math::quat_normalize_det(
+                Quat::from_rotation_x(aim_pitch).to_array(),
+            ));
+        }
+    }
+}
+
+struct BoltImpactEvent {
+    point: Vec3,
+    normal: Vec3,
+    hit_actor: bool,
+    defeated: bool,
+}
+
+fn spawn_crossbow_bolt_det(world: &mut World, origin: Vec3, fwd: Vec3, bolt_speed: f32) {
+    let bolt_eid = world.spawn();
+    let rot = Quat::from_array(sag_kernel::math::quat_normalize_det(
+        Quat::from_rotation_arc(Vec3::NEG_Z, fwd).to_array(),
+    ));
+    let _ = world.set_local_transform(
+        bolt_eid,
+        LocalTransform {
+            position: origin,
+            rotation: rot,
+            scale: Vec3::new(0.24, 0.24, 0.90),
+        },
+    );
+    let _ = world.set_velocity(
+        bolt_eid,
+        Velocity {
+            linear: fwd * bolt_speed,
+            angular: Vec3::ZERO,
+        },
+    );
+    let _ = world.set_health(
+        bolt_eid,
+        sag_world::Health {
+            current: 1.5,
+            max: 5.0,
+        },
+    );
+    let _ = world.set_semantic_meta(
+        bolt_eid,
+        sag_world::SemanticMeta {
+            name: "CrossbowBolt".into(),
+            role: "projectile".into(),
+            slot_id: "slot://weapon/repeating_crossbow".into(),
+            volume_id: None,
+            blueprint_id: None,
+            config_refs: Vec::new(),
+        },
+    );
+    let _ = world.add_tag(bolt_eid, "projectile");
+}
+
+fn closest_point_on_segment_sq(a: Vec3, b: Vec3, p: Vec3) -> (Vec3, f32) {
+    let ab = b - a;
+    let ab_len2 = ab.length_squared();
+    if ab_len2 <= 1e-8 {
+        return (a, (p - a).length_squared());
+    }
+    let t = ((p - a).dot(ab) / ab_len2).clamp(0.0, 1.0);
+    let q = a + ab * t;
+    (q, (p - q).length_squared())
+}
+
+fn step_ballistic_bolts_and_destructibles(
+    world: &mut World,
+    physics: &mut PhysicsWorld,
+    terrain: &TerrainWorld,
+    bolt_damage: f32,
+    dt: f32,
+) -> Vec<BoltImpactEvent> {
+    let mut bolt_ids = world.sparse().entities_with_tag("projectile");
+    if bolt_ids.is_empty() {
+        return Vec::new();
+    }
+    bolt_ids.sort_unstable();
+
+    // Collect damageable non-player combat targets (`Sentinel` enemies & `destructible` RuneTargets)
+    let mut target_ids: Vec<EntityId> = world
+        .sparse()
+        .entities_with_tag("destructible")
+        .into_iter()
+        .chain(world.sparse().entities_with_tag("enemy"))
+        .collect();
+    target_ids.sort_unstable();
+    target_ids.dedup();
+
+    let mut impacts = Vec::new();
+    let mut need_phys_rebuild = false;
+
+    for bolt_eid in bolt_ids {
+        if !world.is_alive(bolt_eid) {
+            continue;
+        }
+        let ttl = world.get_health(bolt_eid).map_or(0.0, |h| h.current);
+        if ttl <= 0.0 {
+            world.despawn(bolt_eid);
+            continue;
+        }
+        let Some(cur_pos) = world.get_local_transform(bolt_eid).map(|t| t.position) else {
+            world.despawn(bolt_eid);
+            continue;
+        };
+        let vel = world
+            .get_velocity(bolt_eid)
+            .map_or(Vec3::NEG_Z * 60.0, |v| v.linear);
+        let prev_pos = cur_pos - vel * dt.max(1.0 / 120.0);
+
+        let mut hit_target: Option<(EntityId, Vec3, f32)> = None;
+        for &tid in &target_ids {
+            if !world.is_alive(tid) {
+                continue;
+            }
+            let Some(t_pos) = world.get_local_transform(tid).map(|t| t.position) else {
+                continue;
+            };
+            let hit_center = t_pos + Vec3::new(0.0, 1.05, 0.0);
+            let (closest, d2) = closest_point_on_segment_sq(prev_pos, cur_pos, hit_center);
+            if d2 <= 0.88 * 0.88 {
+                let travel_d2 = (closest - prev_pos).length_squared();
+                if hit_target.is_none_or(|(_, _, best_t)| travel_d2 < best_t) {
+                    hit_target = Some((tid, closest, travel_d2));
+                }
+            }
+        }
+
+        if let Some((tid, hit_pt, _)) = hit_target {
+            let mut defeated = false;
+            if let Some(hp) = world.get_health_mut(tid) {
+                hp.current = (hp.current - bolt_damage).max(0.0);
+                defeated = hp.current <= 0.0;
+            }
+            let nrm = normalize_vec3_det(-vel).unwrap_or(Vec3::Z);
+            impacts.push(BoltImpactEvent {
+                point: hit_pt,
+                normal: nrm,
+                hit_actor: true,
+                defeated,
+            });
+            world.despawn(bolt_eid);
+            if defeated {
+                let had_body = world.get_physics_body(tid).is_some();
+                world.despawn(tid);
+                need_phys_rebuild |= had_body;
+            }
+            continue;
+        }
+
+        if terrain.tile_count() > 0 {
+            if let Some((ground_h, ground_n)) = terrain.sample_height_and_normal(cur_pos.x, cur_pos.z)
+            {
+                if cur_pos.y <= ground_h + 0.05 {
+                    impacts.push(BoltImpactEvent {
+                        point: Vec3::new(cur_pos.x, ground_h + 0.05, cur_pos.z),
+                        normal: ground_n,
+                        hit_actor: false,
+                        defeated: false,
+                    });
+                    world.despawn(bolt_eid);
+                    continue;
+                }
+            }
+        }
+    }
+
+    if need_phys_rebuild {
+        physics.rebuild_from_world(world);
+    }
+    impacts
+}
+
+/// Keeps non-physics terrestrial wildlife & sentinels grounded on sculpted `TerrainWorld` heightfields
+/// and smoothly aligns wildlife/avian headings along their deterministic velocity vectors!
+fn snap_kinematic_creatures_to_terrain(world: &mut World, terrain: &TerrainWorld, dt: f32) {
+    let has_terrain = terrain.tile_count() > 0;
+    let tick = world.tick();
+    let blend = (dt * 6.0).clamp(0.0, 1.0);
+
+    for arch in world.archetypes_mut() {
+        if !arch.has_component(COMP_ID_SEMANTIC_META)
+            || !arch.has_component(COMP_ID_LOCAL_TRANSFORM)
+            || !arch.has_component(COMP_ID_VELOCITY)
+            || arch.has_component(COMP_ID_PHYSICS_BODY)
+        {
+            continue;
+        }
+        let Some(&col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+            continue;
+        };
+        let Some(&col_vel) = arch.column_layout(COMP_BIT_VELOCITY) else {
+            continue;
+        };
+        for chunk in arch.chunks_mut() {
+            if chunk.is_empty() || chunk.semantic.is_none() {
+                continue;
+            }
+            let roles_and_avian: Vec<(bool, bool)> = chunk
+                .semantic
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    let r = m.role.as_str();
+                    let is_creature = r.eq_ignore_ascii_case("wildlife")
+                        || r.eq_ignore_ascii_case("enemy");
+                    let low = format!("{} {}", m.name, m.slot_id).to_ascii_lowercase();
+                    let is_avian =
+                        low.contains("hawk") || low.contains("raven") || low.contains("bird");
+                    (is_creature, is_avian)
+                })
+                .collect();
+            if !roles_and_avian.iter().any(|&(c, _)| c) {
+                continue;
+            }
+            let vels: Vec<Vec3> = chunk
+                .column_slice::<Velocity>(&col_vel)
+                .iter()
+                .map(|v| v.linear)
+                .collect();
+            let lts = chunk.column_slice_mut::<LocalTransform>(&col_lt, tick);
+            for (i, &(is_creature, is_avian)) in roles_and_avian.iter().enumerate() {
+                if !is_creature {
+                    continue;
+                }
+                let v = vels[i];
+                if has_terrain && !is_avian {
+                    if let Some((gh, _)) =
+                        terrain.sample_height_and_normal(lts[i].position.x, lts[i].position.z)
+                    {
+                        lts[i].position.y = gh;
+                    }
+                }
+                let horiz_sq = v.x * v.x + v.z * v.z;
+                if horiz_sq > 0.09 {
+                    let yaw = sag_kernel::math::atan2_f32(-v.x, -v.z);
+                    let target_rot = if is_avian {
+                        Quat::from_rotation_y(yaw) * Quat::from_rotation_z(0.24)
+                    } else {
+                        Quat::from_rotation_y(yaw)
+                    };
+                    let mut q1 = target_rot;
+                    if lts[i].rotation.dot(q1) < 0.0 {
+                        q1 = -q1;
+                    }
+                    let slerped = lts[i].rotation.lerp(q1, blend);
+                    lts[i].rotation = Quat::from_array(sag_kernel::math::quat_normalize_det(
+                        slerped.to_array(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn discover_project_hud_manifest(project_root: &Path) -> HudLayoutManifest {
+    let ui_dir = project_root.join("ui");
+    for preferred in ["fps_hud.hud.ron", "explorer_hud.hud.ron", "combat.hud.ron"] {
+        let p = ui_dir.join(preferred);
+        if p.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                if let Ok(m) = HudLayoutManifest::from_ron_str(&s) {
+                    return m;
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&ui_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".hud.ron"))
+            })
+            .collect();
+        files.sort();
+        for p in files {
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                if let Ok(m) = HudLayoutManifest::from_ron_str(&s) {
+                    return m;
+                }
+            }
+        }
+    }
+    HudLayoutManifest::preset_combat_and_exploration_hud()
+}
+
+fn sync_hud_state_extended(
+    hud_state: &mut HudTelemetryState,
+    world: &World,
+    configs: &ConfigStore,
+    active_pawn: Option<EntityId>,
+    dash_cd: f32,
+    crossbow_ammo_opt: Option<(u32, u32)>,
+) {
+    hud_state.sync_from_world(world, Some(configs), active_pawn, dash_cd);
+    if let Some(pawn_eid) = active_pawn {
+        if let Some(lt) = world.get_local_transform(pawn_eid) {
+            let [yaw_deg, _, _] = sag_kernel::math::quat_to_euler_yxz_deg(lt.rotation.to_array());
+            hud_state.camera_yaw_deg = yaw_deg;
+        }
+    }
+    if let Some(hud_doc) = configs.get_doc("hud") {
+        if let Some(f) = hud_doc.fields.get("objective") {
+            if let sag_config::ConfigValue::String(ref s) = f.value {
+                hud_state
+                    .text_bindings
+                    .insert("@controller.objective".into(), s.clone());
+            }
+        }
+        if let Some(f) = hud_doc.fields.get("ammo_text") {
+            if let sag_config::ConfigValue::String(ref s) = f.value {
+                hud_state
+                    .text_bindings
+                    .insert("@pawn.ammo_text".into(), s.clone());
+            }
+        }
+    }
+    if let Some((mag, reserve)) = crossbow_ammo_opt {
+        hud_state
+            .text_bindings
+            .insert("@pawn.ammo_text".into(), format!("{mag} / {reserve} BOLTS"));
+        hud_state
+            .float_bindings
+            .insert("@pawn.ammo_ratio".into(), (mag as f32 / 12.0).clamp(0.0, 1.0));
+        let sentinels_alive = world
+            .sparse()
+            .entities_with_tag("enemy")
+            .into_iter()
+            .filter(|&e| world.is_alive(e))
+            .count();
+        let targets_alive = world
+            .sparse()
+            .entities_with_tag("destructible")
+            .into_iter()
+            .filter(|&e| world.is_alive(e))
+            .count();
+        if sentinels_alive == 0 && targets_alive == 0 && world.tick() > 0 {
+            hud_state.text_bindings.insert(
+                "@controller.objective".into(),
+                "KOVIR GATEHOUSE SECURED  -  ALL TARGETS CLEARED".into(),
+            );
+        } else if (sentinels_alive < 3 || targets_alive < 2) && world.tick() > 0 {
+            hud_state.text_bindings.insert(
+                "@controller.objective".into(),
+                format!("SENTINELS: {sentinels_alive}   RUNE TARGETS: {targets_alive}"),
+            );
+        }
+    }
+}
+
+fn seed_world_vfx_emitters(
+    world: &World,
+    terrain: &TerrainWorld,
+    configs: &ConfigStore,
+    vfx_system: &mut VfxSystem,
+) {
+    let mut torch_count = 0usize;
+    let mut shrine_count = 0usize;
+
+    for arch in world.archetypes() {
+        if !arch.has_component(COMP_ID_SEMANTIC_META)
+            || !arch.has_component(COMP_ID_LOCAL_TRANSFORM)
+        {
+            continue;
+        }
+        let Some(col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
+            continue;
+        };
+        for chunk in arch.chunks() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let Some(sems) = chunk.semantic.as_ref() else {
+                continue;
+            };
+            let lts = chunk.column_slice::<LocalTransform>(col_lt);
+            for (i, meta) in sems.iter().enumerate() {
+                let pos = lts[i].position;
+                let key_low = format!("{} {} {}", meta.name, meta.role, meta.slot_id)
+                    .to_ascii_lowercase();
+                if (key_low.contains("torch")
+                    || key_low.contains("brazier")
+                    || key_low.contains("campfire"))
+                    && torch_count < 24
+                {
+                    vfx_system.add_emitter(
+                        VfxEmitterSpec::from_preset(VfxPreset::EmbersAndTorches),
+                        pos + Vec3::new(0.0, 1.35, 0.0),
+                    );
+                    torch_count += 1;
+                } else if (key_low.contains("shrine") || key_low.contains("waystone"))
+                    && shrine_count < 8
+                {
+                    vfx_system.add_emitter(
+                        VfxEmitterSpec::from_preset(VfxPreset::Fireflies),
+                        pos + Vec3::new(0.0, 1.8, 0.0),
+                    );
+                    vfx_system.add_emitter(
+                        VfxEmitterSpec::from_preset(VfxPreset::MorningMist),
+                        pos + Vec3::new(0.0, 0.8, 0.0),
+                    );
+                    shrine_count += 1;
+                }
+            }
+        }
+    }
+
+    let spores_enabled = configs
+        .get_bool("atmosphere", "spores_enabled")
+        .unwrap_or(terrain.scatter_rules.len() >= 3);
+    if spores_enabled {
+        for &[gx, gz] in &[[-18.0f32, -16.0f32], [18.0, -14.0], [0.0, 18.0], [0.0, -34.0]] {
+            let base_y = terrain
+                .sample_height_and_normal(gx, gz)
+                .map_or(0.0, |(h, _)| h);
+            vfx_system.add_emitter(
+                VfxEmitterSpec::from_preset(VfxPreset::ForestSporesPollen),
+                Vec3::new(gx, base_y + 2.8, gz),
+            );
+            vfx_system.add_emitter(
+                VfxEmitterSpec::from_preset(VfxPreset::Fireflies),
+                Vec3::new(gx * 0.7, base_y + 1.9, gz * 0.7),
+            );
+        }
+    }
+
+    // Pre-warm ambient particles so frame-0 viewport & headless captures show living embers/spores/fireflies!
+    if torch_count > 0 || shrine_count > 0 || spores_enabled {
+        let atmo = read_atmosphere_params(configs);
+        let wind = Vec3::new(
+            atmo.wind_dir_xz[0] * atmo.wind_speed * 0.5,
+            0.0,
+            atmo.wind_dir_xz[1] * atmo.wind_speed * 0.5,
+        );
+        for _ in 0..24 {
+            vfx_system.step(0.05, wind);
+        }
+    }
+}
+
+/// Evaluates deterministic procedural `sag-anim` (`QuadrupedWildlife` + 2-Bone Foot/Look-At IK
+/// and `AvianBird` wing-beat/bank) matrices at non-overlapping slots `19` and `20`.
+fn append_wildlife_and_creature_skin_palettes(
+    world: &World,
+    time_sec: f32,
+    palette: &mut Vec<GpuBoneMat3x4>,
+) {
+    // `SkeletonAsset::preset_biped_humanoid()` occupies 18 bones (`slots 1..=18` after `slot 0 = IDENTITY`,
+    // total len = 19). Pad cleanly to 19 so quadruped (`slot 19`) and avian (`slot 20`) never collide
+    // with `foot_l` / `foot_r` on tick 1+!
+    while palette.len() < 19 {
+        palette.push(GpuBoneMat3x4::IDENTITY);
+    }
+    palette.truncate(19);
+
+    let quad_skel = SkeletonAsset::preset_quadruped_wildlife();
+    let mut quad_buf = sag_anim::PoseBuffer::from_skeleton(&quad_skel);
+    let phase_01 = (time_sec * 0.85).rem_euclid(1.0);
+    sag_anim::synthesize_procedural_pose(
+        &quad_skel,
+        ProceduralGaitKind::QuadrupedWildlife,
+        phase_01,
+        0.55,
+        0.0,
+        time_sec * 2.2,
+        1.0 / 60.0,
+        &mut quad_buf,
+    );
+    // Exercise sloped-ground 2-Bone Foot IK (`front_upper_l -> front_lower_l -> front_foot_l`) & Head Look-At IK!
+    sag_anim::solve_two_bone_ik_in_place(
+        &quad_skel,
+        &mut quad_buf,
+        6,
+        7,
+        8,
+        Vec3::new(-0.16, 0.02, -0.44),
+        Vec3::NEG_Z,
+        0.5,
+    );
+    sag_anim::solve_look_at_ik_in_place(
+        &quad_skel,
+        &mut quad_buf,
+        5,
+        Vec3::new(0.0, 1.45, -2.5),
+        0.65,
+        0.6,
+    );
+    let pelvis_trs = quad_buf.locals.get(1).copied().unwrap_or_default();
+    let quad_bob = (pelvis_trs.translation.y - 0.95).clamp(-0.08, 0.08);
+    let quad_mat = glam::Mat4::from_rotation_translation(
+        pelvis_trs.rotation,
+        Vec3::new(0.0, quad_bob, 0.0),
+    );
+
+    let bird_skel = SkeletonAsset::preset_avian_bird();
+    let mut bird_buf = sag_anim::PoseBuffer::from_skeleton(&bird_skel);
+    sag_anim::synthesize_procedural_pose(
+        &bird_skel,
+        ProceduralGaitKind::AvianBird,
+        (time_sec * 0.65).rem_euclid(1.0),
+        0.45,
+        sag_kernel::math::cos_f32(time_sec * 0.9) * 0.5,
+        time_sec * 3.0,
+        1.0 / 60.0,
+        &mut bird_buf,
+    );
+    let body_trs = bird_buf.locals.get(1).copied().unwrap_or_default();
+    let hawk_mat = glam::Mat4::from_rotation_translation(
+        body_trs.rotation,
+        Vec3::new(0.0, body_trs.translation.y * 2.5, 0.0),
+    );
+    let _ = world;
+    palette.push(GpuBoneMat3x4::from_mat4(quad_mat)); // slot 19
+    palette.push(GpuBoneMat3x4::from_mat4(hawk_mat)); // slot 20
+}
+
+#[cfg(feature = "render")]
+pub fn classify_entity_skin_slot(slot_id: &str) -> u32 {
+    let low = slot_id.to_ascii_lowercase();
+    if low.contains("stag")
+        || low.contains("deer")
+        || low.contains("fox")
+        || low.contains("wolf")
+    {
+        19
+    } else if low.contains("hawk") || low.contains("raven") || low.contains("bird") {
+        20
+    } else {
+        0
+    }
+}
+
 /// Extracts a complete `RenderFrameInput` from `world` + `assets` directly over `SemanticMeta` SoA chunks.
 #[cfg(feature = "render")]
 pub fn build_render_frame_from_world(
@@ -3197,8 +4618,30 @@ pub fn build_render_frame_from_world(
     volumes: Vec<VolumeOverlayBox>,
     highlight_fn: impl Fn(EntityId) -> u32,
 ) -> RenderFrameInput {
+    build_render_frame_from_world_with_configs(
+        world,
+        assets,
+        None,
+        camera,
+        show_wireframes,
+        volumes,
+        highlight_fn,
+    )
+}
+
+#[cfg(feature = "render")]
+pub fn build_render_frame_from_world_with_configs(
+    world: &World,
+    assets: &mut AssetRegistry,
+    configs: Option<&ConfigStore>,
+    camera: CameraUniformData,
+    show_wireframes: bool,
+    volumes: Vec<VolumeOverlayBox>,
+    highlight_fn: impl Fn(EntityId) -> u32,
+) -> RenderFrameInput {
     let mut instances = Vec::new();
     let mut raw_lights: Vec<(EntityId, PointLightInput)> = Vec::new();
+    let atmo = configs.map(read_atmosphere_params).unwrap_or_default();
 
     for arch in world.archetypes() {
         let has_sem = arch.has_component(COMP_ID_SEMANTIC_META);
@@ -3268,7 +4711,33 @@ pub fn build_render_frame_from_world(
 
                 let pos = model.w_axis.truncate();
                 let role_str = meta_opt.map(|m| m.role.as_str()).unwrap_or("");
-                if role_str.eq_ignore_ascii_case("hazard") {
+                let name_low = meta_opt
+                    .map(|m| format!("{} {}", m.name, m.slot_id).to_ascii_lowercase())
+                    .unwrap_or_else(|| resolved_key.to_ascii_lowercase());
+                if name_low.contains("torch")
+                    || name_low.contains("brazier")
+                    || name_low.contains("lantern")
+                {
+                    raw_lights.push((
+                        eid,
+                        PointLightInput {
+                            position: [pos.x, pos.y + 1.45, pos.z],
+                            radius: 16.0,
+                            color: [1.0, 0.58, 0.20],
+                            intensity: 7.5,
+                        },
+                    ));
+                } else if name_low.contains("shrine") || name_low.contains("waystone") {
+                    raw_lights.push((
+                        eid,
+                        PointLightInput {
+                            position: [pos.x, pos.y + 2.2, pos.z],
+                            radius: 19.0,
+                            color: [0.24, 0.92, 0.78],
+                            intensity: 5.5,
+                        },
+                    ));
+                } else if role_str.eq_ignore_ascii_case("hazard") {
                     raw_lights.push((
                         eid,
                         PointLightInput {
@@ -3308,17 +4777,300 @@ pub fn build_render_frame_from_world(
         .map(|(_, l)| l)
         .collect();
 
+    let sun = if configs.is_some_and(|c| c.get_doc("atmosphere").is_some()) {
+        DirectionalLightInput {
+            direction: atmo.sun_dir,
+            color: atmo.sun_color,
+            intensity: atmo.sun_intensity,
+        }
+    } else {
+        DirectionalLightInput::default()
+    };
+    let (fog_color, fog_density) = if configs.is_some_and(|c| c.get_doc("atmosphere").is_some()) {
+        (atmo.fog_color, atmo.fog_density)
+    } else {
+        ([0.14, 0.19, 0.26], 0.007)
+    };
+
     RenderFrameInput {
         camera,
-        sun: DirectionalLightInput::default(),
+        sun,
         point_lights,
         instances,
         sprites_2d: Vec::new(),
         volumes,
         show_wireframes,
-        fog_color: [0.14, 0.19, 0.26],
-        fog_density: 0.007,
+        fog_color,
+        fog_density,
     }
+}
+
+/// Renders `VisionPassKind::Rgb` through the full Phase 3 `ClusteredPhase3Engine` (Hillaire sky,
+/// 4-cascade CSM shadows, GPU Clipmap Terrain + CC0 splat textures, 4-band Voxel-Nanite SGGX trees
+/// & Band-2 Horizon Vistas, Froxel dynamic lights, `sag-anim`, `sag-vfx`, Dual-Kawase Bloom, AgX,
+/// and optional `sag-ui` HUD) while preserving `depth`, `semantic_id`, and `navmesh` vision passes!
+#[cfg(feature = "render")]
+#[allow(clippy::too_many_arguments)]
+fn capture_phase3_vision_passes_from_parts(
+    req: &VisionCaptureRequest,
+    world: &World,
+    terrain: &mut TerrainWorld,
+    assets: &mut AssetRegistry,
+    configs: &ConfigStore,
+    hud_opt: Option<(&HudLayoutManifest, &HudTelemetryState)>,
+    vfx_particles_opt: Option<&[sag_vfx::GpuVfxParticle]>,
+    bone_palettes_opt: Option<&[GpuBoneMat3x4]>,
+    camera: CameraUniformData,
+    want_wire: bool,
+    vol_boxes: Vec<VolumeOverlayBox>,
+    out_dir: &Path,
+) -> Result<VisionCaptureResult, sag_render::RenderError> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| sag_render::RenderError::Backend(e.to_string()))?;
+    let frame = build_render_frame_from_world_with_configs(
+        world,
+        assets,
+        Some(configs),
+        camera,
+        want_wire,
+        vol_boxes,
+        |_| sag_render::HIGHLIGHT_NONE,
+    );
+
+    let want_rgb = req.passes.contains(&VisionPassKind::Rgb);
+    let non_rgb_passes: Vec<VisionPassKind> = req
+        .passes
+        .iter()
+        .copied()
+        .filter(|&p| p != VisionPassKind::Rgb)
+        .collect();
+
+    let mut result = if !non_rgb_passes.is_empty() {
+        let sub_req = VisionCaptureRequest {
+            width: req.width,
+            height: req.height,
+            passes: non_rgb_passes,
+        };
+        sag_render::with_cached_headless_renderer(req.width, req.height, |r| {
+            r.capture_vision_passes(&sub_req, &frame, assets, out_dir)
+        })?
+    } else {
+        VisionCaptureResult {
+            files: BTreeMap::new(),
+            semantic_legend: BTreeMap::new(),
+        }
+    };
+
+    if want_rgb {
+        let pso_dir = assets.project_root().join(".sag_cache").join("pso");
+        let ctx = SharedGpuContext::new_headless(Some(&pso_dir))?;
+        let mut p3 = ClusteredPhase3Engine::new(
+            &ctx,
+            req.width,
+            req.height,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+
+        // 1. Cook & upload multi-species Voxel-Nanite Cluster-DAGs matching `terrain.scatter_rules`!
+        let mut trees = Vec::new();
+        if terrain.tile_count() > 0 {
+            if terrain.scatter_rules.is_empty() {
+                if let Ok(dag) = sag_assets::cook_botanical_tree_dag(
+                    sag_assets::BotanicalTreePreset::AlpineSpruce,
+                    20.0,
+                    2026,
+                ) {
+                    p3.upload_voxel_nanite_dag(&ctx, &dag);
+                }
+            } else {
+                for rule in &terrain.scatter_rules {
+                    let preset = rule
+                        .tree_preset
+                        .unwrap_or(sag_assets::BotanicalTreePreset::AlpineSpruce);
+                    if let Ok(dag) =
+                        sag_assets::cook_botanical_tree_dag(preset, rule.dag_height_m, rule.dag_seed)
+                    {
+                        p3.upload_voxel_nanite_dag(&ctx, &dag);
+                    }
+                }
+            }
+            p3.upload_terrain_world_with_assets(&ctx, terrain, Some(assets));
+            let cells: Vec<[i32; 2]> = terrain.tiles().map(|(&c, _)| c).collect();
+            for cell_xz in cells {
+                trees.extend_from_slice(terrain.scatter_foliage_for_cell(cell_xz));
+            }
+        }
+
+        // 2. Register cooked MegaMeshes + upload PBR MaterialSlot textures!
+        let mut p3_cam = camera;
+        let is_fps_view = hud_opt.is_some() && configs.get_doc("combat").is_some();
+        if let CameraMode::Perspective3D {
+            fov_y_deg,
+            near,
+            far,
+        } = p3_cam.mode
+        {
+            p3_cam.mode = CameraMode::Perspective3D {
+                fov_y_deg: if is_fps_view { 68.0 } else { fov_y_deg },
+                near: if is_fps_view { 0.05 } else { near.max(0.08) },
+                far: far.max(4500.0),
+            };
+        }
+        let hide_player_raw = is_fps_view
+            .then(|| first_player_controlled_entity(world).map(EntityId::raw))
+            .flatten();
+
+        let mut slot_batches: BTreeMap<String, u32> = BTreeMap::new();
+        let mut opaque_instances = Vec::with_capacity(frame.instances.len());
+        for inst in &frame.instances {
+            if hide_player_raw == Some(inst.entity_id) {
+                continue;
+            }
+            let batch_id = if let Some(&b) = slot_batches.get(&inst.slot_id) {
+                b
+            } else {
+                let Some(mesh) = assets.get_mesh(&inst.slot_id) else {
+                    continue;
+                };
+                let Ok(cooked) = sag_assets::cook_mesh_data(mesh) else {
+                    continue;
+                };
+                let is_proxy = matches!(mesh.source, sag_assets::AssetSource::ProceduralProxy);
+                let Some(bid) = p3.register_cooked_mesh(
+                    &ctx,
+                    &cooked,
+                    [1.0, 1.0, 1.0, 1.0],
+                    0.06,
+                    if is_proxy { 0.72 } else { 0.62 },
+                ) else {
+                    continue;
+                };
+                p3.upload_material_slot_textures(&ctx, assets, &inst.slot_id, bid);
+                slot_batches.insert(inst.slot_id.clone(), bid);
+                bid
+            };
+            let skin_slot = classify_entity_skin_slot(&inst.slot_id);
+            let packed_flags = (skin_slot << 16) | (inst.highlight_mode & 0xFFFF);
+            let model = if is_fps_view && inst.slot_id.contains("crossbow") {
+                first_person_viewmodel_matrix(&p3_cam)
+            } else {
+                inst.model
+            };
+            opaque_instances.push((batch_id, model, packed_flags));
+        }
+
+        // 3. Build 8-ring 4km clipmap!
+        let clipmap_rings = sag_terrain::build_clipmap_rings(
+            [p3_cam.position.x, p3_cam.position.z],
+            8,
+            1.0,
+            64,
+        );
+        let vista_cells: Vec<HorizonVistaCellInput> = terrain
+            .horizon_vista_cells
+            .iter()
+            .map(|v| HorizonVistaCellInput {
+                cell_xz: v.cell_xz,
+                base_elevation_m: v.base_elevation_m,
+                canopy_density: v.canopy_density,
+            })
+            .collect();
+
+        let mut tmp_vfx;
+        let vfx_slice: &[sag_vfx::GpuVfxParticle] = if let Some(s) = vfx_particles_opt {
+            s
+        } else {
+            tmp_vfx = VfxSystem::default();
+            seed_world_vfx_emitters(world, terrain, configs, &mut tmp_vfx);
+            tmp_vfx.gpu_particles()
+        };
+
+        let mut tmp_bones = vec![GpuBoneMat3x4::IDENTITY];
+        let bones_slice: &[GpuBoneMat3x4] = if let Some(b) = bone_palettes_opt {
+            b
+        } else {
+            append_wildlife_and_creature_skin_palettes(
+                world,
+                (world.tick() as f32) / 60.0,
+                &mut tmp_bones,
+            );
+            &tmp_bones
+        };
+
+        let hud_prims = if let Some((hm, hs)) = hud_opt {
+            let aspect = (req.width.max(1) as f32) / (req.height.max(1) as f32);
+            build_hud_primitives(
+                hm,
+                hs,
+                req.width as f32,
+                req.height as f32,
+                1.0,
+                p3_cam.view_proj(aspect),
+            )
+        } else {
+            Vec::new()
+        };
+
+        let atmo = read_atmosphere_params(configs);
+        let sun = DirectionalLightInput {
+            direction: atmo.sun_dir,
+            color: atmo.sun_color,
+            intensity: atmo.sun_intensity,
+        };
+        let scene_in = Phase3SceneInput {
+            camera: p3_cam,
+            sun,
+            point_lights: &frame.point_lights,
+            spot_lights: &[],
+            opaque_instances: &opaque_instances,
+            bone_palettes_3x4: bones_slice,
+            terrain_clipmap_rings: &clipmap_rings,
+            vnanite_trees: &trees,
+            horizon_vista_cells: &vista_cells,
+            voxel_distance_cfg: terrain.voxel_distance_config,
+            vfx_particles: vfx_slice,
+            post_tonemap_lines: &[],
+            hud_primitives: &hud_prims,
+            time_sec: (world.tick() as f32) / 60.0 + 1.25,
+            wind_dir_xz: atmo.wind_dir_xz,
+            wind_speed: atmo.wind_speed,
+            fog_color: atmo.fog_color,
+            fog_density: atmo.fog_density,
+            bloom_intensity: atmo.bloom_intensity,
+            exposure: atmo.exposure,
+        };
+
+        // Frame 1 seeds Reverse-Z Hi-Z & TAA history; Frame 2 resolves full 2-phase occlusion + YCoCg TAA!
+        let _ = p3.render_frame_phase3(&ctx, &scene_in, None);
+        let _ = p3.render_frame_phase3(&ctx, &scene_in, None);
+
+        let rgb_path = out_dir.join("rgb.png");
+        p3.save_headless_png(&ctx, &rgb_path)?;
+        result.files.insert("rgb".to_string(), rgb_path);
+    }
+
+    Ok(result)
+}
+
+#[cfg(feature = "render")]
+pub fn first_person_viewmodel_matrix(cam: &CameraUniformData) -> glam::Mat4 {
+    let fwd = (cam.target - cam.position)
+        .try_normalize()
+        .unwrap_or(Vec3::NEG_Z);
+    let right = fwd.cross(cam.up).try_normalize().unwrap_or(Vec3::X);
+    let up = right.cross(fwd).try_normalize().unwrap_or(Vec3::Y);
+    let cam_rot = glam::Mat3::from_cols(right, up, -fwd);
+    let aim_inward = glam::Mat3::from_euler(glam::EulerRot::YXZ, 0.08, 0.04, -0.03);
+    let vm_pos = cam.position + right * 0.25 - up * 0.27 + fwd * 0.56;
+    glam::Mat4::from_cols_array_2d(&{
+        let m = cam_rot * aim_inward * 0.58;
+        [
+            [m.x_axis.x, m.x_axis.y, m.x_axis.z, 0.0],
+            [m.y_axis.x, m.y_axis.y, m.y_axis.z, 0.0],
+            [m.z_axis.x, m.z_axis.y, m.z_axis.z, 0.0],
+            [vm_pos.x, vm_pos.y, vm_pos.z, 1.0],
+        ]
+    })
 }
 
 fn first_player_controlled_entity(world: &World) -> Option<EntityId> {

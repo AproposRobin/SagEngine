@@ -19,7 +19,8 @@ use sag_assets::{BotanicalTreePreset, VoxelDistanceConfig};
 use sag_kernel::FixedClock;
 use sag_render::{
     compute_pie_internal_resolution, CameraMode, CameraUniformData, ClusteredPhase3Engine,
-    Phase3SceneInput, RenderFrameInput, RenderStats, SharedGpuContext, SurfaceId, HIGHLIGHT_NONE,
+    HorizonVistaCellInput, Phase3SceneInput, RenderFrameInput, RenderStats, SharedGpuContext,
+    SurfaceId, HIGHLIGHT_NONE,
 };
 use sag_terrain::ScatteredFoliageInstanceGpu;
 use winit::application::ApplicationHandler;
@@ -61,7 +62,7 @@ use sag_world::{
     EntityId, LocalTransform, FLAG16_INSTANCE_LOCKED, FLAG16_TRANSFORM_LOCKED, FLAG_HUMAN_LOCKED,
 };
 
-use crate::engine::{AppError, EngineRunner, InputFrame};
+use crate::engine::{classify_entity_skin_slot, AppError, EngineRunner, InputFrame};
 use crate::project_scaffold;
 
 /// Launch parameters for windowed execution.
@@ -114,6 +115,7 @@ impl PressedKeys {
 /// Dual-mode camera controller supporting third-person Playtest follow and `RMB`-gated free-fly Designer views.
 #[derive(Clone, Debug)]
 struct CameraController {
+    first_person: bool,
     play_yaw: f32,
     play_pitch: f32,
     play_distance: f32,
@@ -127,6 +129,7 @@ struct CameraController {
 impl Default for CameraController {
     fn default() -> Self {
         Self {
+            first_person: false,
             play_yaw: 0.0,
             play_pitch: -0.36,
             play_distance: 8.5,
@@ -146,12 +149,19 @@ impl CameraController {
             self.fly_pitch = (self.fly_pitch - dy * SENSITIVITY).clamp(-1.48, 1.48);
         } else {
             self.play_yaw -= dx * SENSITIVITY;
-            self.play_pitch = (self.play_pitch - dy * SENSITIVITY).clamp(-1.2, 0.35);
+            let max_up = if self.first_person { 1.35 } else { 0.35 };
+            self.play_pitch = (self.play_pitch - dy * SENSITIVITY).clamp(-1.35, max_up);
         }
     }
 
     fn zoom_play_distance(&mut self, scroll_lines: f32) {
+        let was_at_min = self.play_distance <= 3.05;
         self.play_distance = (self.play_distance - scroll_lines * 0.9).clamp(3.0, 22.0);
+        if self.first_person && scroll_lines < -0.5 {
+            self.first_person = false;
+        } else if !self.first_person && was_at_min && scroll_lines > 0.5 {
+            self.first_person = true;
+        }
     }
 
     #[allow(dead_code)]
@@ -226,6 +236,31 @@ impl CameraController {
     }
 
     fn playtest_camera(&self, player_pos: Vec3) -> CameraUniformData {
+        if self.first_person {
+            let eye = player_pos + Vec3::new(0.0, 1.54, 0.0);
+            let cp = self.play_pitch.cos();
+            let fwd = Vec3::new(
+                -self.play_yaw.sin() * cp,
+                self.play_pitch.sin(),
+                -self.play_yaw.cos() * cp,
+            )
+            .normalize_or_zero();
+            let safe_fwd = if fwd.length_squared() > 0.25 {
+                fwd
+            } else {
+                Vec3::NEG_Z
+            };
+            return CameraUniformData {
+                position: eye,
+                target: eye + safe_fwd * 12.0,
+                up: Vec3::Y,
+                mode: CameraMode::Perspective3D {
+                    fov_y_deg: 68.0,
+                    near: 0.06,
+                    far: 4500.0,
+                },
+            };
+        }
         let target = player_pos + Vec3::new(0.0, 1.4, 0.0);
         let cp = self.play_pitch.cos();
         let offset = Vec3::new(
@@ -238,7 +273,11 @@ impl CameraController {
             position: Vec3::new(position.x, position.y.max(0.6), position.z),
             target,
             up: Vec3::Y,
-            mode: CameraMode::default(),
+            mode: CameraMode::Perspective3D {
+                fov_y_deg: 60.0,
+                near: 0.1,
+                far: 4500.0,
+            },
         }
     }
 
@@ -249,7 +288,11 @@ impl CameraController {
             position: self.fly_pos,
             target: self.fly_pos + forward * 10.0,
             up: Vec3::Y,
-            mode: CameraMode::default(),
+            mode: CameraMode::Perspective3D {
+                fov_y_deg: 60.0,
+                near: 0.1,
+                far: 4500.0,
+            },
         }
     }
 }
@@ -277,7 +320,12 @@ impl ActiveSession {
         let engine = EngineRunner::load(project_root, start_watchers)?;
 
         let mut camera = CameraController::default();
-        if let Some((pos, _yaw)) = engine.player_pose() {
+        if engine.is_first_person_mode() {
+            camera.first_person = true;
+            camera.play_pitch = -0.05;
+        }
+        if let Some((pos, yaw)) = engine.player_pose() {
+            camera.play_yaw = yaw;
             camera.fly_pos = pos + Vec3::new(0.0, 12.0, 16.0);
         }
 
@@ -352,11 +400,12 @@ fn compute_camera_look_target(cam_data: &CameraUniformData, designer_mode: bool)
 #[cfg(all(feature = "director", feature = "bus"))]
 fn build_launcher_state() -> LauncherState {
     let recent = project_scaffold::load_recent_projects();
-    let sample_available = project_scaffold::locate_bundled_sample().is_some();
+    let bundled = project_scaffold::discover_bundled_samples();
+    let sample_available = !bundled.is_empty() || project_scaffold::locate_bundled_sample().is_some();
     let default_parent = project_scaffold::default_projects_parent_dir()
         .to_string_lossy()
         .into_owned();
-    LauncherState::new(recent, sample_available, default_parent)
+    LauncherState::new(recent, sample_available, default_parent).with_bundled_samples(bundled)
 }
 
 enum AppScreen {
@@ -394,6 +443,8 @@ struct SecondaryPieViewport {
     species_seeded: bool,
     synced_terrain_sig: Option<u64>,
     cached_scattered_trees: Vec<ScatteredFoliageInstanceGpu>,
+    cached_vista_cells: Vec<HorizonVistaCellInput>,
+    cached_voxel_cfg: VoxelDistanceConfig,
 }
 
 struct WindowedApp {
@@ -419,6 +470,8 @@ struct WindowedApp {
     species_seeded: bool,
     synced_terrain_sig: Option<u64>,
     cached_scattered_trees: Vec<ScatteredFoliageInstanceGpu>,
+    cached_vista_cells: Vec<HorizonVistaCellInput>,
+    cached_voxel_cfg: VoxelDistanceConfig,
     last_render_stats: RenderStats,
     #[cfg(all(feature = "director", feature = "bus"))]
     renderer: Option<WgpuRenderer>,
@@ -437,14 +490,14 @@ impl WindowedApp {
                     if config.dev_mode {
                         AppScreen::Launcher(Box::new(build_launcher_state()))
                     } else {
-                        let fallback = project_scaffold::locate_bundled_sample()
+                        let fallback = project_scaffold::locate_staged_or_bundled_project()
                             .unwrap_or_else(|| PathBuf::from("samples/arena_proving_ground"));
                         AppScreen::Active(Box::new(ActiveSession::open(&fallback, false)?))
                     }
                 }
                 #[cfg(not(all(feature = "director", feature = "bus")))]
                 {
-                    let fallback = project_scaffold::locate_bundled_sample()
+                    let fallback = project_scaffold::locate_staged_or_bundled_project()
                         .unwrap_or_else(|| PathBuf::from("samples/arena_proving_ground"));
                     AppScreen::Active(Box::new(ActiveSession::open(&fallback, false)?))
                 }
@@ -473,6 +526,8 @@ impl WindowedApp {
             species_seeded: false,
             synced_terrain_sig: None,
             cached_scattered_trees: Vec::new(),
+            cached_vista_cells: Vec::new(),
+            cached_voxel_cfg: VoxelDistanceConfig::default(),
             last_render_stats: RenderStats::default(),
             #[cfg(all(feature = "director", feature = "bus"))]
             renderer: None,
@@ -521,6 +576,8 @@ impl WindowedApp {
         self.species_seeded = false;
         self.synced_terrain_sig = None;
         self.cached_scattered_trees.clear();
+        self.cached_vista_cells.clear();
+        self.cached_voxel_cfg = VoxelDistanceConfig::default();
         if let Some(ref ctx) = self.gpu_ctx {
             let (w, h, fmt) = self
                 .phase3_engine
@@ -540,17 +597,32 @@ impl WindowedApp {
         species_seeded: &mut bool,
         synced_terrain_sig: &mut Option<u64>,
         cached_scattered_trees: &mut Vec<ScatteredFoliageInstanceGpu>,
+        cached_vista_cells: &mut Vec<HorizonVistaCellInput>,
+        cached_voxel_cfg: &mut VoxelDistanceConfig,
         frame: &RenderFrameInput,
+        hide_entity_raw: Option<u64>,
     ) -> Vec<(u32, glam::Mat4, u32)> {
         let cur_sig = session.engine.terrain_revision_signature();
         if *synced_terrain_sig != Some(cur_sig) {
-            let has_tiles = session.engine.with_terrain_mut(|t| t.tile_count() > 0);
+            let (has_tiles, rule_specs) = session.engine.with_terrain_mut(|t| {
+                let specs: Vec<(BotanicalTreePreset, f32, u64)> = if t.scatter_rules.is_empty() {
+                    vec![(BotanicalTreePreset::AlpineSpruce, 20.0, 2026)]
+                } else {
+                    t.scatter_rules
+                        .iter()
+                        .map(|r| {
+                            (
+                                r.tree_preset.unwrap_or(BotanicalTreePreset::AlpineSpruce),
+                                r.dag_height_m,
+                                r.dag_seed,
+                            )
+                        })
+                        .collect()
+                };
+                (t.tile_count() > 0, specs)
+            });
             if has_tiles && !*species_seeded {
-                for (preset, height_m, seed) in [
-                    (BotanicalTreePreset::AlpineSpruce, 21.0, 2026),
-                    (BotanicalTreePreset::HighlandPine, 19.0, 2027),
-                    (BotanicalTreePreset::BroadleafOak, 16.5, 2028),
-                ] {
+                for (preset, height_m, seed) in rule_specs {
                     if let Ok(dag) = sag_assets::cook_botanical_tree_dag(preset, height_m, seed) {
                         p3.upload_voxel_nanite_dag(gpu_ctx, &dag);
                     }
@@ -558,13 +630,25 @@ impl WindowedApp {
                 *species_seeded = true;
             }
             cached_scattered_trees.clear();
-            session.engine.with_terrain_mut(|terrain| {
-                p3.upload_terrain_world(gpu_ctx, terrain);
+            cached_vista_cells.clear();
+            let terrain_clone = session.engine.with_terrain_mut(|terrain| {
+                *cached_voxel_cfg = terrain.voxel_distance_config;
+                for v in &terrain.horizon_vista_cells {
+                    cached_vista_cells.push(HorizonVistaCellInput {
+                        cell_xz: v.cell_xz,
+                        base_elevation_m: v.base_elevation_m,
+                        canopy_density: v.canopy_density,
+                    });
+                }
                 let cells: Vec<[i32; 2]> = terrain.tiles().map(|(&c, _)| c).collect();
                 for cell_xz in cells {
                     cached_scattered_trees
                         .extend_from_slice(terrain.scatter_foliage_for_cell(cell_xz));
                 }
+                terrain.clone()
+            });
+            session.engine.with_assets_mut(|assets| {
+                p3.upload_terrain_world_with_assets(gpu_ctx, &terrain_clone, Some(assets));
             });
             *synced_terrain_sig = Some(cur_sig);
         }
@@ -572,6 +656,9 @@ impl WindowedApp {
         session.engine.with_assets(|assets| {
             let mut opaque_instances = Vec::with_capacity(frame.instances.len());
             for inst in &frame.instances {
+                if hide_entity_raw == Some(inst.entity_id) {
+                    continue;
+                }
                 let Some(mesh) = assets.get_mesh(&inst.slot_id) else {
                     continue;
                 };
@@ -585,9 +672,10 @@ impl WindowedApp {
                         gpu_ctx,
                         &cooked,
                         [1.0, 1.0, 1.0, 1.0],
-                        0.08,
-                        if is_proxy { 0.72 } else { 0.58 },
+                        0.06,
+                        if is_proxy { 0.72 } else { 0.62 },
                     ) {
+                        p3.upload_material_slot_textures(gpu_ctx, assets, &inst.slot_id, bid);
                         slot_batch_cache.insert(key, bid);
                         bid
                     } else {
@@ -596,7 +684,14 @@ impl WindowedApp {
                 } else {
                     continue;
                 };
-                opaque_instances.push((batch_id, inst.model, inst.highlight_mode & 0xFFFF));
+                let skin_slot = classify_entity_skin_slot(&inst.slot_id);
+                let packed_flags = (skin_slot << 16) | (inst.highlight_mode & 0xFFFF);
+                let model = if hide_entity_raw.is_some() && inst.slot_id.contains("crossbow") {
+                    crate::engine::first_person_viewmodel_matrix(&frame.camera)
+                } else {
+                    inst.model
+                };
+                opaque_instances.push((batch_id, model, packed_flags));
             }
             opaque_instances
         })
@@ -758,17 +853,26 @@ impl WindowedApp {
                 {
                     let (iw, ih) = compute_pie_internal_resolution(sw, sh, player_count);
                     let sec_p3 = ClusteredPhase3Engine::new(gpu_ctx, iw, ih, srgb_fmt);
+                    let mut sec_cam = CameraController::default();
+                    if let Some(s) = self.screen.active_ref() {
+                        if s.engine.is_first_person_mode() {
+                            sec_cam.first_person = true;
+                            sec_cam.play_pitch = -0.05;
+                        }
+                    }
                     self.secondary_pie_windows.push(SecondaryPieViewport {
                         surface_id: sid,
                         player_idx: p_idx,
                         instance_id: inst_id,
                         window: sec_win,
-                        camera: CameraController::default(),
+                        camera: sec_cam,
                         p3: sec_p3,
                         slot_batch_cache: BTreeMap::new(),
                         species_seeded: false,
                         synced_terrain_sig: None,
                         cached_scattered_trees: Vec::new(),
+                        cached_vista_cells: Vec::new(),
+                        cached_voxel_cfg: VoxelDistanceConfig::default(),
                     });
                 }
             }
@@ -929,6 +1033,11 @@ impl WindowedApp {
             let surface_view = surface_tex
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
+            let hide_fp = session
+                .camera
+                .first_person
+                .then(|| session.engine.local_player_entity_raw())
+                .flatten();
             let opaque_instances = Self::sync_phase3_scene_caches(
                 session,
                 gpu_ctx,
@@ -937,7 +1046,10 @@ impl WindowedApp {
                 &mut self.species_seeded,
                 &mut self.synced_terrain_sig,
                 &mut self.cached_scattered_trees,
+                &mut self.cached_vista_cells,
+                &mut self.cached_voxel_cfg,
                 &frame,
+                hide_fp,
             );
             let w = p3.width().max(1);
             let h = p3.height().max(1);
@@ -954,10 +1066,11 @@ impl WindowedApp {
             );
             let clipmap_rings = sag_terrain::build_clipmap_rings(
                 [cam_data.position.x, cam_data.position.z],
-                6,
+                8,
                 1.0,
-                65,
+                64,
             );
+            let atmo = session.engine.atmosphere_params();
             let scene_in = Phase3SceneInput {
                 camera: cam_data,
                 sun: frame.sun,
@@ -967,18 +1080,18 @@ impl WindowedApp {
                 bone_palettes_3x4: session.engine.pawn_skin_palette(),
                 terrain_clipmap_rings: &clipmap_rings,
                 vnanite_trees: &self.cached_scattered_trees,
-                horizon_vista_cells: &[],
-                voxel_distance_cfg: VoxelDistanceConfig::default(),
+                horizon_vista_cells: &self.cached_vista_cells,
+                voxel_distance_cfg: self.cached_voxel_cfg,
                 vfx_particles: session.engine.vfx_system().gpu_particles(),
                 post_tonemap_lines: &[],
                 hud_primitives: &hud_prims,
                 time_sec: (session.engine.tick() as f32) / 60.0,
-                wind_dir_xz: [0.85, 0.52],
-                wind_speed: 1.0,
+                wind_dir_xz: atmo.wind_dir_xz,
+                wind_speed: atmo.wind_speed,
                 fog_color: frame.fog_color,
                 fog_density: frame.fog_density,
-                bloom_intensity: 0.18,
-                exposure: 1.0,
+                bloom_intensity: atmo.bloom_intensity,
+                exposure: atmo.exposure,
             };
             let tel = p3.render_frame_phase3(gpu_ctx, &scene_in, Some(&surface_view));
             surface_tex.present();
@@ -1013,6 +1126,11 @@ impl WindowedApp {
                     session
                         .engine
                         .extract_render_frame_for_instance(sec.instance_id, sec_cam);
+                let hide_sec_fp = sec
+                    .camera
+                    .first_person
+                    .then(|| session.engine.player_entity_raw_for_instance(sec.instance_id))
+                    .flatten();
                 let sec_opaque = Self::sync_phase3_scene_caches(
                     session,
                     gpu_ctx,
@@ -1021,7 +1139,10 @@ impl WindowedApp {
                     &mut sec.species_seeded,
                     &mut sec.synced_terrain_sig,
                     &mut sec.cached_scattered_trees,
+                    &mut sec.cached_vista_cells,
+                    &mut sec.cached_voxel_cfg,
                     &sec_frame,
+                    hide_sec_fp,
                 );
                 let sw = sec.p3.width().max(1);
                 let sh = sec.p3.height().max(1);
@@ -1034,10 +1155,11 @@ impl WindowedApp {
                 );
                 let sec_rings = sag_terrain::build_clipmap_rings(
                     [sec_cam.position.x, sec_cam.position.z],
-                    6,
+                    8,
                     1.0,
-                    65,
+                    64,
                 );
+                let atmo = session.engine.atmosphere_params();
                 let sec_in = Phase3SceneInput {
                     camera: sec_cam,
                     sun: sec_frame.sun,
@@ -1047,18 +1169,18 @@ impl WindowedApp {
                     bone_palettes_3x4: session.engine.pawn_skin_palette(),
                     terrain_clipmap_rings: &sec_rings,
                     vnanite_trees: &sec.cached_scattered_trees,
-                    horizon_vista_cells: &[],
-                    voxel_distance_cfg: VoxelDistanceConfig::default(),
+                    horizon_vista_cells: &sec.cached_vista_cells,
+                    voxel_distance_cfg: sec.cached_voxel_cfg,
                     vfx_particles: session.engine.vfx_system().gpu_particles(),
                     post_tonemap_lines: &[],
                     hud_primitives: &sec_hud,
                     time_sec: (session.engine.tick() as f32) / 60.0,
-                    wind_dir_xz: [0.85, 0.52],
-                    wind_speed: 1.0,
+                    wind_dir_xz: atmo.wind_dir_xz,
+                    wind_speed: atmo.wind_speed,
                     fog_color: sec_frame.fog_color,
                     fog_density: sec_frame.fog_density,
-                    bloom_intensity: 0.18,
-                    exposure: 1.0,
+                    bloom_intensity: atmo.bloom_intensity,
+                    exposure: atmo.exposure,
                 };
                 let _ = sec.p3.render_frame_phase3(gpu_ctx, &sec_in, Some(&sec_view));
                 sec_tex.present();
@@ -1381,6 +1503,10 @@ impl WindowedApp {
                     let surface_view = surface_tex
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor::default());
+                    let hide_fp = (!session.director_state.mode.is_designer()
+                        && session.camera.first_person)
+                        .then(|| session.engine.local_player_entity_raw())
+                        .flatten();
                     let opaque_instances = Self::sync_phase3_scene_caches(
                         session,
                         gpu_ctx,
@@ -1389,7 +1515,10 @@ impl WindowedApp {
                         &mut self.species_seeded,
                         &mut self.synced_terrain_sig,
                         &mut self.cached_scattered_trees,
+                        &mut self.cached_vista_cells,
+                        &mut self.cached_voxel_cfg,
                         &frame,
+                        hide_fp,
                     );
                     let w = p3.width().max(1);
                     let h = p3.height().max(1);
@@ -1416,10 +1545,11 @@ impl WindowedApp {
                     };
                     let clipmap_rings = sag_terrain::build_clipmap_rings(
                         [cam_data.position.x, cam_data.position.z],
-                        6,
+                        8,
                         1.0,
-                        65,
+                        64,
                     );
+                    let atmo = session.engine.atmosphere_params();
                     let overlay_opt = &mut self.overlay;
                     let scene_in = Phase3SceneInput {
                         camera: cam_data,
@@ -1430,18 +1560,18 @@ impl WindowedApp {
                         bone_palettes_3x4: session.engine.pawn_skin_palette(),
                         terrain_clipmap_rings: &clipmap_rings,
                         vnanite_trees: &self.cached_scattered_trees,
-                        horizon_vista_cells: &[],
-                        voxel_distance_cfg: VoxelDistanceConfig::default(),
+                        horizon_vista_cells: &self.cached_vista_cells,
+                        voxel_distance_cfg: self.cached_voxel_cfg,
                         vfx_particles: session.engine.vfx_system().gpu_particles(),
                         post_tonemap_lines: &post_lines,
                         hud_primitives: &hud_prims,
                         time_sec: (session.engine.tick() as f32) / 60.0,
-                        wind_dir_xz: [0.85, 0.52],
-                        wind_speed: 1.0,
+                        wind_dir_xz: atmo.wind_dir_xz,
+                        wind_speed: atmo.wind_speed,
                         fog_color: frame.fog_color,
                         fog_density: frame.fog_density,
-                        bloom_intensity: 0.18,
-                        exposure: 1.0,
+                        bloom_intensity: atmo.bloom_intensity,
+                        exposure: atmo.exposure,
                     };
                     let surf_w = surface_tex.texture.width().max(1);
                     let surf_h = surface_tex.texture.height().max(1);
@@ -2363,7 +2493,7 @@ impl ApplicationHandler for WindowedApp {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some((prev_x, prev_y)) = self.cursor_pos {
-                        if self.right_mouse_down {
+                        if self.right_mouse_down || self.focused_surface_id == sid {
                             let dx = (position.x - prev_x) as f32;
                             let dy = (position.y - prev_y) as f32;
                             self.secondary_pie_windows[sec_pos]
@@ -2811,8 +2941,15 @@ impl ApplicationHandler for WindowedApp {
                 if let Some((prev_x, prev_y)) = self.cursor_pos {
                     let dx = (position.x - prev_x) as f32;
                     let dy = (position.y - prev_y) as f32;
-                    if self.right_mouse_down {
-                        let designer = self.is_designer_mode();
+                    let designer = self.is_designer_mode();
+                    #[cfg(all(feature = "director", feature = "bus"))]
+                    let pie_grabbed = self
+                        .screen
+                        .active_ref()
+                        .is_some_and(|s| s.director_state.pie_cursor_grabbed);
+                    #[cfg(not(all(feature = "director", feature = "bus")))]
+                    let pie_grabbed = !self.config.dev_mode;
+                    if self.right_mouse_down || (!designer && pie_grabbed && !self.egui_wants_pointer()) {
                         if let Some(session) = self.screen.active_mut() {
                             session.camera.apply_mouse_delta(dx, dy, designer);
                         }

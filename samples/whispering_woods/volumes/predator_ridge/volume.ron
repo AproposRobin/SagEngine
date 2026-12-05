@@ -1,0 +1,17 @@
+InformativeVolume(
+    id: "vol/predator_ridge",
+    name: "West Shadowed Wolf Ridge",
+    shape: OrientedBox(center: (-24.0, 6.0, -16.0), half_extents: (12.0, 6.0, 16.0), yaw_deg: 15.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.5,
+        max_jump_gap_m: 3.0,
+        max_dynamic_entities: 20,
+        role_tags: ["predator_prowl", "timber_edge"],
+        portals: [
+            PortalDef(name: "glade_east", pos: (-14.0, 2.0, -14.0), facing_deg: 90.0),
+        ],
+    ),
+    locked: false,
+)

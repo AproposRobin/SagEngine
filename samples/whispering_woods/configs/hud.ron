@@ -1,0 +1,24 @@
+(
+    name: "hud",
+    schema_version: 1,
+    fields: {
+        "ammo_text": (
+            value: String("BIOME: OLD-GROWTH GLADE"),
+            default_value: String("BIOME: OLD-GROWTH GLADE"),
+            min: None,
+            max: None,
+            unit: None,
+            description: "Explorer field journal biome tag",
+            human_tuned: false,
+        ),
+        "objective": (
+            value: String("COMMUNE WITH ANCIENT WAYSTONE & OBSERVE WILDLIFE"),
+            default_value: String("COMMUNE WITH ANCIENT WAYSTONE & OBSERVE WILDLIFE"),
+            min: None,
+            max: None,
+            unit: None,
+            description: "Exploration discovery prompt",
+            human_tuned: false,
+        ),
+    },
+)

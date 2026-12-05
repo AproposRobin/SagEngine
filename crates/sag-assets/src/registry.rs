@@ -242,6 +242,68 @@ impl AssetRegistry {
         self.cooked_textures.get(key)
     }
 
+    /// Loads or cooks a project-relative texture file (e.g. `"assets/textures/rock_face_03/rock_face_03_diff_1k.jpg"`)
+    /// into [`CasStore`] once, returning its deduplicated [`AssetHandle<CookedTexture>`].
+    pub fn load_or_cook_project_texture(
+        &mut self,
+        rel_path: &str,
+        srgb: bool,
+    ) -> Option<&AssetHandle<CookedTexture>> {
+        let key = format!("project:{rel_path}:{}", if srgb { "srgb" } else { "lin" });
+        if !self.cooked_textures.contains_key(&key) {
+            let full = self.project_root.join(rel_path);
+            if full.is_file() {
+                if let Ok(ctex) = cook_texture_file(&full, srgb) {
+                    if let Ok(th) = self.cas.put_texture(ctex, false) {
+                        self.cooked_textures.insert(key.clone(), th);
+                    }
+                }
+            }
+        }
+        self.cooked_textures.get(&key)
+    }
+
+    /// Resolves the primary PBR [`MaterialSlot`] and cooked `(base_color, normal, orm)` texture handles
+    /// for an `objects/<slug>/` bundle or `legacy_slot_alias` (supporting both external shared PBR textures
+    /// and embedded `.glb` images).
+    #[allow(clippy::type_complexity)]
+    pub fn resolve_primary_material_textures(
+        &self,
+        id_or_alias: &str,
+    ) -> Option<(
+        &crate::MaterialSlot,
+        Option<&AssetHandle<CookedTexture>>,
+        Option<&AssetHandle<CookedTexture>>,
+        Option<&AssetHandle<CookedTexture>>,
+    )> {
+        let bundle = self.get_bundle(id_or_alias)?;
+        let slug = &bundle.archetype_id;
+        let (mat_name, mat_slot) = bundle
+            .assets
+            .materials
+            .get_key_value("default")
+            .or_else(|| bundle.assets.materials.iter().next())?;
+
+        let lookup_chan = |ch: &str, opt_ref: Option<&str>| -> Option<&AssetHandle<CookedTexture>> {
+            let ext_key = format!("{slug}:{mat_name}:{ch}");
+            if let Some(h) = self.cooked_textures.get(&ext_key) {
+                return Some(h);
+            }
+            if let Some(r) = opt_ref {
+                let emb_key = format!("{slug}:{r}");
+                if let Some(h) = self.cooked_textures.get(&emb_key) {
+                    return Some(h);
+                }
+            }
+            None
+        };
+
+        let base_h = lookup_chan("base_color", mat_slot.base_color_tex.as_deref());
+        let norm_h = lookup_chan("normal", mat_slot.normal_tex.as_deref());
+        let orm_h = lookup_chan("orm", mat_slot.orm_tex.as_deref());
+        Some((mat_slot, base_h, norm_h, orm_h))
+    }
+
     pub fn get_cooked_audio(&self, key: &str) -> Option<&AssetHandle<CookedAudio>> {
         self.cooked_audio.get(key)
     }
@@ -297,7 +359,7 @@ impl AssetRegistry {
     /// Upserts a v2.0 `ObjectBundleManifest` in memory (and optionally cooks CAS blobs to disk).
     pub fn upsert_bundle_in_memory(
         &mut self,
-        bundle: ObjectBundleManifest,
+        mut bundle: ObjectBundleManifest,
         persist_cas_disk: bool,
     ) -> Result<AssetId, AssetError> {
         let slug = bundle.archetype_id.clone();
@@ -341,6 +403,9 @@ impl AssetRegistry {
                             self.cooked_textures.insert(format!("{slug}:{tname}"), th);
                         }
                     }
+                    if bundle.assets.materials.is_empty() && !imported.materials.is_empty() {
+                        bundle.assets.materials = imported.materials;
+                    }
                     imported.mesh.source = AssetSource::HumanOverride(glb_path);
                     resolved_mesh = imported.mesh;
                     resolved_cooked = Some(imported.cooked_mesh);
@@ -381,7 +446,15 @@ impl AssetRegistry {
             ];
             for (ch, opt_rel, srgb) in tex_refs {
                 if let Some(rel) = opt_rel {
-                    let tex_path = bundle_dir.join(rel);
+                    if rel.starts_with("embedded_tex_") {
+                        continue;
+                    }
+                    let local_candidate = bundle_dir.join(rel);
+                    let tex_path = if local_candidate.is_file() {
+                        local_candidate
+                    } else {
+                        self.project_root.join(rel)
+                    };
                     if tex_path.is_file() {
                         if let Ok(ctex) = cook_texture_file(&tex_path, srgb) {
                             mat_textures.insert(format!("{mat_name}.{ch}"), ctex.clone());

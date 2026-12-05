@@ -1533,7 +1533,7 @@ fn shade_clustered_pbr_core(
 
     let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
     let ambient = mix(vec3<f32>(0.05, 0.06, 0.08), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w * albedo * tex_ao;
-    var hdr = lo + ambient + albedo * mat.mr_emissive_proxy.z;
+    var hdr = lo + ambient + albedo * (mat.mr_emissive_proxy.z * in.vtx_color.a);
 
     // Selection / semantic Fresnel rim highlight when `in.flags_hl != 0u`
     if (in.flags_hl != 0u) {
@@ -2575,6 +2575,63 @@ fn sample_terrain_height(wx: f32, wz: f32) -> f32 {
     return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
 }
 
+struct SplatWeights8 {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+};
+
+fn unpack_splat_vec4(word: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(word & 255u),
+        f32((word >> 8u) & 255u),
+        f32((word >> 16u) & 255u),
+        f32((word >> 24u) & 255u),
+    ) / 255.0;
+}
+
+fn splat_weight_at(sw: SplatWeights8, i: u32) -> f32 {
+    let v = select(sw.lo, sw.hi, i >= 4u);
+    switch (i & 3u) {
+        case 0u: { return v.x; }
+        case 1u: { return v.y; }
+        case 2u: { return v.z; }
+        default: { return v.w; }
+    }
+}
+
+fn sample_terrain_splat_weights(wx: f32, wz: f32) -> SplatWeights8 {
+    var out: SplatWeights8;
+    out.lo = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    out.hi = vec4<f32>(0.0);
+    let cx = i32(floor((wx + 128.0) / 256.0));
+    let cz = i32(floor((wz + 128.0) / 256.0));
+    let base = find_tile_base(cx, cz);
+    if (base < 0) {
+        return out;
+    }
+    let lx = clamp(wx - f32(cx) * 256.0 + 128.0, 0.0, 256.0);
+    let lz = clamp(wz - f32(cz) * 256.0 + 128.0, 0.0, 256.0);
+    let x0 = min(i32(floor(lx)), 255);
+    let z0 = min(i32(floor(lz)), 255);
+    let tx = lx - f32(x0);
+    let tz = lz - f32(z0);
+    let s00 = tile_samples[base + z0 * 257 + x0];
+    let s10 = tile_samples[base + z0 * 257 + (x0 + 1)];
+    let s01 = tile_samples[base + (z0 + 1) * 257 + x0];
+    let s11 = tile_samples[base + (z0 + 1) * 257 + (x0 + 1)];
+    out.lo = mix(
+        mix(unpack_splat_vec4(s00.splat_lo), unpack_splat_vec4(s10.splat_lo), tx),
+        mix(unpack_splat_vec4(s01.splat_lo), unpack_splat_vec4(s11.splat_lo), tx),
+        tz,
+    );
+    out.hi = mix(
+        mix(unpack_splat_vec4(s00.splat_hi), unpack_splat_vec4(s10.splat_hi), tx),
+        mix(unpack_splat_vec4(s01.splat_hi), unpack_splat_vec4(s11.splat_hi), tx),
+        tz,
+    );
+    return out;
+}
+
 fn sample_terrain_splats(wx: f32, wz: f32) -> vec2<u32> {
     let cx = i32(floor((wx + 128.0) / 256.0));
     let cz = i32(floor((wz + 128.0) / 256.0));
@@ -2676,30 +2733,26 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
     let h_u = sample_terrain_height(wx, wz + eps);
     let n = normalize(vec3<f32>(h_l - h_r, 2.0 * eps, h_d - h_u));
 
-    let sp = sample_terrain_splats(wx, wz);
-    var scores: array<f32, 8>;
+    let sp_w = sample_terrain_splat_weights(wx, wz);
     var peak = -100.0;
-    let tri_noise = fract(sin(dot(vec2<f32>(wx, wz), vec2<f32>(0.173, 0.291))) * 43758.5453) * 0.14;
+    let tri_noise = fract(sin(dot(vec2<f32>(wx, wz), vec2<f32>(0.173, 0.291))) * 43758.5453) * 0.10;
     for (var i = 0u; i < 8u; i = i + 1u) {
-        let shift = (i & 3u) * 8u;
-        let word = select(sp.x, sp.y, i >= 4u);
-        let w = f32((word >> shift) & 255u) / 255.0;
-        if (w <= 0.002) {
-            scores[i] = -100.0;
-        } else {
-            let sc = w + splat_palette[i].metal_scale_hbias.z + tri_noise;
-            scores[i] = sc;
-            peak = max(peak, sc);
+        let w = splat_weight_at(sp_w, i);
+        if (w > 0.002) {
+            peak = max(peak, w + splat_palette[i].metal_scale_hbias.z + tri_noise);
         }
     }
     let cut = peak - 0.18;
+    let grain = 0.86 + 0.28 * fract(sin(dot(vec2<f32>(wx, wz) * 1.37, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     var albedo = vec3<f32>(0.0);
     var rough = 0.0;
     var metal = 0.0;
     var wsum = 0.0;
     for (var i = 0u; i < 8u; i = i + 1u) {
-        let bw = max(scores[i] - cut, 0.0);
-        albedo += splat_palette[i].albedo_rough.rgb * bw;
+        let w = splat_weight_at(sp_w, i);
+        let sc = select(-100.0, w + splat_palette[i].metal_scale_hbias.z + tri_noise, w > 0.002);
+        let bw = max(sc - cut, 0.0);
+        albedo += splat_palette[i].albedo_rough.rgb * grain * bw;
         rough += splat_palette[i].albedo_rough.w * bw;
         metal += splat_palette[i].metal_scale_hbias.x * bw;
         wsum += bw;
@@ -2764,6 +2817,224 @@ fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
 }
 "#;
+
+const TERRAIN_CLIPMAP_SHADE_TAIL_WGSL: &str = r#"
+fn shade_terrain_clipmap_pbr_core(in: TerVsOut, n: vec3<f32>, albedo: vec3<f32>, rough: f32, metal: f32) -> vec4<f32> {
+    let v = normalize(-in.world_pos_rte);
+    let sun_l = normalize(-u_scene.sun_dir_intensity.xyz);
+    let view_dist = length(in.world_pos_rte);
+
+    var cascade = 3u;
+    if (view_dist < u_scene.csm_splits_view_z.x) {
+        cascade = 0u;
+    } else if (view_dist < u_scene.csm_splits_view_z.y) {
+        cascade = 1u;
+    } else if (view_dist < u_scene.csm_splits_view_z.z) {
+        cascade = 2u;
+    }
+    let lclip = u_scene.csm_view_proj[cascade] * vec4<f32>(in.world_pos_rte, 1.0);
+    let lproj = lclip.xyz / max(lclip.w, 1e-5);
+    let luv = vec2<f32>(lproj.x * 0.5 + 0.5, 0.5 - lproj.y * 0.5);
+    var shadow = 1.0;
+    if (all(luv >= vec2<f32>(0.01)) && all(luv <= vec2<f32>(0.99)) && lproj.z >= 0.0 && lproj.z <= 1.0) {
+        let q_off = vec2<f32>(f32(cascade & 1u) * 0.5, f32(cascade >> 1u) * 0.5);
+        shadow = textureSampleCompareLevel(t_shadow_atlas, s_shadow_cmp, q_off + luv * 0.5, lproj.z - 0.002);
+    }
+
+    let ndotl = max(dot(n, sun_l), 0.0);
+    let h_vec = normalize(v + sun_l);
+    let spec = pow(max(dot(n, h_vec), 0.0), mix(64.0, 6.0, rough)) * (0.04 + 0.5 * metal);
+    var hdr = (albedo * (1.0 - metal) * 0.31831 + vec3<f32>(spec)) * ndotl * u_scene.sun_color_time.rgb * u_scene.sun_dir_intensity.w * shadow;
+
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    hdr += albedo * mix(vec3<f32>(0.05, 0.06, 0.07), u_scene.ibl_ambient.rgb, hemi) * u_scene.ibl_ambient.w;
+
+    let vpos = (u_scene.view_mat * vec4<f32>(in.world_pos_rte, 1.0)).xyz;
+    let vz = max(-vpos.z, u_scene.viewport_and_z.z);
+    let sf = log(vz / u_scene.viewport_and_z.z) / max(log(u_scene.viewport_and_z.w / u_scene.viewport_and_z.z), 0.001);
+    let fz = clamp(u32(floor(sf * f32(FROXEL_Z))), 0u, FROXEL_Z - 1u);
+    let fx = clamp(u32((in.clip_pos.x / max(u_scene.viewport_and_z.x, 1.0)) * f32(FROXEL_X)), 0u, FROXEL_X - 1u);
+    let fy = clamp(u32((in.clip_pos.y / max(u_scene.viewport_and_z.y, 1.0)) * f32(FROXEL_Y)), 0u, FROXEL_Y - 1u);
+    let f_hdr = froxel_headers[(fz * FROXEL_Y + fy) * FROXEL_X + fx];
+    for (var li = 0u; li < f_hdr.y; li = li + 1u) {
+        let l = lights[froxel_indices[f_hdr.x + li]];
+        let to_l = l.pos_radius.xyz - in.world_pos_rte;
+        let ld = length(to_l);
+        if (ld < l.pos_radius.w && ld > 1e-4) {
+            let att = pow(clamp(1.0 - pow(ld / l.pos_radius.w, 4.0), 0.0, 1.0), 2.0) / (ld * ld + 1.0);
+            hdr += albedo * l.color_spot_outer.rgb * att * max(dot(n, to_l / ld), 0.0) * 0.31831;
+        }
+    }
+
+    let fog_t = 1.0 - exp(-pow(view_dist * u_scene.fog_color_density.w, 1.35));
+    hdr = mix(hdr, u_scene.fog_color_density.rgb, clamp(fog_t, 0.0, 0.92));
+    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
+}
+"#;
+
+/// Builds the Tier-1 Bindless (`binding_array<texture_2d<f32>, 64>`) GPU Geometry Clipmap Terrain WGSL shader!
+pub fn build_terrain_clipmap_bindless_wgsl() -> String {
+    let head = TERRAIN_CLIPMAP_PHASE3_WGSL
+        .split("@fragment\nfn fs_terrain_clipmap_pbr")
+        .next()
+        .unwrap_or(TERRAIN_CLIPMAP_PHASE3_WGSL);
+    format!(
+        "{head}\n{TERRAIN_CLIPMAP_SHADE_TAIL_WGSL}\n{}",
+        r#"
+@group(1) @binding(0) var t_mat_bindless: binding_array<texture_2d<f32>, 64>;
+@group(1) @binding(1) var s_mat_linear: sampler;
+
+@fragment
+fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
+    let wx = in.abs_xz_sp.x;
+    let wz = in.abs_xz_sp.y;
+    let wy = in.world_pos_rte.y + u_ter.cam_world_and_tiles.y;
+    let eps = max(in.abs_xz_sp.z * 0.5, 0.5);
+    let h_l = sample_terrain_height(wx - eps, wz);
+    let h_r = sample_terrain_height(wx + eps, wz);
+    let h_d = sample_terrain_height(wx, wz - eps);
+    let h_u = sample_terrain_height(wx, wz + eps);
+    let n = normalize(vec3<f32>(h_l - h_r, 2.0 * eps, h_d - h_u));
+
+    let sp_w = sample_terrain_splat_weights(wx, wz);
+    var peak = -100.0;
+    let tri_noise = fract(sin(dot(vec2<f32>(wx, wz), vec2<f32>(0.173, 0.291))) * 43758.5453) * 0.10;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let w = splat_weight_at(sp_w, i);
+        if (w > 0.002) {
+            peak = max(peak, w + splat_palette[i].metal_scale_hbias.z + tri_noise);
+        }
+    }
+    let cut = peak - 0.16;
+    let grain = 0.90 + 0.20 * fract(sin(dot(vec2<f32>(wx, wz) * 1.37, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let cliff_blend = clamp((0.78 - n.y) * 3.2, 0.0, 1.0);
+    let view_dist_px = length(in.world_pos_rte);
+    let world_m_per_px = (view_dist_px * 1.15) / max(u_scene.viewport_and_z.y, 256.0);
+    var albedo = vec3<f32>(0.0);
+    var rough = 0.0;
+    var metal = 0.0;
+    var wsum = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let w = splat_weight_at(sp_w, i);
+        let sc = select(-100.0, w + splat_palette[i].metal_scale_hbias.z + tri_noise, w > 0.002);
+        let bw = max(sc - cut, 0.0);
+        if (bw > 0.0005) {
+            var layer_alb = splat_palette[i].albedo_rough.rgb * grain;
+            let tex_flag = splat_palette[i].metal_scale_hbias.w;
+            if (tex_flag > 0.5) {
+                let slot = min(u32(tex_flag - 0.5), 63u);
+                let uv_s = max(splat_palette[i].metal_scale_hbias.y, 0.02);
+                let mip_est = clamp(log2(max(world_m_per_px * uv_s * 1024.0, 1.0)), 0.0, 8.0);
+                let uv_pl = vec2<f32>(wx, wz) * uv_s;
+                let tex_fine = textureSampleLevel(t_mat_bindless[slot], s_mat_linear, uv_pl, mip_est).rgb;
+                let tex_macro = textureSampleLevel(t_mat_bindless[slot], s_mat_linear, uv_pl * 0.23 + vec2<f32>(0.37, 0.61), min(mip_est + 1.5, 8.0)).rgb;
+                var tex_c = mix(tex_fine, tex_macro, 0.28);
+                if (cliff_blend > 0.02) {
+                    let uv_cl = select(vec2<f32>(wx, wy), vec2<f32>(wz, wy), abs(n.x) > abs(n.z)) * uv_s;
+                    let tex_cl = textureSampleLevel(t_mat_bindless[slot], s_mat_linear, uv_cl, mip_est).rgb;
+                    tex_c = mix(tex_c, tex_cl, cliff_blend);
+                }
+                layer_alb = tex_c * (splat_palette[i].albedo_rough.rgb * 2.6 + vec3<f32>(0.06));
+            }
+            albedo += layer_alb * bw;
+            rough += splat_palette[i].albedo_rough.w * bw;
+            metal += splat_palette[i].metal_scale_hbias.x * bw;
+            wsum += bw;
+        }
+    }
+    if (wsum > 1e-5) {
+        albedo /= wsum;
+        rough /= wsum;
+        metal /= wsum;
+    } else {
+        albedo = splat_palette[0].albedo_rough.rgb;
+        rough = 0.85;
+    }
+    return shade_terrain_clipmap_pbr_core(in, n, albedo, rough, metal);
+}
+"#
+    )
+}
+
+/// Builds the Portable (`texture_2d_array<f32>`) GPU Geometry Clipmap Terrain WGSL shader!
+pub fn build_terrain_clipmap_portable_wgsl() -> String {
+    let head = TERRAIN_CLIPMAP_PHASE3_WGSL
+        .split("@fragment\nfn fs_terrain_clipmap_pbr")
+        .next()
+        .unwrap_or(TERRAIN_CLIPMAP_PHASE3_WGSL);
+    format!(
+        "{head}\n{TERRAIN_CLIPMAP_SHADE_TAIL_WGSL}\n{}",
+        r#"
+@group(1) @binding(0) var t_mat_array: texture_2d_array<f32>;
+@group(1) @binding(1) var s_mat_linear: sampler;
+
+@fragment
+fn fs_terrain_clipmap_pbr(in: TerVsOut) -> @location(0) vec4<f32> {
+    let wx = in.abs_xz_sp.x;
+    let wz = in.abs_xz_sp.y;
+    let wy = in.world_pos_rte.y + u_ter.cam_world_and_tiles.y;
+    let eps = max(in.abs_xz_sp.z * 0.5, 0.5);
+    let h_l = sample_terrain_height(wx - eps, wz);
+    let h_r = sample_terrain_height(wx + eps, wz);
+    let h_d = sample_terrain_height(wx, wz - eps);
+    let h_u = sample_terrain_height(wx, wz + eps);
+    let n = normalize(vec3<f32>(h_l - h_r, 2.0 * eps, h_d - h_u));
+
+    let sp_w = sample_terrain_splat_weights(wx, wz);
+    var peak = -100.0;
+    let tri_noise = fract(sin(dot(vec2<f32>(wx, wz), vec2<f32>(0.173, 0.291))) * 43758.5453) * 0.10;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let w = splat_weight_at(sp_w, i);
+        if (w > 0.002) {
+            peak = max(peak, w + splat_palette[i].metal_scale_hbias.z + tri_noise);
+        }
+    }
+    let cut = peak - 0.18;
+    let grain = 0.86 + 0.28 * fract(sin(dot(vec2<f32>(wx, wz) * 1.37, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let cliff_blend = clamp((0.78 - n.y) * 3.2, 0.0, 1.0);
+    let max_layer = i32(max(textureNumLayers(t_mat_array), 1u)) - 1;
+    var albedo = vec3<f32>(0.0);
+    var rough = 0.0;
+    var metal = 0.0;
+    var wsum = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let w = splat_weight_at(sp_w, i);
+        let sc = select(-100.0, w + splat_palette[i].metal_scale_hbias.z + tri_noise, w > 0.002);
+        let bw = max(sc - cut, 0.0);
+        if (bw > 0.0005) {
+            var layer_alb = splat_palette[i].albedo_rough.rgb * grain;
+            let tex_flag = splat_palette[i].metal_scale_hbias.w;
+            if (tex_flag > 0.5) {
+                let slot = clamp(i32(tex_flag - 0.5), 0, max_layer);
+                let uv_s = max(splat_palette[i].metal_scale_hbias.y, 0.02);
+                let uv_pl = vec2<f32>(wx, wz) * uv_s;
+                var tex_c = textureSampleLevel(t_mat_array, s_mat_linear, uv_pl, slot, 0.0).rgb;
+                if (cliff_blend > 0.02) {
+                    let uv_cl = select(vec2<f32>(wx, wy), vec2<f32>(wz, wy), abs(n.x) > abs(n.z)) * uv_s;
+                    let tex_cl = textureSampleLevel(t_mat_array, s_mat_linear, uv_cl, slot, 0.0).rgb;
+                    tex_c = mix(tex_c, tex_cl, cliff_blend);
+                }
+                layer_alb = mix(splat_palette[i].albedo_rough.rgb, tex_c * (splat_palette[i].albedo_rough.rgb * 2.1 + vec3<f32>(0.18)), 0.72);
+            }
+            albedo += layer_alb * bw;
+            rough += splat_palette[i].albedo_rough.w * bw;
+            metal += splat_palette[i].metal_scale_hbias.x * bw;
+            wsum += bw;
+        }
+    }
+    if (wsum > 1e-5) {
+        albedo /= wsum;
+        rough /= wsum;
+        metal /= wsum;
+    } else {
+        albedo = splat_palette[0].albedo_rough.rgb;
+        rough = 0.85;
+    }
+    return shade_terrain_clipmap_pbr_core(in, n, albedo, rough, metal);
+}
+"#
+    )
+}
 
 /// Post-Tonemap sRGB 3D Gizmos & Oriented (`yaw_deg`) Informative Volume Wireframe Shader!
 pub const POST_TONEMAP_LINE_PHASE3_WGSL: &str = r#"

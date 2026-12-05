@@ -1,0 +1,26 @@
+BlueprintDoc(
+    id: "bp/curious_fox",
+    schema_version: 2,
+    target_archetype: "red_fox",
+    state_machine: StateMachineDef(
+        initial: "Foraging",
+        states: {
+            "Foraging": StateDef(
+                on_tick: [
+                    SenseRadius(tag: "Player", radius: "@cfg.wildlife.fox_curiosity_radius", out: "explorer"),
+                    IfHas(var: "explorer", then: [
+                        Transition("Watching"),
+                    ]),
+                ],
+            ),
+            "Watching": StateDef(
+                on_tick: [
+                    RotateToward(target: "explorer", speed_deg: 140.0),
+                    IfLostTarget(target: "explorer", timeout: 3.5, then: [
+                        Transition("Foraging"),
+                    ]),
+                ],
+            ),
+        },
+    ),
+)

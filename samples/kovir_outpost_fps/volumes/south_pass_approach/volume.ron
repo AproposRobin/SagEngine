@@ -1,0 +1,17 @@
+InformativeVolume(
+    id: "vol/south_pass_approach",
+    name: "South Kovir Mountain Pass Approach",
+    shape: OrientedBox(center: (0.0, 9.0, 16.0), half_extents: (22.0, 8.0, 20.0), yaw_deg: 0.0),
+    brief_path: "brief.md",
+    ref_images: [],
+    constraints: VolumeConstraints(
+        traversal_clearance_min_m: 1.8,
+        max_jump_gap_m: 3.2,
+        max_dynamic_entities: 24,
+        role_tags: ["player_entry", "alpine_road", "crossbow_sightline"],
+        portals: [
+            PortalDef(name: "courtyard_north", pos: (0.0, 5.5, -4.0), facing_deg: 0.0),
+        ],
+    ),
+    locked: false,
+)

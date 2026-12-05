@@ -87,7 +87,7 @@ fn default_start_level() -> String {
     "world/levels/arena_01.ron".to_string()
 }
 
-use sag_terrain::{TerrainBrushStroke, TerrainCellTile, TerrainSculptKind, TerrainWorld};
+use sag_terrain::{TerrainBrushStroke, TerrainSculptKind, TerrainWorld};
 use sag_world::PhysicsWorld;
 
 fn map_terrain_bus_op_kind(kind: crate::protocol::TerrainBusOpKind) -> TerrainSculptKind {
@@ -103,29 +103,7 @@ fn map_terrain_bus_op_kind(kind: crate::protocol::TerrainBusOpKind) -> TerrainSc
 }
 
 fn load_terrain_tiles_from_project(root: &Path, physics: &mut PhysicsWorld) -> TerrainWorld {
-    let mut terrain = TerrainWorld::default();
-    let tdir = root.join(".sag_cache").join("terrain");
-    if let Ok(entries) = std::fs::read_dir(&tdir) {
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("sagter"))
-            })
-            .collect();
-        paths.sort();
-        for p in paths {
-            if let Ok(bytes) = std::fs::read(&p) {
-                if let Ok(tile) = TerrainCellTile::from_sagter_bytes(&bytes) {
-                    terrain.insert_tile(tile);
-                }
-            }
-        }
-        let _ = terrain.sync_dirty_cells_to_physics(physics);
-    }
-    terrain
+    TerrainWorld::load_from_project_dir(root, physics)
 }
 
 const MAX_UNDO_BATCH_SNAPSHOTS: usize = 64;

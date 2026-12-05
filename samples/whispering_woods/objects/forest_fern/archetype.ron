@@ -1,0 +1,43 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "forest_fern",
+    display_name: "Sunlit Woodland Fern Cluster",
+    semantic_role: Environment,
+    config_refs: [],
+    bounds_local: Aabb(
+        min: (
+            -1.0235264,
+            0.0,
+            -1.0393159,
+        ),
+        max: (
+            1.0235264,
+            0.86,
+            1.0393159,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: None,
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://foliage/forest_fern"),
+)

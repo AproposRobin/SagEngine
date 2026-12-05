@@ -1,0 +1,68 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "timber_wolf",
+    display_name: "Prowling Timber Wolf",
+    semantic_role: Character,
+    config_refs: [
+        "wildlife",
+    ],
+    bounds_local: Aabb(
+        min: (
+            -0.19255894,
+            0.0,
+            -0.78910315,
+        ),
+        max: (
+            0.19255894,
+            0.95,
+            0.78910315,
+        ),
+    ),
+    pivot: BottomCenter,
+    collider: Capsule(
+        radius: 0.35,
+        half_height: 0.35,
+    ),
+    components: {},
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(
+                bevel: 0.06,
+                grid_scale_m: 1.0,
+            ),
+            override_file: Some("overrides/mesh.glb"),
+            auto_fit_mode: UniformPreserveAspect,
+            budgets: MeshBudget(
+                max_triangles_pc: 32000,
+                max_triangles_mobile: 8000,
+                max_tex_dim: 1024,
+            ),
+        ),
+        materials: {},
+        audio: {},
+        vfx: {},
+    ),
+    sockets: [
+        SocketDef(
+            name: "head_look",
+            translation: (
+                0.0,
+                0.76,
+                -0.68,
+            ),
+            rotation_quat: (
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            scale: (
+                1.0,
+                1.0,
+                1.0,
+            ),
+        ),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://wildlife/timber_wolf"),
+)
