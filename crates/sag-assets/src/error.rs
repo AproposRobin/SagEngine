@@ -35,4 +35,7 @@ pub enum AssetError {
 
     #[error("unsupported asset format: {0}")]
     UnsupportedFormat(String),
+
+    #[error("invalid archetype_id '{0}': expected safe ASCII slug without path separators or '..'")]
+    InvalidArchetypeId(String),
 }

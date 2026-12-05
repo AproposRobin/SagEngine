@@ -13,8 +13,9 @@ pub use shaders::{
 };
 pub use types::{
     entity_id_to_rgb, rgb_to_hex, CameraMode, CameraUniformData, DirectionalLightInput,
-    MeshInstanceInput, PointLightInput, RenderError, RenderFrameInput, RenderStats,
-    SpriteInstance2D, VisionCaptureRequest, VisionCaptureResult, VisionPassKind, VolumeOverlayBox,
+    GizmoAxisId, GizmoDrawSpec, GizmoModeKind, MeshInstanceInput, PointLightInput, RenderError,
+    RenderFrameInput, RenderStats, SemanticLegendEntry, SpriteInstance2D, ViewportRect,
+    VisionCaptureRequest, VisionCaptureResult, VisionPassKind, VolumeOverlayBox,
     HIGHLIGHT_HUMAN_LOCKED, HIGHLIGHT_NONE, HIGHLIGHT_SELECTED, HIGHLIGHT_UNREVIEWED_ADDED,
     HIGHLIGHT_UNREVIEWED_MODIFIED, MAX_POINT_LIGHTS,
 };
@@ -381,5 +382,40 @@ mod tests {
             "semantic legend should contain entity 101: {:?}",
             capture.semantic_legend
         );
+
+        // v2.0 Studio viewport scissor, rotated volume, 3D gizmo pass, and dirty-only ObjectEditorPreview!
+        renderer.set_viewport_rect(Some(ViewportRect {
+            x: 16,
+            y: 12,
+            width: 200,
+            height: 110,
+        }));
+        let mut yaws = std::collections::BTreeMap::new();
+        yaws.insert("vol_arena".to_string(), 35.0);
+        renderer.set_volume_yaws(yaws);
+        renderer.set_gizmo_overlay(Some(GizmoDrawSpec {
+            origin: Vec3::new(0.0, 1.0, 0.0),
+            rotation: glam::Quat::IDENTITY,
+            world_scale: 1.0,
+            mode: GizmoModeKind::Move,
+            active_axis: GizmoAxisId::X,
+        }));
+        renderer
+            .render_frame(&frame, &registry)
+            .expect("render frame with scissor + gizmo + rotated volume");
+
+        // Dirty-only ObjectEditorPreview: first call renders (`true`), second identical call skips (`false` -> 0.0ms)!
+        let (_, rendered_first) = renderer
+            .render_object_preview_if_dirty("slot://env/pillar", 0.5, 0.35, 4.0, 256, false, &registry)
+            .expect("object preview first");
+        assert!(rendered_first, "first preview call must render");
+        let (_, rendered_second) = renderer
+            .render_object_preview_if_dirty("slot://env/pillar", 0.5, 0.35, 4.0, 256, false, &registry)
+            .expect("object preview second");
+        assert!(!rendered_second, "clean preview call must skip GPU pass (0.0ms)");
+        let (_, rendered_orbited) = renderer
+            .render_object_preview_if_dirty("slot://env/pillar", 0.85, 0.35, 4.0, 256, false, &registry)
+            .expect("object preview orbited");
+        assert!(rendered_orbited, "orbit yaw change must mark preview dirty");
     }
 }

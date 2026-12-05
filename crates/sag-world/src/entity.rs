@@ -122,7 +122,21 @@ impl SocketHash {
 /// `0` = Editor, `1` = Server dynamic, `2..=254` = `WorldCell` streaming, `255` = Client local),
 /// reserving `u64::MAX` (`slot == u32::MAX, gen == 0x00FF_FFFF, partition == 255`) for [`Self::INVALID`].
 /// All mutable entity flags (`FLAG16_*`) reside exclusively in [`EntityMeta`] inside CoW [`EntityMetaPage`]s.
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default, Serialize, Deserialize)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    Debug,
+    Default,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+    Serialize,
+    Deserialize,
+)]
 #[repr(transparent)]
 pub struct EntityId(pub u64);
 

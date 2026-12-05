@@ -1,0 +1,17 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "arena_wall",
+    display_name: "Arena Wall",
+    semantic_role: Environment,
+    bounds_local: Aabb(min: (-2.0, 0.0, -0.4), max: (2.0, 4.5, 0.4)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (2.0, 2.25, 0.4)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: ChamferedBox(bevel: 0.06, grid_scale_m: 1.0)),
+    ),
+    sockets: [
+        SocketDef(name: "top_trim", translation: (0.0, 4.5, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://env/arena_wall"),
+)

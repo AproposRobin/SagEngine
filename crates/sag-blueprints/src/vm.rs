@@ -235,6 +235,16 @@ impl BlueprintVm {
         self.blueprints.insert(doc.id.clone(), doc);
     }
 
+    /// Removes a [`BlueprintDoc`] and any attached entity runtimes referencing `id`.
+    pub fn remove_blueprint(&mut self, id: &str) -> bool {
+        self.compiled.remove(id);
+        let removed = self.blueprints.remove(id).is_some();
+        if removed {
+            self.runtimes.retain(|_, rt| rt.blueprint_id != id);
+        }
+        removed
+    }
+
     /// Returns the pre-compiled flat bytecode for `id`, if registered.
     #[inline]
     pub fn compiled(&self, id: &str) -> Option<&Arc<CompiledBlueprint>> {

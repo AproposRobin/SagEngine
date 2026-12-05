@@ -9,6 +9,7 @@
 //!   standalone runtime with statically linked native plugins (`player_dash`) and zero
 //!   `sag-director`, `sag-bus`, or `wasmtime` dependencies.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -16,7 +17,11 @@ use glam::{Quat, Vec3};
 use sag_assets::AssetOverrideWatcher;
 #[cfg(any(not(feature = "bus"), feature = "render"))]
 use sag_assets::AssetRegistry;
-use sag_blueprints::BlueprintVm;
+use sag_audio::{
+    AudioBackend, KiraAudioBackend, MultiPieAudioFocusRouter, NullAudioBackend, SpatialVoiceParams,
+    SynthPreset,
+};
+use sag_blueprints::{BlueprintVm, BpEvent};
 use sag_config::{ConfigStore, ConfigWatcher};
 #[cfg(not(feature = "bus"))]
 use sag_kernel::FixedClock;
@@ -25,14 +30,14 @@ use sag_kernel::{
     SystemDescriptor, TickDag, TickGroup,
 };
 use sag_sdk::{ACTION_DASH, ACTION_FIRE, ACTION_JUMP};
-#[cfg(not(feature = "bus"))]
-use sag_world::PhysicsWorld;
 use sag_world::{
-    ArchetypeChunk, BodyKind, DashState, EntityId, GlobalTransform, LocalTransform, PhysicsBody,
-    PlayerControlled, Velocity, World, WorldPos, COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM,
-    COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED, COMP_BIT_VELOCITY,
-    COMP_BIT_WORLD_POS, COMP_ID_DASH_STATE, COMP_ID_LOCAL_TRANSFORM, COMP_ID_PLAYER_CONTROLLED,
-    COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY,
+    ArchetypeChunk, BodyKind, DashState, EntityId, GlobalTransform, LocalTransform, Pawn,
+    PhysicsBody, PhysicsWorld, PieLaunchConfig, PieStartReport, PlayerControlled, Velocity, World,
+    WorldInstanceId, WorldManager, WorldPos, COMP_BIT_ARCHETYPE_INSTANCE, COMP_BIT_DASH_STATE,
+    COMP_BIT_GLOBAL_TRANSFORM, COMP_BIT_LOCAL_TRANSFORM, COMP_BIT_PAWN, COMP_BIT_PHYSICS_BODY,
+    COMP_BIT_PLAYER_CONTROLLED, COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS,
+    COMP_ID_ARCHETYPE_INSTANCE, COMP_ID_DASH_STATE, COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN,
+    COMP_ID_PLAYER_CONTROLLED, COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY,
 };
 use thiserror::Error;
 
@@ -43,7 +48,7 @@ use std::sync::Arc;
 #[cfg(feature = "bus")]
 use parking_lot::RwLock;
 #[cfg(feature = "bus")]
-use sag_bus::{BusDaemon, CustomRpcHandler, ProjectRuntime};
+use sag_bus::{BusDaemon, CustomRpcHandler, ProjectRuntime, PublishedWorldView};
 
 #[cfg(feature = "wasm-plugins")]
 use parking_lot::Mutex;
@@ -222,7 +227,7 @@ impl StandaloneRuntime {
         let _ = configs.load_dir()?;
 
         let mut assets = AssetRegistry::new(root);
-        if assets.slots_path().is_file() {
+        if assets.slots_path().is_file() || root.join("objects").is_dir() {
             assets.load_all()?;
         }
 
@@ -305,6 +310,11 @@ pub struct EngineRunner {
     #[cfg(feature = "bus")]
     daemon: Option<BusDaemon>,
 
+    pie_manager: Option<WorldManager>,
+    pie_runtimes: BTreeMap<WorldInstanceId, (PhysicsWorld, BlueprintVm)>,
+    focused_pie_instance: WorldInstanceId,
+    audio_router: MultiPieAudioFocusRouter,
+
     job_pool: &'static JobPool,
     frame_arena: PagedFrameArena,
     profiler: RollingProfiler,
@@ -336,8 +346,26 @@ impl EngineRunner {
             };
 
             let ovr_dir = project_root.join("assets").join("overrides");
-            let aw = if ovr_dir.is_dir() {
-                match AssetOverrideWatcher::new(&ovr_dir) {
+            let obj_dir = project_root.join("objects");
+            let aw = if ovr_dir.is_dir() || obj_dir.is_dir() {
+                let watch_res = {
+                    #[cfg(feature = "bus")]
+                    {
+                        let rt = runtime.read();
+                        AssetOverrideWatcher::watch_registry_async(
+                            &rt.assets,
+                            std::time::Duration::from_millis(100),
+                        )
+                    }
+                    #[cfg(not(feature = "bus"))]
+                    {
+                        AssetOverrideWatcher::watch_registry_async(
+                            &runtime.assets,
+                            std::time::Duration::from_millis(100),
+                        )
+                    }
+                };
+                match watch_res {
                     Ok(w) => Some(w),
                     Err(err) => {
                         tracing::warn!(error = %err, "Failed to start AssetOverrideWatcher");
@@ -418,6 +446,14 @@ impl EngineRunner {
         #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
         let static_plugins: Vec<Box<dyn SagBatchPlugin>> = Vec::new();
 
+        let mut audio_router = MultiPieAudioFocusRouter::new("default");
+        let audio_backend: Box<dyn AudioBackend> = if start_watchers {
+            Box::new(KiraAudioBackend::new_or_fallback())
+        } else {
+            Box::new(NullAudioBackend::new())
+        };
+        audio_router.register_instance("default", audio_backend);
+
         Ok(Self {
             runtime,
             #[cfg(feature = "wasm-plugins")]
@@ -430,6 +466,10 @@ impl EngineRunner {
             asset_watcher,
             #[cfg(feature = "bus")]
             daemon: None,
+            pie_manager: None,
+            pie_runtimes: BTreeMap::new(),
+            focused_pie_instance: WorldInstanceId::EditorAuthored,
+            audio_router,
             job_pool: JobPool::global(),
             frame_arena: PagedFrameArena::default(),
             profiler: RollingProfiler::new(),
@@ -508,6 +548,155 @@ impl EngineRunner {
         self.daemon.as_ref().map(BusDaemon::addr)
     }
 
+    /// Returns the ephemeral Open-for-Connect session token when `BusDaemon` is active.
+    #[cfg(feature = "bus")]
+    #[allow(dead_code)]
+    pub fn daemon_session_token(&self) -> Option<String> {
+        self.daemon.as_ref().map(|d| d.session_token().to_string())
+    }
+
+    /// Returns the primary connected CLI coding agent (`90s` renewable lease) when `BusDaemon` is active.
+    #[cfg(feature = "bus")]
+    #[allow(dead_code)]
+    pub fn daemon_primary_agent(&self) -> Option<String> {
+        self.daemon
+            .as_ref()
+            .and_then(|d| d.leases().primary_agent())
+    }
+
+    /// Publishes the latest `editor` [`PublishedWorldView`] to `BusDaemon`'s wait-free `InstanceRouter`.
+    #[cfg(feature = "bus")]
+    #[allow(dead_code)]
+    pub fn sync_daemon_editor_view(&self) {
+        if let Some(ref daemon) = self.daemon {
+            let rt = self.runtime.read();
+            daemon.sync_published_editor(&rt);
+        }
+    }
+
+    /// Returns `true` when one or more CoW Play-In-Editor world forks are active.
+    #[inline]
+    pub fn is_pie_active(&self) -> bool {
+        self.pie_manager
+            .as_ref()
+            .is_some_and(WorldManager::is_pie_active)
+    }
+
+    /// Forks `EditorAuthored` into isolated CoW `Pie*` world instance(s) (`< 5 ms` @ `500k` entities),
+    /// spawns/possesses `PlayerController -> Pawn` per `GameModeRules`, and routes physics & audio
+    /// to the focused PIE fork while leaving `EditorAuthored` untouched (`TDD-004` §2).
+    pub fn launch_pie(&mut self, cfg: &PieLaunchConfig) -> Result<PieStartReport, AppError> {
+        let (editor_snapshot, game_mode, forked_phys_proto, bp_proto, editor_body_count) = {
+            #[cfg(feature = "bus")]
+            let rt = self.runtime.read();
+            #[cfg(not(feature = "bus"))]
+            let rt = &self.runtime;
+            (
+                rt.world.fork_snapshot(),
+                rt.world.game_mode_rules().cloned().unwrap_or_default(),
+                rt.physics.fork_for_pie(),
+                rt.blueprints.clone(),
+                rt.physics.body_count(),
+            )
+        };
+        let mut wm = WorldManager::new(editor_snapshot);
+        wm.set_game_mode(game_mode);
+        let report = wm.start_pie(cfg.clone())?;
+
+        let primary = report
+            .instances_spawned
+            .iter()
+            .copied()
+            .find(|id| matches!(id, WorldInstanceId::PieStandalone | WorldInstanceId::PieClient(0)))
+            .or_else(|| report.instances_spawned.first().copied())
+            .unwrap_or(WorldInstanceId::PieStandalone);
+        self.focused_pie_instance = primary;
+
+        self.pie_runtimes.clear();
+        for &inst_id in &report.instances_spawned {
+            self.audio_router
+                .register_instance(inst_id.as_cli_slug(), Box::new(NullAudioBackend::new()));
+            if let Some(pw) = wm.instance(inst_id) {
+                let mut pie_phys = forked_phys_proto.fork_for_pie();
+                if editor_body_count <= 50_000 {
+                    pie_phys.rebuild_from_world(pw);
+                }
+                let mut pie_bp = bp_proto.clone();
+                pie_bp.sync_from_world(pw);
+
+                #[cfg(feature = "bus")]
+                if let Some(ref daemon) = self.daemon {
+                    if let Ok(editor_view) = daemon.router().load(Some("editor")) {
+                        let slug = inst_id.as_cli_slug();
+                        let view = PublishedWorldView::from_world_instance(
+                            slug.clone(),
+                            pw,
+                            &pie_phys,
+                            &editor_view,
+                        );
+                        daemon.router().publish_instance(&slug, view);
+                    }
+                }
+                self.pie_runtimes.insert(inst_id, (pie_phys, pie_bp));
+            }
+        }
+        self.audio_router
+            .set_focused_instance(primary.as_cli_slug());
+
+        self.pie_manager = Some(wm);
+        Ok(report)
+    }
+
+    /// Stops all active CoW PIE forks (`< 3 ms`) without clobbering `EditorAuthored` or concurrent `world.tx` edits.
+    pub fn stop_pie(&mut self) {
+        if let Some(mut wm) = self.pie_manager.take() {
+            for inst_id in wm.active_instance_ids() {
+                if !inst_id.is_editor() {
+                    self.audio_router.remove_instance(&inst_id.as_cli_slug());
+                }
+            }
+            let _ = wm.stop_pie();
+        }
+        self.pie_runtimes.clear();
+        self.focused_pie_instance = WorldInstanceId::EditorAuthored;
+        self.audio_router.set_focused_instance("default");
+        #[cfg(feature = "bus")]
+        if let Some(ref daemon) = self.daemon {
+            daemon.router().clear_pie_instances();
+        }
+    }
+
+    /// Routes Multi-PIE audio solo focus & viewport camera to `PieClient(player_idx)`.
+    pub fn set_pie_audio_focus(&mut self, player_idx: u8) {
+        if let Some(ref wm) = self.pie_manager {
+            let candidate = WorldInstanceId::PieClient(player_idx);
+            if wm.instance(candidate).is_some() {
+                self.focused_pie_instance = candidate;
+                self.audio_router
+                    .set_focused_instance(candidate.as_cli_slug());
+            }
+        }
+    }
+
+    /// Stage-1-only ingest for paused `ViewportBrowse` (`Tick 0`): drains config/asset hot-reloads
+    /// and syncs `GlobalTransform` hierarchy without advancing simulation ticks (`TDD-003` §1 & §3).
+    pub fn ingest_only_editor(&mut self) {
+        #[cfg(feature = "bus")]
+        let mut rt_guard = self.runtime.write();
+        #[cfg(feature = "bus")]
+        let rt = &mut *rt_guard;
+        #[cfg(not(feature = "bus"))]
+        let rt = &mut self.runtime;
+
+        if let Some(ref cw) = self.config_watcher {
+            let _ = cw.drain_reloads(&mut rt.configs);
+        }
+        if let Some(ref aw) = self.asset_watcher {
+            let _ = aw.drain_changes(&mut rt.assets);
+        }
+        rt.world.sync_hierarchy_with_pool(self.job_pool);
+    }
+
     /// Exposes the shared `ProjectRuntime` lock for `sag-director` UI & actions.
     #[cfg(feature = "bus")]
     #[allow(dead_code)]
@@ -565,36 +754,44 @@ impl EngineRunner {
                 300,
             ));
 
-            // Stage 2: FixedSimPre (advance tick + apply player locomotion input)
+            // Select active simulation world & isolated physics/blueprints:
+            // CoW PieWorldMut fork + pie_runtimes when PIE is active, else rt.world + rt.physics + rt.blueprints!
+            let focused_pie = self.focused_pie_instance;
+            let mut pie_guard = self
+                .pie_manager
+                .as_mut()
+                .and_then(|wm| wm.pie_mut(focused_pie));
+            let is_pie_step = pie_guard.is_some();
+            if is_pie_step && !self.pie_runtimes.contains_key(&focused_pie) {
+                let mut p = rt.physics.fork_for_pie();
+                let mut bp = rt.blueprints.clone();
+                if let Some(ref mut pw) = pie_guard {
+                    if rt.physics.body_count() <= 50_000 {
+                        p.rebuild_from_world(pw.world_mut());
+                    }
+                    bp.sync_from_world(pw.world_mut());
+                }
+                self.pie_runtimes.insert(focused_pie, (p, bp));
+            }
+            let (sim_world, sim_phys, sim_bp): (&mut World, &mut PhysicsWorld, &mut BlueprintVm) =
+                match pie_guard {
+                    Some(ref mut pw) => {
+                        let (p, bp) = self
+                            .pie_runtimes
+                            .get_mut(&focused_pie)
+                            .expect("inserted above");
+                        p.gravity = Vec3::new(0.0, -gravity, 0.0);
+                        (pw.world_mut(), p, bp)
+                    }
+                    None => (&mut rt.world, &mut rt.physics, &mut rt.blueprints),
+                };
+
+            // Stage 2: FixedSimPre (advance tick + controller->pawn input routing + KCC + locomotion)
             let t1 = Instant::now();
-            current_tick = rt.world.advance_tick();
-            rt.clock.tick = current_tick;
-            apply_player_input(&mut rt.world, &rt.configs, input, dt);
-            let pre_us = t1.elapsed().as_micros() as u64;
-            systems.push(self.profiler.record_system(
-                "fixed_sim_pre",
-                TickGroup::FixedSimPre,
-                pre_us,
-                500,
-            ));
-
-            // Stage 3: FixedSimBlueprints (auto-attach + deterministic BlueprintVm tick)
-            let t2 = Instant::now();
-            sync_blueprint_attachments(&rt.world, &mut rt.blueprints);
-            let bp_events = rt
-                .blueprints
-                .tick_all(&mut rt.world, &rt.physics, &rt.configs, dt);
-            bp_events_count = bp_events.len();
-            let bp_us = t2.elapsed().as_micros() as u64;
-            systems.push(self.profiler.record_system(
-                "fixed_sim_blueprints",
-                TickGroup::FixedSimBlueprints,
-                bp_us,
-                2_000,
-            ));
-
-            // Stage 4: FixedSimPlugins (WASM sandbox in dev, static native v2/v1 in shipping-static)
-            let t3 = Instant::now();
+            current_tick = sim_world.advance_tick();
+            if !is_pie_step {
+                rt.clock.tick = current_tick;
+            }
             let mut action_bits = 0u32;
             if input.dash_pressed {
                 action_bits |= ACTION_DASH;
@@ -605,7 +802,50 @@ impl EngineRunner {
             if input.fire_pressed {
                 action_bits |= ACTION_FIRE;
             }
+            let sdk_inp = sag_sdk::InputFrame {
+                tick: current_tick as u32,
+                action_bits,
+                move_x_i8: (input.move_dir.x.clamp(-1.0, 1.0) * 127.0) as i8,
+                move_z_i8: (input.move_dir.z.clamp(-1.0, 1.0) * 127.0) as i8,
+                ..sag_sdk::InputFrame::default()
+            };
+            sim_world.route_controller_inputs(&[(0, sdk_inp)]);
+            sim_world.step_kcc_pawns(dt, gravity);
+            apply_player_input(sim_world, &rt.configs, input, dt);
+            let pre_us = t1.elapsed().as_micros() as u64;
+            systems.push(self.profiler.record_system(
+                "fixed_sim_pre",
+                TickGroup::FixedSimPre,
+                pre_us,
+                500,
+            ));
 
+            // Stage 3: FixedSimBlueprints (auto-attach + deterministic BlueprintVm tick)
+            let t2 = Instant::now();
+            sync_blueprint_attachments(sim_world, sim_bp);
+            let bp_events = sim_bp.tick_all(sim_world, sim_phys, &rt.configs, dt);
+            bp_events_count = bp_events.len();
+            dispatch_blueprint_audio_events(
+                &bp_events,
+                sim_world,
+                &mut self.audio_router,
+                if is_pie_step {
+                    focused_pie.as_cli_slug()
+                } else {
+                    "default".to_string()
+                },
+                dt,
+            );
+            let bp_us = t2.elapsed().as_micros() as u64;
+            systems.push(self.profiler.record_system(
+                "fixed_sim_blueprints",
+                TickGroup::FixedSimBlueprints,
+                bp_us,
+                2_000,
+            ));
+
+            // Stage 4: FixedSimPlugins (WASM sandbox in dev, static native v2/v1 in shipping-static)
+            let t3 = Instant::now();
             #[cfg(feature = "wasm-plugins")]
             {
                 let ran_plugins = {
@@ -614,7 +854,7 @@ impl EngineRunner {
                         false
                     } else {
                         let _reports = mgr.tick_all(
-                            &mut rt.world,
+                            sim_world,
                             &rt.configs,
                             action_bits,
                             input.move_dir.to_array(),
@@ -624,17 +864,17 @@ impl EngineRunner {
                     }
                 };
                 if !ran_plugins {
-                    apply_builtin_dash(&mut rt.world, &rt.configs, input, dt);
+                    apply_builtin_dash(sim_world, &rt.configs, input, dt);
                 }
             }
             #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]
             {
                 if self.static_v2_plugins.is_empty() && self.static_plugins.is_empty() {
-                    apply_builtin_dash(&mut rt.world, &rt.configs, input, dt);
+                    apply_builtin_dash(sim_world, &rt.configs, input, dt);
                 } else {
                     run_static_v2_plugins(
                         &self.static_v2_plugins,
-                        &mut rt.world,
+                        sim_world,
                         &rt.configs,
                         action_bits,
                         input.move_dir.to_array(),
@@ -642,7 +882,7 @@ impl EngineRunner {
                     );
                     run_static_plugins(
                         &mut self.static_plugins,
-                        &mut rt.world,
+                        sim_world,
                         &rt.configs,
                         action_bits,
                         input.move_dir.to_array(),
@@ -653,7 +893,7 @@ impl EngineRunner {
             #[cfg(all(not(feature = "wasm-plugins"), not(feature = "shipping-static")))]
             {
                 let _ = action_bits;
-                apply_builtin_dash(&mut rt.world, &rt.configs, input, dt);
+                apply_builtin_dash(sim_world, &rt.configs, input, dt);
             }
             let plugin_us = t3.elapsed().as_micros() as u64;
             systems.push(self.profiler.record_system(
@@ -665,9 +905,9 @@ impl EngineRunner {
 
             // Stage 5: FixedSimPhysics (Rapier3D step + kinematic non-body velocity integration)
             let t4 = Instant::now();
-            rt.physics.step(&mut rt.world, dt);
-            keep_player_capsules_upright(&mut rt.world);
-            integrate_non_physics_velocities(&mut rt.world, self.job_pool, dt);
+            sim_phys.step(sim_world, dt);
+            keep_player_capsules_upright(sim_world);
+            integrate_non_physics_velocities(sim_world, self.job_pool, dt);
             let phys_us = t4.elapsed().as_micros() as u64;
             systems.push(self.profiler.record_system(
                 "fixed_sim_physics",
@@ -678,7 +918,7 @@ impl EngineRunner {
 
             // Stage 6: HierarchySync (parallel depth-bucketed LocalTransform -> GlobalTransform)
             let t5 = Instant::now();
-            rt.world.sync_hierarchy_with_pool(self.job_pool);
+            sim_world.sync_hierarchy_with_pool(self.job_pool);
             let hier_us = t5.elapsed().as_micros() as u64;
             systems.push(self.profiler.record_system(
                 "hierarchy_sync",
@@ -690,11 +930,11 @@ impl EngineRunner {
             // Stage 7: ReplicationAndObs (CoW snapshot commit + parallel LtHash state_hash + rolling perf digest)
             let t6 = Instant::now();
             state_hash = if commit_snapshot {
-                rt.world.commit_snapshot().state_hash
+                sim_world.commit_snapshot().state_hash
             } else {
-                rt.world.state_hash_with_pool(self.job_pool)
+                sim_world.state_hash_with_pool(self.job_pool)
             };
-            entity_count = rt.world.entity_count();
+            entity_count = sim_world.entity_count();
             let obs_us = t6.elapsed().as_micros() as u64;
             systems.push(self.profiler.record_system(
                 "replication_and_obs",
@@ -702,6 +942,24 @@ impl EngineRunner {
                 obs_us,
                 500,
             ));
+
+            #[cfg(feature = "bus")]
+            if let Some(ref daemon) = self.daemon {
+                if is_pie_step {
+                    if let Ok(editor_view) = daemon.router().load(Some("editor")) {
+                        let slug = focused_pie.as_cli_slug();
+                        let view = PublishedWorldView::from_world_instance(
+                            slug.clone(),
+                            sim_world,
+                            sim_phys,
+                            &editor_view,
+                        );
+                        daemon.router().publish_instance(&slug, view);
+                    }
+                } else {
+                    daemon.sync_published_editor(rt);
+                }
+            }
 
             let arena_hwm = self
                 .frame_arena
@@ -865,9 +1123,15 @@ impl EngineRunner {
         #[cfg(feature = "bus")]
         let rt_guard = self.runtime.read();
         #[cfg(feature = "bus")]
-        let (world, configs) = (&rt_guard.world, &rt_guard.configs);
+        let (fallback_world, configs) = (&rt_guard.world, &rt_guard.configs);
         #[cfg(not(feature = "bus"))]
-        let (world, configs) = (&self.runtime.world, &self.runtime.configs);
+        let (fallback_world, configs) = (&self.runtime.world, &self.runtime.configs);
+
+        let world = self
+            .pie_manager
+            .as_ref()
+            .and_then(|wm| wm.instance(self.focused_pie_instance))
+            .unwrap_or(fallback_world);
 
         let mut best: Option<(EntityId, f32)> = None;
         for arch in world.archetypes() {
@@ -897,32 +1161,49 @@ impl EngineRunner {
         })
     }
 
-    /// Returns the primary `PlayerControlled` entity's world position and facing yaw (radians).
+    /// Returns the primary possessed `Pawn` or `PlayerControlled` entity's world position and yaw (radians).
     #[cfg(feature = "render")]
     pub fn player_pose(&self) -> Option<(Vec3, f32)> {
         #[cfg(feature = "bus")]
         let rt_guard = self.runtime.read();
         #[cfg(feature = "bus")]
-        let world = &rt_guard.world;
+        let fallback_world = &rt_guard.world;
         #[cfg(not(feature = "bus"))]
-        let world = &self.runtime.world;
+        let fallback_world = &self.runtime.world;
+
+        let world = self
+            .pie_manager
+            .as_ref()
+            .and_then(|wm| wm.instance(self.focused_pie_instance))
+            .unwrap_or(fallback_world);
 
         let mut best: Option<(EntityId, LocalTransform)> = None;
         for arch in world.archetypes() {
-            if !arch.has_component(COMP_ID_PLAYER_CONTROLLED)
-                || !arch.has_component(COMP_ID_LOCAL_TRANSFORM)
-            {
+            let is_pawn_or_pc = arch.has_component(COMP_ID_PAWN)
+                || arch.has_component(COMP_ID_PLAYER_CONTROLLED);
+            if !is_pawn_or_pc || !arch.has_component(COMP_ID_LOCAL_TRANSFORM) {
                 continue;
             }
             let Some(col_lt) = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM) else {
                 continue;
             };
+            let col_pawn = arch.column_layout(COMP_BIT_PAWN);
             for chunk in arch.chunks() {
                 if chunk.is_empty() {
                     continue;
                 }
                 let lts = chunk.column_slice::<LocalTransform>(col_lt);
+                let pawns = col_pawn.map(|c| chunk.column_slice::<Pawn>(c));
                 for (i, &eid) in chunk.entities.iter().enumerate() {
+                    if let Some(ps) = pawns {
+                        if ps[i].controller != EntityId::INVALID {
+                            return Some({
+                                let [yaw_deg, _, _] =
+                                    sag_kernel::math::quat_to_euler_yxz_deg(lts[i].rotation.to_array());
+                                (lts[i].position, yaw_deg.to_radians())
+                            });
+                        }
+                    }
                     if best.is_none_or(|(b_id, _)| eid < b_id) {
                         best = Some((eid, lts[i]));
                     }
@@ -935,8 +1216,8 @@ impl EngineRunner {
         })
     }
 
-    /// Extracts a `RenderFrameInput` from either the live world or a CoW scrubbed tick snapshot,
-    /// ensuring all referenced asset slots are resolved in `AssetRegistry`.
+    /// Extracts a `RenderFrameInput` from the active PIE world, a CoW scrubbed tick snapshot,
+    /// or the live `EditorAuthored` world.
     #[cfg(feature = "render")]
     pub fn extract_render_frame(
         &mut self,
@@ -954,7 +1235,17 @@ impl EngineRunner {
         let rt = &mut self.runtime;
 
         let scrubbed = scrub_tick.and_then(|t| rt.world.fork_from_tick(t).ok());
-        let world_ref: &World = scrubbed.as_ref().unwrap_or(&rt.world);
+        let world_ref: &World = if let Some(ref s) = scrubbed {
+            s
+        } else if let Some(pie_w) = self
+            .pie_manager
+            .as_ref()
+            .and_then(|wm| wm.instance(self.focused_pie_instance))
+        {
+            pie_w
+        } else {
+            &rt.world
+        };
 
         build_render_frame_from_world(
             world_ref,
@@ -1039,33 +1330,149 @@ impl EngineRunner {
                     .get("height")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(360) as u32;
-                let req = VisionCaptureRequest {
-                    width: width.clamp(64, 2048),
-                    height: height.clamp(64, 2048),
-                    passes: vec![
+
+                let mut passes = Vec::new();
+                if let Some(arr) = params.get("passes").and_then(|v| v.as_array()) {
+                    for p in arr.iter().filter_map(|x| x.as_str()) {
+                        let kind = match p.trim().to_ascii_lowercase().as_str() {
+                            "rgb" | "color" => Some(VisionPassKind::Rgb),
+                            "depth" => Some(VisionPassKind::Depth),
+                            "semantic_id" | "seg" | "segmentation" | "id" => {
+                                Some(VisionPassKind::SemanticId)
+                            }
+                            "navmesh" | "navmesh_wireframe" | "wireframe" => {
+                                Some(VisionPassKind::NavmeshWireframe)
+                            }
+                            _ => None,
+                        };
+                        if let Some(k) = kind {
+                            if !passes.contains(&k) {
+                                passes.push(k);
+                            }
+                        }
+                    }
+                }
+                if passes.is_empty() {
+                    passes = vec![
                         VisionPassKind::Rgb,
                         VisionPassKind::Depth,
                         VisionPassKind::SemanticId,
                         VisionPassKind::NavmeshWireframe,
-                    ],
+                    ];
+                }
+
+                let req = VisionCaptureRequest {
+                    width: width.clamp(64, 2048),
+                    height: height.clamp(64, 2048),
+                    passes,
                 };
-                let out_dir = runtime
-                    .project_root
-                    .join(".sag_cache")
-                    .join("captures")
-                    .join(format!("tick_{}", runtime.world.tick()));
+
+                let camera = if let Some(cam_str) = params
+                    .get("camera")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    parse_capture_camera_spec(cam_str).unwrap_or_default()
+                } else if let Some(vol_key) = params
+                    .get("volume")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let alt_key = format!("vol/{vol_key}");
+                    if let Some(vol) = runtime
+                        .volumes
+                        .get(vol_key)
+                        .or_else(|| runtime.volumes.get(&alt_key))
+                    {
+                        let (mn, mx) = vol.shape.aabb();
+                        let center = (mn + mx) * 0.5;
+                        let ext = (mx - mn).max(Vec3::splat(2.0));
+                        CameraUniformData {
+                            position: center
+                                + Vec3::new(0.0, ext.y.max(4.0) * 1.1, ext.length().max(8.0) * 1.1),
+                            target: center,
+                            up: Vec3::Y,
+                            ..CameraUniformData::default()
+                        }
+                    } else {
+                        CameraUniformData::default()
+                    }
+                } else {
+                    CameraUniformData::default()
+                };
+
+                let out_dir = if let Some(dir_str) = params
+                    .get("out_dir")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let p = Path::new(dir_str);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        runtime.project_root.join(p)
+                    }
+                } else {
+                    runtime
+                        .project_root
+                        .join(".sag_cache")
+                        .join("captures")
+                        .join(format!("tick_{}", runtime.world.tick()))
+                };
+
+                let vol_boxes: Vec<VolumeOverlayBox> = runtime
+                    .volumes
+                    .values()
+                    .map(|v| {
+                        let (mn, mx) = v.shape.aabb();
+                        VolumeOverlayBox {
+                            volume_id: v.id.clone(),
+                            center: (mn + mx) * 0.5,
+                            half_extents: (mx - mn) * 0.5,
+                            color: [0.25, 0.80, 1.0, 0.85],
+                            selected: false,
+                        }
+                    })
+                    .collect();
+
+                let want_wire = req.passes.contains(&VisionPassKind::NavmeshWireframe);
                 let frame = build_render_frame_from_world(
                     &runtime.world,
                     &mut runtime.assets,
-                    CameraUniformData::default(),
-                    false,
-                    Vec::new(),
+                    camera,
+                    want_wire,
+                    vol_boxes,
                     |_| sag_render::HIGHLIGHT_NONE,
                 );
+                let use_shm = params
+                    .get("shm")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 match WgpuRenderer::new_headless(req.width, req.height).and_then(|mut r| {
                     r.capture_vision_passes(&req, &frame, &runtime.assets, &out_dir)
                 }) {
-                    Ok(res) => Some(Ok(serde_json::to_value(res).unwrap_or_default())),
+                    Ok(res) => {
+                        let mut val = serde_json::to_value(&res).unwrap_or_default();
+                        if use_shm {
+                            let mut shm_map = serde_json::Map::new();
+                            for (key, file_path) in &res.files {
+                                if let Ok(bytes) = std::fs::read(file_path) {
+                                    if let Ok(desc) = runtime.shm.write_payload(&bytes) {
+                                        if let Ok(dv) = serde_json::to_value(desc) {
+                                            shm_map.insert(key.clone(), dv);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "shm_descriptors".to_string(),
+                                    serde_json::Value::Object(shm_map),
+                                );
+                            }
+                        }
+                        Some(Ok(val))
+                    }
                     Err(err) => Some(Err(sag_bus::StructuredDiagnostic::error(
                         "SAG_E050_CAPTURE_FAILED",
                         sag_bus::DiagnosticTarget::Protocol("capture".to_string()),
@@ -1412,6 +1819,44 @@ fn integrate_non_physics_velocities(world: &mut World, pool: &JobPool, dt: f32) 
                 }
             },
         );
+    }
+}
+
+fn dispatch_blueprint_audio_events(
+    events: &[BpEvent],
+    world: &World,
+    audio_router: &mut MultiPieAudioFocusRouter,
+    instance_key: String,
+    dt: f32,
+) {
+    if let Some(backend) = audio_router.backend_mut(&instance_key) {
+        for ev in events {
+            if ev.kind == "PlayAudio" || ev.kind == "PlayOwnedAudio" {
+                let pos = world
+                    .get_local_transform(ev.source)
+                    .map(|t| t.position)
+                    .unwrap_or(Vec3::ZERO);
+                let synth = if ev.detail.contains("fire") || ev.detail.contains("laser") {
+                    SynthPreset::LaserZap
+                } else if ev.detail.contains("dash") {
+                    SynthPreset::DashWhoosh
+                } else if ev.detail.contains("portal") || ev.detail.contains("hum") {
+                    SynthPreset::PortalHum
+                } else {
+                    SynthPreset::StoneThud
+                };
+                let _ = backend.play_spatial(
+                    None,
+                    None,
+                    synth,
+                    SpatialVoiceParams {
+                        position: pos,
+                        ..SpatialVoiceParams::default()
+                    },
+                );
+            }
+        }
+        backend.step_virtual_clock(dt);
     }
 }
 
@@ -2094,6 +2539,43 @@ fn locate_prebuilt_wasm(project_root: &Path, plugin_name: &str) -> Option<PathBu
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Parses `"x,y,z->tx,ty,tz"` (or `"x,y,z:tx,ty,tz"` / `"x,y,z,tx,ty,tz"`) into a [`CameraUniformData`].
+#[cfg(all(feature = "bus", feature = "render"))]
+fn parse_capture_camera_spec(spec: &str) -> Option<CameraUniformData> {
+    let parse_vec3 = |s: &str| -> Option<Vec3> {
+        let mut parts = s.split(',').map(|x| x.trim().parse::<f32>().ok());
+        let x = parts.next()??;
+        let y = parts.next()??;
+        let z = parts.next()??;
+        Some(Vec3::new(x, y, z))
+    };
+    let (pos, target) = if let Some((lhs, rhs)) = spec.split_once("->").or_else(|| spec.split_once(':')) {
+        (parse_vec3(lhs)?, parse_vec3(rhs)?)
+    } else {
+        let nums: Vec<f32> = spec
+            .split(',')
+            .filter_map(|x| x.trim().parse::<f32>().ok())
+            .collect();
+        if nums.len() >= 6 {
+            (
+                Vec3::new(nums[0], nums[1], nums[2]),
+                Vec3::new(nums[3], nums[4], nums[5]),
+            )
+        } else if nums.len() == 3 {
+            let p = Vec3::new(nums[0], nums[1], nums[2]);
+            (p, Vec3::ZERO)
+        } else {
+            return None;
+        }
+    };
+    Some(CameraUniformData {
+        position: pos,
+        target,
+        up: Vec3::Y,
+        ..CameraUniformData::default()
+    })
+}
+
 /// Extracts a complete `RenderFrameInput` from `world` + `assets` directly over `SemanticMeta` SoA chunks.
 #[cfg(feature = "render")]
 pub fn build_render_frame_from_world(
@@ -2108,11 +2590,14 @@ pub fn build_render_frame_from_world(
     let mut raw_lights: Vec<(EntityId, PointLightInput)> = Vec::new();
 
     for arch in world.archetypes() {
-        if !arch.has_component(COMP_ID_SEMANTIC_META) {
+        let has_sem = arch.has_component(COMP_ID_SEMANTIC_META);
+        let has_arch_inst = arch.has_component(COMP_ID_ARCHETYPE_INSTANCE);
+        if !has_sem && !has_arch_inst {
             continue;
         }
         let col_gt = arch.column_layout(COMP_BIT_GLOBAL_TRANSFORM);
         let col_lt = arch.column_layout(COMP_BIT_LOCAL_TRANSFORM);
+        let col_ai = arch.column_layout(COMP_BIT_ARCHETYPE_INSTANCE);
         if col_gt.is_none() && col_lt.is_none() {
             continue;
         }
@@ -2121,25 +2606,44 @@ pub fn build_render_frame_from_world(
             if chunk.is_empty() {
                 continue;
             }
-            let Some(ref sems) = chunk.semantic else {
-                continue;
-            };
+            let sems = chunk.semantic.as_ref();
             let gts = col_gt.map(|c| chunk.column_slice::<GlobalTransform>(c));
             let lts = col_lt.map(|c| chunk.column_slice::<LocalTransform>(c));
+            let ais = col_ai.map(|c| chunk.column_slice::<sag_world::ArchetypeInstance>(c));
 
             for (i, &eid) in chunk.entities.iter().enumerate() {
-                let meta = &sems[i];
-                if meta.slot_id.is_empty() {
+                let meta_opt = sems.map(|s| &s[i]);
+                let mut resolved_key = meta_opt
+                    .map(|m| m.slot_id.clone())
+                    .unwrap_or_default();
+                if resolved_key.is_empty() {
+                    if let Some(ai_slice) = ais {
+                        let aid = ai_slice[i].archetype_id;
+                        if let Some(b) = assets
+                            .bundles()
+                            .values()
+                            .find(|b| sag_world::ObjectArchetypeId::from_slug(&b.archetype_id) == aid)
+                        {
+                            resolved_key = b
+                                .legacy_slot_alias
+                                .clone()
+                                .unwrap_or_else(|| b.archetype_id.clone());
+                        }
+                    }
+                }
+                if resolved_key.is_empty() {
                     continue;
                 }
-                if let Some(slot) = assets.get_slot(&meta.slot_id) {
+                if let Some(slot) = assets.get_slot(&resolved_key) {
                     if slot.kind != AssetKind::Mesh3D {
                         continue;
                     }
-                    if assets.get_mesh(&meta.slot_id).is_none() {
-                        let _ = assets.resolve_slot(&meta.slot_id);
+                    if assets.get_mesh(&resolved_key).is_none() {
+                        let _ = assets.resolve_slot(&resolved_key);
                     }
-                } else {
+                } else if assets.get_mesh(&resolved_key).is_none()
+                    && assets.resolve_slot(&resolved_key).is_err()
+                {
                     continue;
                 }
 
@@ -2152,7 +2656,8 @@ pub fn build_render_frame_from_world(
                 };
 
                 let pos = model.w_axis.truncate();
-                if meta.role.eq_ignore_ascii_case("hazard") {
+                let role_str = meta_opt.map(|m| m.role.as_str()).unwrap_or("");
+                if role_str.eq_ignore_ascii_case("hazard") {
                     raw_lights.push((
                         eid,
                         PointLightInput {
@@ -2162,7 +2667,7 @@ pub fn build_render_frame_from_world(
                             intensity: 4.5,
                         },
                     ));
-                } else if meta.role.eq_ignore_ascii_case("interactive") {
+                } else if role_str.eq_ignore_ascii_case("interactive") {
                     raw_lights.push((
                         eid,
                         PointLightInput {
@@ -2176,7 +2681,7 @@ pub fn build_render_frame_from_world(
 
                 instances.push(MeshInstanceInput {
                     entity_id: eid.raw(),
-                    slot_id: meta.slot_id.clone(),
+                    slot_id: resolved_key,
                     model,
                     highlight_mode: highlight_fn(eid),
                 });
@@ -2481,6 +2986,207 @@ BlueprintDoc(
             blueprints.runtime(turret).unwrap().blackboard.get("locked_on").copied(),
             Some(1.0)
         );
+    }
+
+    #[cfg(feature = "bus")]
+    #[test]
+    fn live_pie_instances_publish_to_bus_daemon_and_clear_on_stop() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sag_app_live_pie_bus_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut runner = EngineRunner::load(&tmp_dir, false).expect("load temp project");
+        let addr = runner.start_bus_daemon().expect("start bus daemon");
+        let tok = runner.daemon_session_token();
+
+        let mut client =
+            sag_bus::BusClient::connect_with_token(&addr.to_string(), tok).expect("connect client");
+        client.set_agent_id("pie-inspector");
+        let _ = client
+            .call("connect", serde_json::json!({ "agent_id": "pie-inspector" }))
+            .expect("connect handshake");
+        assert_eq!(
+            runner.daemon_primary_agent().as_deref(),
+            Some("pie-inspector")
+        );
+
+        let report = runner
+            .launch_pie(&PieLaunchConfig::default())
+            .expect("launch PIE");
+        assert_eq!(report.instances_spawned, vec![WorldInstanceId::PieStandalone]);
+
+        for _ in 0..5 {
+            runner.step_fixed(&InputFrame::default(), 1.0 / 60.0, true);
+        }
+
+        client.set_default_instance(Some("pie-standalone".to_string()));
+        let pie_status = client
+            .call("status", serde_json::json!({}))
+            .expect("pie-standalone status");
+        assert_eq!(pie_status["tick"], 5);
+        assert_eq!(pie_status["instance"], "pie-standalone");
+
+        // EditorAuthored must still be at tick 0!
+        client.set_default_instance(Some("editor".to_string()));
+        let ed_status = client
+            .call("status", serde_json::json!({}))
+            .expect("editor status");
+        assert_eq!(ed_status["tick"], 0);
+
+        runner.stop_pie();
+        client.set_default_instance(Some("pie-standalone".to_string()));
+        let stopped_err = client
+            .call("status", serde_json::json!({}))
+            .expect_err("pie-standalone must be cleared after stop_pie");
+        assert!(stopped_err.to_string().contains("SAG_E028_INSTANCE_NOT_FOUND"));
+
+        runner.stop_bus_daemon();
+        sag_bus::remove_editor_lock_if_owned(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(feature = "bus")]
+    #[test]
+    fn concurrent_world_tx_during_active_cow_pie_isolates_pie_and_retains_editor_commit_on_stop() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sag_app_concurrent_pie_tx_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut runner = EngineRunner::load(&tmp_dir, false).expect("load temp project");
+        // Seed a dynamic falling crate in EditorAuthored before launching PIE.
+        {
+            let mut rt_guard = runner.runtime.write();
+            let rt = &mut *rt_guard;
+            let dyn_id = rt.world.spawn();
+            rt.world
+                .set_local_transform(dyn_id, LocalTransform::from_position(Vec3::new(0.0, 6.0, 0.0)))
+                .unwrap();
+            rt.world
+                .set_velocity(dyn_id, Velocity::default())
+                .unwrap();
+            rt.world
+                .set_physics_body(
+                    dyn_id,
+                    PhysicsBody {
+                        kind: BodyKind::Dynamic,
+                        collider: sag_world::ColliderSpec::Box {
+                            half_extents: Vec3::new(0.5, 0.5, 0.5),
+                        },
+                        ccd: false,
+                    },
+                )
+                .unwrap();
+            rt.physics.rebuild_from_world(&rt.world);
+            rt.world.commit_snapshot();
+        }
+
+        let addr = runner.start_bus_daemon().expect("start bus daemon");
+        let tok = runner.daemon_session_token();
+        let mut client =
+            sag_bus::BusClient::connect_with_token(&addr.to_string(), tok).expect("connect client");
+
+        // Launch CoW PIE.
+        let _ = runner
+            .launch_pie(&PieLaunchConfig::default())
+            .expect("launch PIE");
+        let pie_entities_initial = runner
+            .pie_manager
+            .as_ref()
+            .and_then(|wm| wm.instance(WorldInstanceId::PieStandalone))
+            .unwrap()
+            .entity_count();
+
+        // While PIE is actively running, commit a background `world.tx` spawning a static obstacle
+        // at (0.0, 4.0, 0.0) directly in the falling crate's path on `EditorAuthored`!
+        let batch = sag_bus::CommandBatch {
+            actor: sag_bus::ActorKind::ExternalAgent("cli".into()),
+            reason: "Spawn static blocker on EditorAuthored during active PIE".to_string(),
+            ops: vec![sag_bus::BusOp::SpawnEntity {
+                name: "ConcurrentStaticBlocker".to_string(),
+                role: "cover".to_string(),
+                slot_id: String::new(),
+                position: [0.0, 4.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0, 1.0, 1.0],
+                volume_id: None,
+                blueprint_id: None,
+                physics: Some(PhysicsBody {
+                    kind: BodyKind::Static,
+                    collider: sag_world::ColliderSpec::Box {
+                        half_extents: Vec3::new(3.0, 0.5, 3.0),
+                    },
+                    ccd: false,
+                }),
+                health: None,
+                tags: Vec::new(),
+                persistent: true,
+            }],
+            ..sag_bus::CommandBatch::default()
+        };
+        let tx_res = client
+            .call("world.tx", serde_json::to_value(&batch).unwrap())
+            .expect("concurrent world.tx during PIE");
+        let spawned_raw = tx_res["spawned_entities"][0].as_u64().expect("spawned entity id");
+
+        // Step PIE 45 ticks (0.75 s): the PIE dynamic crate MUST fall unobstructed below y=3.5
+        // (isolated from the background `EditorAuthored` static blocker) and PIE entity count must not change!
+        for _ in 0..45 {
+            runner.step_fixed(&InputFrame::default(), 1.0 / 60.0, false);
+        }
+        {
+            let pie_w = runner
+                .pie_manager
+                .as_ref()
+                .and_then(|wm| wm.instance(WorldInstanceId::PieStandalone))
+                .unwrap();
+            assert_eq!(pie_w.entity_count(), pie_entities_initial);
+            assert!(
+                !pie_w.is_alive(EntityId(spawned_raw)),
+                "concurrent EditorAuthored spawn must never leak into active PIE fork"
+            );
+            // Dynamic crate in PIE fell freely below y=4.0 blocker!
+            let crate_id = pie_w
+                .entities()
+                .into_iter()
+                .find(|&id| pie_w.get_physics_body(id).is_some_and(|b| b.kind == BodyKind::Dynamic))
+                .unwrap();
+            let y_pie = pie_w.get_local_transform(crate_id).unwrap().position.y;
+            assert!(
+                y_pie < 3.0,
+                "active PIE physics must remain isolated from EditorAuthored rebuilds (got y={y_pie})"
+            );
+        }
+
+        // Stop PIE: EditorAuthored MUST retain the concurrent `world.tx` commit AND its physics collider,
+        // while the EditorAuthored dynamic crate is still untouched at y = 6.0!
+        runner.stop_pie();
+        {
+            let rt = runner.runtime.read();
+            assert!(rt.world.is_alive(EntityId(spawned_raw)));
+            assert_eq!(rt.physics.body_count(), 2);
+            let crate_id = rt
+                .world
+                .entities()
+                .into_iter()
+                .find(|&id| {
+                    rt.world
+                        .get_physics_body(id)
+                        .is_some_and(|b| b.kind == BodyKind::Dynamic)
+                })
+                .unwrap();
+            let y_ed = rt.world.get_local_transform(crate_id).unwrap().position.y;
+            assert!((y_ed - 6.0).abs() < 1e-5);
+        }
+
+        runner.stop_bus_daemon();
+        sag_bus::remove_editor_lock_if_owned(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[cfg(all(not(feature = "wasm-plugins"), feature = "shipping-static"))]

@@ -1,45 +1,54 @@
-//! `sag-bus` — Native AI Control Plane, Local Loopback IPC Daemon, Transactional CommandBus,
-//! Progressive Schema Discovery, Token-Budgeted World Queries, Symbolic Spatial Probes,
-//! Informative Volumes, Viewport Revisers, Semantic Change-Ledger, and Optional LLM Dispatcher.
+//! `sag-bus` — Lock-Free Local Control Plane, Authenticated Session-Lease Gate (`Open Engine for Connect`),
+//! Strictly Append-Only Engine Message Board (`.sag/board.jsonl`), Wait-Free `ArcSwap<PublishedWorldView>`,
+//! `memmap2` Shared-Memory Bulk Arena, Progressive Schema Discovery, Spatial Probes, and Speculative CoW Transactions.
 
-pub mod chat;
-pub mod connector;
-pub mod dispatcher;
+pub mod board;
+pub mod connect;
 pub mod ipc;
 pub mod ledger;
 pub mod protocol;
+pub mod published;
 pub mod revisers;
+pub mod shm;
 pub mod state;
 pub mod volumes;
 
-pub use chat::{
-    build_engine_context_system_prompt, format_context_tag, parse_engine_chat_response,
-    run_engine_chat_turn, ChatRole, EngineChatContext, EngineChatMessage, EngineChatTurnResult,
+pub use board::{
+    board_file_path, AgentWorkState, BoardAuthor, BoardEnvelope, BoardMessage, BoardService,
+    ComponentReqKind, FoldedBoardEntry, ReviserEventKind, TopicMask, VerifyReportKind,
+    VolumeEventKind, WatchPollEvent, WatchSubscription,
 };
-pub use connector::{
-    call_provider_chat, connector_config_path, discover_provider_models, load_connector_config,
-    save_connector_config, test_connector, AiConnectorConfig, AiProviderKind,
+pub use connect::{
+    check_offline_split_brain, constant_time_eq, editor_lock_path, generate_session_token,
+    is_process_alive, remove_editor_lock_if_owned, write_editor_lock, ActiveLeaseSummary,
+    DaemonInfo, EditorLockInfo, SessionLeaseRegistry,
 };
-pub use dispatcher::{
-    build_reviser_prompt, dispatch_reviser_to_llm, dispatch_reviser_with_connector,
-    dispatch_reviser_with_retries, extract_command_batch_json, list_ollama_models,
-    DispatcherConfig,
-};
-pub use ipc::{daemon_info_path, dispatch_rpc, BusClient, BusDaemon, CustomRpcHandler, DaemonInfo};
+pub use ipc::{daemon_info_path, dispatch_rpc, BusClient, BusDaemon, CustomRpcHandler};
 pub use ledger::{
-    append_ledger_jsonl, load_ledger_jsonl, ChangeLedgerEntry, EntityChangeKind,
-    EntityChangeRecord, ReviewState,
+    append_ledger_jsonl, append_ledger_transition_jsonl, load_ledger_jsonl, ChangeLedgerEntry,
+    EntityChangeKind, EntityChangeRecord, LedgerStateTransition, ReviewState,
 };
 pub use protocol::{
     bus_op_schema_json, ActorKind, BatchExecutionReport, BusError, BusOp, BusRequest, BusResponse,
-    CommandBatch, DiagnosticSeverity, DiagnosticTarget, RpcError, StructuredDiagnostic, VerifySpec,
-    KNOWN_BUS_OP_NAMES,
+    CommandBatch, DiagnosticSeverity, DiagnosticTarget, EntityRef, RpcError, StructuredDiagnostic,
+    TerrainBusOpKind, VerifySpec, WorldPosSpec, KNOWN_BUS_OP_NAMES,
+};
+pub use published::{
+    atomic_save_level_ron, AsyncPersistenceWorker, BusIngestQueue, InstanceRouter,
+    PublishedWorldView, QueryCursor, SpatialQueryIndex,
 };
 pub use revisers::{
-    load_revisers_from_project, parse_reviser_target, save_reviser_to_project, CameraPose,
-    ReviserMessage, ReviserStatus, ReviserTarget, ReviserTicket,
+    delete_reviser_from_project, load_revisers_from_project, parse_reviser_target,
+    reviser_file_path, save_reviser_to_project, CameraPose, ReviserMessage, ReviserStatus,
+    ReviserTarget, ReviserTicket,
 };
-pub use state::{closest_match, ProjectManifest, ProjectRuntime};
+pub use shm::{
+    decode_bulk_transforms, encode_bulk_transforms, resolve_bulk_payload, BulkInstanceTransform,
+    BulkPayloadRef, ShmBulkArena,
+};
+pub use state::{
+    closest_match, euler_deg_to_quat, quat_to_euler_ypr_deg, ProjectManifest, ProjectRuntime,
+};
 pub use volumes::{
     load_volume_brief, load_volume_ref_captions, load_volumes_from_project, save_volume_to_project,
     volume_dir_path, volume_dir_slug, volume_schema_json, InformativeVolume, PortalDef, RefImage,
@@ -51,12 +60,14 @@ mod tests {
     use super::*;
     use glam::Vec3;
     use parking_lot::RwLock;
+    use sag_assets::ObjectBundleManifest;
     use sag_config::{ConfigDocument, ConfigFieldDef, ConfigValue};
-    use sag_world::{EntityId, PhysicsBody};
+    use sag_world::{load_level_ron, EntityId, LocalTransform, PhysicsBody};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     struct TempDir {
         path: PathBuf,
@@ -146,7 +157,6 @@ InformativeVolume(
         assert!(vol.shape.contains_point(Vec3::new(0.0, 1.0, 0.0)));
         assert!(!vol.shape.contains_point(Vec3::new(20.0, 1.0, 0.0)));
 
-        // Save and reload roundtrip on disk
         let tmp = TempDir::new("vol_roundtrip");
         save_volume_to_project(&tmp.path, &vol, Some("# South Entry\nSafe zone."))
             .expect("save volume");
@@ -170,7 +180,6 @@ InformativeVolume(
         );
         assert_eq!(disc["configs"], serde_json::json!(["movement"]));
 
-        // Valid schemas
         let comp = rt.schema_json("component", "LocalTransform").unwrap();
         assert_eq!(comp["name"], "LocalTransform");
         let cfg = rt.schema_json("config", "movement").unwrap();
@@ -178,7 +187,6 @@ InformativeVolume(
         let bp = rt.schema_json("blueprint", "SpawnProjectile").unwrap();
         assert_eq!(bp["name"], "SpawnProjectile");
 
-        // Typo suggestions via Levenshtein
         let err_comp = rt.schema_json("component", "LocalTransfrom").unwrap_err();
         assert_eq!(err_comp.code, "SAG_E004_UNKNOWN_SCHEMA");
         assert!(err_comp
@@ -229,7 +237,6 @@ InformativeVolume(
         })
         .expect("spawn 40 entities");
 
-        // Tight token budget must truncate and report remaining_count > 0.
         let tight = rt.query_world(Some("vol/courtyard"), 180, false);
         let returned = tight["returned_count"].as_u64().unwrap();
         let remaining = tight["remaining_count"].as_u64().unwrap();
@@ -239,7 +246,6 @@ InformativeVolume(
         assert_eq!(returned + remaining, 40);
         assert!(est_tokens <= 180, "estimated tokens {est_tokens} exceeded 180");
 
-        // Generous budget returns all 40 with remaining_count == 0.
         let full = rt.query_world(Some("vol/courtyard"), 5000, false);
         assert_eq!(full["returned_count"], 40);
         assert_eq!(full["remaining_count"], 0);
@@ -250,7 +256,6 @@ InformativeVolume(
         let tmp = TempDir::new("lock_guard");
         let mut rt = make_runtime_with_movement_config(&tmp);
 
-        // 1. Human spawns an entity, locks it, and tunes movement.move_speed
         let spawn_rep = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::Human,
@@ -279,7 +284,6 @@ InformativeVolume(
             .set_human("movement", "move_speed", ConfigValue::Float(9.5))
             .expect("human tune move_speed");
 
-        // 2. AI tries to move the HumanLocked statue without override -> REJECTED!
         let err_entity = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::ExternalAgent("agent".into()),
@@ -296,12 +300,11 @@ InformativeVolume(
             .unwrap_err();
         assert_eq!(err_entity[0].code, "SAG_E014_LOCKED_ENTITY");
 
-        // 3. AI tries to edit human_tuned config without override -> REJECTED!
         let err_cfg = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::ExternalAgent("agent".into()),
                 reason: "Lower move speed".into(),
-                override_locks: true, // even true fails without an authorized ReviserId!
+                override_locks: true,
                 ops: vec![BusOp::SetConfig {
                     config: "movement".into(),
                     field: "move_speed".into(),
@@ -313,7 +316,6 @@ InformativeVolume(
         assert_eq!(err_cfg[0].code, "SAG_E015_HUMAN_TUNED_CONFIG");
         assert_eq!(rt.configs.get_f32("movement", "move_speed"), Some(9.5));
 
-        // 4. Human creates a Reviser targeting the statue with allow_lock_override: true
         let rev_rep = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::Human,
@@ -330,7 +332,6 @@ InformativeVolume(
             .expect("create reviser");
         let rev_id = rev_rep.created_revisers[0].clone();
 
-        // 5. AI cites that open Reviser with override_locks: true -> SUCCEEDS!
         let ok_rep = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::ExternalAgent("agent".into()),
@@ -367,7 +368,6 @@ InformativeVolume(
         let tmp = TempDir::new("cow_ledger");
         let mut rt = ProjectRuntime::new_empty(&tmp.path);
 
-        // Spawn a base static pillar (no clipping)
         let base_rep = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::Human,
@@ -397,7 +397,6 @@ InformativeVolume(
         assert_eq!(base_rep.verified_ticks, 10);
         let hash_after_base = rt.world.state_hash();
 
-        // Failing AI batch: spawns an overlapping crate right inside BasePillar with check_clipping: true
         let clip_err = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::ExternalAgent("agent".into()),
@@ -425,11 +424,9 @@ InformativeVolume(
             })
             .unwrap_err();
         assert_eq!(clip_err[0].code, "SAG_E021_CLIPPING_DETECTED");
-        // Auto-rolled back: world state hash and entity count must be untouched!
         assert_eq!(rt.world.state_hash(), hash_after_base);
         assert_eq!(rt.world.entity_count(), 1);
 
-        // Valid AI batch: spawns a non-overlapping crate 5m away -> stamps FLAG_UNREVIEWED
         let ai_rep = rt
             .execute_batch(CommandBatch {
                 actor: ActorKind::ExternalAgent("agent".into()),
@@ -460,7 +457,6 @@ InformativeVolume(
         assert!(rt.world.is_unreviewed(crate_id));
         assert_eq!(rt.ledger.last().unwrap().review_state, ReviewState::Unreviewed);
 
-        // Acknowledge batch -> clears FLAG_UNREVIEWED and marks Acknowledged
         rt.acknowledge_batch(ai_rep.batch_id)
             .expect("acknowledge batch");
         assert!(!rt.world.is_unreviewed(crate_id));
@@ -469,12 +465,25 @@ InformativeVolume(
             ReviewState::Acknowledged
         );
 
-        // Revert batch -> restores exact pre-batch world state!
+        // Verify ledger reload preserves Acknowledged state!
+        let reloaded_ack = load_ledger_jsonl(&tmp.path);
+        assert_eq!(
+            reloaded_ack.last().unwrap().review_state,
+            ReviewState::Acknowledged
+        );
+
         rt.revert_batch(ai_rep.batch_id).expect("revert batch");
         assert_eq!(rt.world.state_hash(), hash_after_base);
         assert_eq!(rt.world.entity_count(), 1);
         assert!(!rt.world.is_alive(crate_id));
         assert_eq!(rt.ledger.last().unwrap().review_state, ReviewState::Reverted);
+
+        // Verify ledger reload preserves Reverted state!
+        let reloaded_rev = load_ledger_jsonl(&tmp.path);
+        assert_eq!(
+            reloaded_rev.last().unwrap().review_state,
+            ReviewState::Reverted
+        );
     }
 
     #[test]
@@ -489,11 +498,9 @@ InformativeVolume(
         let mut client =
             BusClient::connect_from_project(&tmp.path).expect("connect BusClient from daemon.json");
 
-        // 1. discover
         let disc = client.call("discover", serde_json::json!({})).expect("discover RPC");
         assert_eq!(disc["entities"], 0);
 
-        // 2. schema
         let sch = client
             .call(
                 "schema",
@@ -502,7 +509,6 @@ InformativeVolume(
             .expect("schema RPC");
         assert_eq!(sch["name"], "Health");
 
-        // 3. world.tx
         let tx = CommandBatch {
             actor: ActorKind::ExternalAgent("test-ipc".into()),
             reason: "Spawn floor and marker via IPC".into(),
@@ -533,20 +539,17 @@ InformativeVolume(
         assert_eq!(tx_res["committed"], true);
         assert_eq!(tx_res["spawned_entities"].as_array().unwrap().len(), 1);
 
-        // 4. world.query
         let q = client
             .call("world.query", serde_json::json!({ "budget_tokens": 1000 }))
             .expect("world.query RPC");
         assert_eq!(q["returned_count"], 1);
         assert_eq!(q["entities"][0]["name"], "IpcMarker");
 
-        // 5. probe clipping
         let clip = client
             .call("probe", serde_json::json!({ "kind": "clipping" }))
             .expect("probe RPC");
         assert_eq!(clip["count"], 0);
 
-        // 6. reviser.add -> reviser.list -> reviser.resolve
         let added = client
             .call(
                 "reviser.add",
@@ -576,905 +579,682 @@ InformativeVolume(
             .expect("reviser.list after resolve");
         assert_eq!(listed_after["count"], 0);
 
-        // 7. status
         let status = client.call("status", serde_json::json!({})).expect("status RPC");
         assert_eq!(status["entity_count"], 1);
 
-        // Shutdown cleans up daemon.json
+        // Shutdown flushes AsyncPersistenceWorker so live IPC world.tx edits persist on disk!
         let daemon_file = daemon.daemon_file_path().to_path_buf();
         daemon.stop();
         assert!(!daemon_file.exists());
-    }
 
-    #[test]
-    fn dispatcher_extracts_fenced_command_batch_json() {
-        let llm_output = r#"
-Here is the requested patch:
-```json
-{
-  "reason": "Add mid-lane cover box",
-  "override_locks": false,
-  "verify": { "ticks": 30, "check_clipping": true },
-  "ops": [
-    {
-      "SpawnEntity": {
-        "name": "MidCover",
-        "role": "cover",
-        "slot_id": "slot://env/crate",
-        "position": [0.0, 0.5, -12.0]
-      }
-    }
-  ]
-}
-```
-"#;
-        let batch = extract_command_batch_json(llm_output).expect("extract fenced batch");
-        assert_eq!(batch.reason, "Add mid-lane cover box");
-        assert_eq!(batch.verify.ticks, 30);
-        assert!(batch.verify.check_clipping);
-        assert_eq!(batch.ops.len(), 1);
-    }
-
-    fn spawn_mock_http_server(
-        responses: Vec<(String, String)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
-        let addr = listener.local_addr().expect("mock server local_addr");
-        let handle = std::thread::spawn(move || {
-            let mut captured_bodies = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().expect("accept mock http conn");
-                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                let mut content_length: usize = 0;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let n = reader.read_line(&mut line).expect("read header line");
-                    if n == 0 || line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(val) = lower.strip_prefix("content-length:") {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut req_body = vec![0u8; content_length];
-                if content_length > 0 {
-                    reader.read_exact(&mut req_body).expect("read req body");
-                }
-                captured_bodies.push(String::from_utf8_lossy(&req_body).into_owned());
-
-                let http_resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(http_resp.as_bytes()).expect("write mock http resp");
-                let _ = stream.flush();
-            }
-            captured_bodies
-        });
-        (format!("http://{addr}"), handle)
-    }
-
-    #[test]
-    fn list_ollama_models_parses_and_sorts_tags() {
-        let tags_json = serde_json::json!({
-            "models": [
-                { "name": "qwen2.5-coder:14b" },
-                { "name": "llama3.1:8b" },
-                { "name": "qwen2.5-coder:14b" },
-                { "model": "deepseek-coder-v2:16b" }
-            ]
-        })
-        .to_string();
-
-        let (endpoint, handle) =
-            spawn_mock_http_server(vec![("200 OK".to_string(), tags_json)]);
-        let models = list_ollama_models(&endpoint).expect("list_ollama_models");
-        let _ = handle.join();
-
-        assert_eq!(
-            models,
-            vec![
-                "deepseek-coder-v2:16b".to_string(),
-                "llama3.1:8b".to_string(),
-                "qwen2.5-coder:14b".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn build_reviser_prompt_embeds_valid_command_batch_examples() {
-        let tmp = TempDir::new("prompt_examples");
-        let mut rt = make_runtime_with_movement_config(&tmp);
-        let rev_rep = rt
-            .execute_batch(CommandBatch {
-                actor: ActorKind::Human,
-                reason: "Create test reviser".into(),
-                ops: vec![BusOp::CreateReviser {
-                    target: ReviserTarget::WorldPoint([0.0, 0.0, -5.0]),
-                    message: "Add cover crate and bump move_speed".into(),
-                    author: Some("human".into()),
-                    allow_lock_override: false,
-                    camera_pose: None,
-                }],
-                ..CommandBatch::default()
-            })
-            .expect("create reviser");
-        let rev_id = &rev_rep.created_revisers[0];
-
-        let prompt = build_reviser_prompt(&rt, rev_id, 1500).expect("build prompt");
-        assert!(prompt.contains("SpawnEntity"));
-        assert!(prompt.contains("SetTransform"));
-        assert!(prompt.contains("SetConfig"));
-        assert!(prompt.contains("movement"));
-
-        // Verify both embedded JSON examples deserialize cleanly as CommandBatch.
-        let ex1_start = prompt
-            .find("Example 1 (SpawnEntity + SetTransform):")
-            .expect("example 1 header");
-        let ex2_start = prompt
-            .find("Example 2 (SetConfig")
-            .expect("example 2 header");
-        let ex1_batch = extract_command_batch_json(&prompt[ex1_start..ex2_start])
-            .expect("example 1 must parse as valid CommandBatch");
-        assert_eq!(ex1_batch.ops.len(), 2);
-        assert!(matches!(ex1_batch.ops[0], BusOp::SpawnEntity { .. }));
-        assert!(matches!(ex1_batch.ops[1], BusOp::SetTransform { .. }));
-
-        let ex2_batch = extract_command_batch_json(&prompt[ex2_start..])
-            .expect("example 2 must parse as valid CommandBatch");
-        assert_eq!(ex2_batch.ops.len(), 1);
-        assert!(matches!(ex2_batch.ops[0], BusOp::SetConfig { .. }));
-    }
-
-    #[test]
-    fn dispatch_reviser_with_retries_feeds_diagnostics_and_updates_status() {
-        let tmp = TempDir::new("dispatch_retries");
-        let mut rt = make_runtime_with_movement_config(&tmp);
-        let rev_rep = rt
-            .execute_batch(CommandBatch {
-                actor: ActorKind::Human,
-                reason: "Request cover crate".into(),
-                ops: vec![BusOp::CreateReviser {
-                    target: ReviserTarget::WorldPoint([2.0, 0.5, -6.0]),
-                    message: "Spawn a cover crate at [2, 0.5, -6]".into(),
-                    author: Some("human".into()),
-                    allow_lock_override: false,
-                    camera_pose: None,
-                }],
-                ..CommandBatch::default()
-            })
-            .expect("create reviser");
-        let rev_id = rev_rep.created_revisers[0].clone();
-        let shared = Arc::new(RwLock::new(rt));
-
-        // Attempt 1 tries to SetTransform on non-existent entity -> StructuredDiagnostic fed back.
-        let bad_batch = serde_json::json!({
-            "reason": "Move missing entity",
-            "override_locks": false,
-            "verify": { "ticks": 0, "check_clipping": false },
-            "ops": [
-                { "SetTransform": { "entity_id": 99999999, "position": [2.0, 0.5, -6.0] } }
-            ]
-        })
-        .to_string();
-        // Attempt 2 fixes the error by spawning the requested crate.
-        let good_batch = serde_json::json!({
-            "reason": "Spawn cover crate at requested point",
-            "override_locks": false,
-            "verify": { "ticks": 5, "check_clipping": true },
-            "ops": [
-                {
-                    "SpawnEntity": {
-                        "name": "ReviserCrate",
-                        "role": "cover",
-                        "slot_id": "slot://env/crate",
-                        "position": [2.0, 0.5, -6.0]
-                    }
-                }
-            ]
-        })
-        .to_string();
-
-        let resp1 = serde_json::json!({ "message": { "content": bad_batch } }).to_string();
-        let resp2 = serde_json::json!({ "message": { "content": good_batch } }).to_string();
-        let (endpoint, handle) = spawn_mock_http_server(vec![
-            ("200 OK".to_string(), resp1),
-            ("200 OK".to_string(), resp2),
-        ]);
-
-        let cfg = DispatcherConfig {
-            provider: "ollama".to_string(),
-            endpoint,
-            model: "qwen2.5-coder:14b".to_string(),
-            max_attempts: 3,
-        };
-
-        let report = dispatch_reviser_with_retries(&cfg, &shared, &rev_id)
-            .expect("should succeed on attempt 2");
-        let captured = handle.join().expect("join mock server");
-        assert_eq!(captured.len(), 2);
-        // Attempt 2 request must contain the StructuredDiagnostic error code from attempt 1.
+        let persisted_level = tmp.path.join("world/levels/arena_01.ron");
         assert!(
-            captured[1].contains("SAG_E010_ENTITY_NOT_FOUND"),
-            "expected diagnostic feedback in attempt 2 payload, got: {}",
-            captured[1]
+            persisted_level.is_file(),
+            "live IPC world.tx must persist level manifest on daemon stop!"
         );
-        assert!(report.committed);
-        assert_eq!(report.spawned_entities.len(), 1);
-
-        let rt_guard = shared.read();
-        assert_eq!(rt_guard.revisers[&rev_id].status, ReviserStatus::ReadyForReview);
-        assert!(rt_guard.revisers[&rev_id].linked_batches.contains(&report.batch_id));
+        let reloaded = load_level_ron(&persisted_level).expect("reload persisted level");
+        assert_eq!(reloaded.entity_count(), 1);
     }
 
     #[test]
-    fn dispatch_reviser_with_retries_marks_needs_human_input_on_exhaustion() {
-        let tmp = TempDir::new("dispatch_exhausted");
-        let mut rt = make_runtime_with_movement_config(&tmp);
-        let rev_rep = rt
-            .execute_batch(CommandBatch {
-                actor: ActorKind::Human,
-                reason: "Create failing reviser".into(),
-                ops: vec![BusOp::CreateReviser {
-                    target: ReviserTarget::WorldPoint([0.0, 0.0, 0.0]),
-                    message: "Do something".into(),
-                    author: Some("human".into()),
-                    allow_lock_override: false,
-                    camera_pose: None,
-                }],
-                ..CommandBatch::default()
-            })
-            .expect("create reviser");
-        let rev_id = rev_rep.created_revisers[0].clone();
-        let shared = Arc::new(RwLock::new(rt));
-
-        let bad_resp = serde_json::json!({ "message": { "content": "not json at all" } }).to_string();
-        let (endpoint, handle) = spawn_mock_http_server(vec![
-            ("200 OK".to_string(), bad_resp.clone()),
-            ("200 OK".to_string(), bad_resp),
-        ]);
-
-        let cfg = DispatcherConfig {
-            provider: "ollama".to_string(),
-            endpoint,
-            model: "qwen2.5-coder:14b".to_string(),
-            max_attempts: 2,
-        };
-
-        let err = dispatch_reviser_with_retries(&cfg, &shared, &rev_id)
-            .expect_err("should fail after exhausting attempts");
-        let _ = handle.join();
-        assert!(err.contains("exhausted 2 attempt(s)"));
-
-        let rt_guard = shared.read();
-        assert_eq!(
-            rt_guard.revisers[&rev_id].status,
-            ReviserStatus::NeedsHumanInput
-        );
-    }
-
-    struct CapturedHttpRequest {
-        request_line: String,
-        headers: Vec<String>,
-        body: String,
-    }
-
-    fn spawn_detailed_mock_http_server(
-        responses: Vec<(String, String)>,
-    ) -> (String, std::thread::JoinHandle<Vec<CapturedHttpRequest>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind detailed mock http server");
-        let addr = listener.local_addr().expect("detailed mock local_addr");
-        let handle = std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().expect("accept conn");
-                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                let mut request_line = String::new();
-                let _ = reader.read_line(&mut request_line);
-                let mut headers = Vec::new();
-                let mut content_length: usize = 0;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let n = reader.read_line(&mut line).expect("read header line");
-                    if n == 0 || line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(val) = lower.strip_prefix("content-length:") {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    }
-                    headers.push(line.trim().to_string());
-                }
-                let mut req_body = vec![0u8; content_length];
-                if content_length > 0 {
-                    reader.read_exact(&mut req_body).expect("read req body");
-                }
-                captured.push(CapturedHttpRequest {
-                    request_line: request_line.trim().to_string(),
-                    headers,
-                    body: String::from_utf8_lossy(&req_body).into_owned(),
-                });
-
-                let http_resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(http_resp.as_bytes()).expect("write resp");
-                let _ = stream.flush();
-            }
-            captured
-        });
-        (format!("http://{addr}"), handle)
-    }
-
-    #[test]
-    fn connector_provider_defaults_switch_and_persistence_work() {
-        assert_eq!(AiProviderKind::ALL.len(), 7);
-        assert_eq!(AiProviderKind::Ollama.default_endpoint(), "http://localhost:11434");
-        assert_eq!(AiProviderKind::LmStudio.default_endpoint(), "http://localhost:1234/v1");
-        assert_eq!(AiProviderKind::OpenAi.default_endpoint(), "https://api.openai.com/v1");
-        assert_eq!(AiProviderKind::Anthropic.default_endpoint(), "https://api.anthropic.com");
-        assert_eq!(
-            AiProviderKind::Gemini.default_endpoint(),
-            "https://generativelanguage.googleapis.com"
-        );
-        assert_eq!(
-            AiProviderKind::CustomOpenAi.default_endpoint(),
-            "http://localhost:8080/v1"
-        );
-        assert_eq!(AiProviderKind::ExternalAgent.default_endpoint(), "");
-
-        assert!(!AiProviderKind::Ollama.requires_api_key());
-        assert!(!AiProviderKind::LmStudio.requires_api_key());
-        assert!(AiProviderKind::OpenAi.requires_api_key());
-        assert!(AiProviderKind::Anthropic.requires_api_key());
-        assert!(AiProviderKind::Gemini.requires_api_key());
-        assert!(!AiProviderKind::CustomOpenAi.requires_api_key());
-        assert!(!AiProviderKind::ExternalAgent.requires_api_key());
-
-        assert!(AiProviderKind::Ollama.supports_model_discovery());
-        assert!(AiProviderKind::Gemini.supports_model_discovery());
-        assert!(!AiProviderKind::ExternalAgent.supports_model_discovery());
-
-        let mut cfg = AiConnectorConfig::default();
-        assert_eq!(cfg.provider, AiProviderKind::Ollama);
-        assert_eq!(cfg.max_attempts, 3);
-        assert!((cfg.temperature - 0.2).abs() < 1e-6);
-
-        cfg.switch_provider(AiProviderKind::Anthropic);
-        assert_eq!(cfg.provider, AiProviderKind::Anthropic);
-        assert_eq!(cfg.endpoint, "https://api.anthropic.com");
-        assert_eq!(cfg.model, AiProviderKind::Anthropic.default_model());
-
-        // User-local path check
-        let path = connector_config_path();
-        assert_eq!(
-            path.file_name().and_then(|s| s.to_str()),
-            Some("ai_connector.json")
-        );
-
-        // Save/load roundtrip + corrupt fallback using temp dir
-        let tmp = TempDir::new("connector_persist");
-        let cfg_file = tmp.path.join("nested").join("ai_connector.json");
-        assert_eq!(
-            connector::load_connector_config_from(&cfg_file),
-            AiConnectorConfig::default()
-        );
-
-        cfg.api_key = "sk-test-secret".to_string();
-        connector::save_connector_config_to(&cfg_file, &cfg).expect("save connector cfg");
-        let loaded = connector::load_connector_config_from(&cfg_file);
-        assert_eq!(loaded, cfg);
-
-        std::fs::write(&cfg_file, "{ invalid json").expect("write corrupt");
-        assert_eq!(
-            connector::load_connector_config_from(&cfg_file),
-            AiConnectorConfig::default()
-        );
-    }
-
-    #[test]
-    fn discover_and_test_connector_cover_all_providers() {
-        // 1. Ollama
-        let ollama_tags = serde_json::json!({
-            "models": [
-                { "name": "qwen2.5-coder:14b" },
-                { "name": "llama3.2:latest" }
-            ]
-        })
-        .to_string();
-        let (ep, h) = spawn_detailed_mock_http_server(vec![
-            ("200 OK".into(), ollama_tags.clone()),
-            ("200 OK".into(), ollama_tags),
-        ]);
-        let mut cfg = AiConnectorConfig {
-            provider: AiProviderKind::Ollama,
-            endpoint: ep,
-            model: "qwen2.5-coder:14b".into(),
-            ..AiConnectorConfig::default()
-        };
-        let models = discover_provider_models(&cfg).expect("ollama models");
-        assert_eq!(models, vec!["llama3.2:latest", "qwen2.5-coder:14b"]);
-        let status = test_connector(&cfg).expect("ollama test");
-        assert!(status.contains("Connected to Ollama"));
-        assert!(status.contains("qwen2.5-coder:14b"));
-        let reqs = h.join().unwrap();
-        assert!(reqs[0].request_line.starts_with("GET /api/tags"));
-
-        // 2. OpenAI (with Bearer auth)
-        let openai_models = serde_json::json!({
-            "data": [
-                { "id": "gpt-4o" },
-                { "id": "gpt-4o-mini" }
-            ]
-        })
-        .to_string();
-        let (ep, h) = spawn_detailed_mock_http_server(vec![("200 OK".into(), openai_models)]);
-        cfg.provider = AiProviderKind::OpenAi;
-        cfg.endpoint = format!("{ep}/v1");
-        cfg.api_key = String::new();
-        assert!(discover_provider_models(&cfg).is_err());
-        cfg.api_key = "sk-openai-test".into();
-        let models = discover_provider_models(&cfg).expect("openai models");
-        assert_eq!(models, vec!["gpt-4o", "gpt-4o-mini"]);
-        let reqs = h.join().unwrap();
-        assert!(reqs[0].request_line.starts_with("GET /v1/models"));
-        assert!(reqs[0]
-            .headers
-            .iter()
-            .any(|hdr| hdr.eq_ignore_ascii_case("authorization: bearer sk-openai-test")));
-
-        // 3. Anthropic curated discovery + key check
-        cfg.provider = AiProviderKind::Anthropic;
-        cfg.api_key = String::new();
-        assert!(discover_provider_models(&cfg).is_err());
-        cfg.api_key = "sk-ant-test".into();
-        let claude_models = discover_provider_models(&cfg).expect("anthropic curated");
-        assert!(claude_models.contains(&"claude-sonnet-4-20250514".to_string()));
-        assert!(claude_models.contains(&"claude-opus-4-20250514".to_string()));
-
-        // 4. Gemini filtering generateContent + stripping models/ prefix
-        let gemini_models = serde_json::json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-flash",
-                    "supportedGenerationMethods": ["generateContent", "countTokens"]
-                },
-                {
-                    "name": "models/text-embedding-004",
-                    "supportedGenerationMethods": ["embedContent"]
-                },
-                {
-                    "name": "models/gemini-2.5-pro",
-                    "supportedGenerationMethods": ["generateContent"]
-                }
-            ]
-        })
-        .to_string();
-        let (ep, h) = spawn_detailed_mock_http_server(vec![("200 OK".into(), gemini_models)]);
-        cfg.provider = AiProviderKind::Gemini;
-        cfg.endpoint = ep;
-        cfg.api_key = "AIza-secret".into();
-        let g_models = discover_provider_models(&cfg).expect("gemini models");
-        assert_eq!(g_models, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
-        let reqs = h.join().unwrap();
-        assert!(reqs[0]
-            .request_line
-            .starts_with("GET /v1beta/models?key=AIza-secret"));
-
-        // 5. ExternalAgent
-        cfg.provider = AiProviderKind::ExternalAgent;
-        assert_eq!(
-            discover_provider_models(&cfg).expect("external models"),
-            vec!["external-cli"]
-        );
-        assert!(test_connector(&cfg).expect("external test").contains("External Agent"));
-    }
-
-    #[test]
-    fn call_provider_chat_supports_all_live_http_apis_and_redacts_secrets() {
-        let history = vec![("user".to_string(), "Ping engine".to_string())];
-
-        // 1. Ollama /api/chat
-        let (ep, h) = spawn_detailed_mock_http_server(vec![(
-            "200 OK".into(),
-            serde_json::json!({ "message": { "content": "ollama-ok" } }).to_string(),
-        )]);
-        let cfg = AiConnectorConfig {
-            provider: AiProviderKind::Ollama,
-            endpoint: ep,
-            model: "qwen2.5-coder:14b".into(),
-            ..AiConnectorConfig::default()
-        };
-        assert_eq!(
-            call_provider_chat(&cfg, "sys", &history).expect("ollama chat"),
-            "ollama-ok"
-        );
-        let reqs = h.join().unwrap();
-        assert!(reqs[0].request_line.starts_with("POST /api/chat"));
-        assert!(reqs[0].body.contains("\"role\":\"system\""));
-
-        // 2. OpenAI / LM Studio / CustomOpenAi /chat/completions
-        let (ep, h) = spawn_detailed_mock_http_server(vec![(
-            "200 OK".into(),
-            serde_json::json!({
-                "choices": [{ "message": { "content": "openai-ok" } }]
-            })
-            .to_string(),
-        )]);
-        let cfg = AiConnectorConfig {
-            provider: AiProviderKind::OpenAi,
-            endpoint: format!("{ep}/v1"),
-            model: "gpt-4o-mini".into(),
-            api_key: "sk-live-key".into(),
-            ..AiConnectorConfig::default()
-        };
-        assert_eq!(
-            call_provider_chat(&cfg, "sys", &history).expect("openai chat"),
-            "openai-ok"
-        );
-        let reqs = h.join().unwrap();
-        assert!(reqs[0].request_line.starts_with("POST /v1/chat/completions"));
-        assert!(reqs[0]
-            .headers
-            .iter()
-            .any(|hdr| hdr.eq_ignore_ascii_case("authorization: bearer sk-live-key")));
-
-        // 3. Anthropic /v1/messages
-        let (ep, h) = spawn_detailed_mock_http_server(vec![(
-            "200 OK".into(),
-            serde_json::json!({
-                "content": [{ "type": "text", "text": "anthropic-ok" }]
-            })
-            .to_string(),
-        )]);
-        let cfg = AiConnectorConfig {
-            provider: AiProviderKind::Anthropic,
-            endpoint: ep,
-            model: "claude-sonnet-4-20250514".into(),
-            api_key: "sk-ant-live".into(),
-            ..AiConnectorConfig::default()
-        };
-        assert_eq!(
-            call_provider_chat(&cfg, "sys-anthropic", &history).expect("anthropic chat"),
-            "anthropic-ok"
-        );
-        let reqs = h.join().unwrap();
-        assert!(reqs[0].request_line.starts_with("POST /v1/messages"));
-        assert!(reqs[0]
-            .headers
-            .iter()
-            .any(|hdr| hdr.eq_ignore_ascii_case("x-api-key: sk-ant-live")));
-        assert!(reqs[0]
-            .headers
-            .iter()
-            .any(|hdr| hdr.eq_ignore_ascii_case("anthropic-version: 2023-06-01")));
-        assert!(reqs[0].body.contains("\"system\":\"sys-anthropic\""));
-
-        // 4. Gemini /v1beta/models/{model}:generateContent + API key redaction on HTTP error
-        let (ep, h) = spawn_detailed_mock_http_server(vec![
-            (
-                "200 OK".into(),
-                serde_json::json!({
-                    "candidates": [{ "content": { "parts": [{ "text": "gemini-ok" }] } }]
-                })
-                .to_string(),
-            ),
-            (
-                "403 Forbidden".into(),
-                serde_json::json!({
-                    "error": { "message": "API key invalid" }
-                })
-                .to_string(),
-            ),
-        ]);
-        let cfg = AiConnectorConfig {
-            provider: AiProviderKind::Gemini,
-            endpoint: ep,
-            model: "gemini-2.5-flash".into(),
-            api_key: "AIza-SUPER-SECRET".into(),
-            ..AiConnectorConfig::default()
-        };
-        assert_eq!(
-            call_provider_chat(&cfg, "sys-gemini", &history).expect("gemini chat"),
-            "gemini-ok"
-        );
-        let err = call_provider_chat(&cfg, "sys-gemini", &history).unwrap_err();
-        assert!(err.contains("HTTP 403"));
-        assert!(err.contains("API key invalid"));
-        assert!(
-            !err.contains("AIza-SUPER-SECRET"),
-            "Gemini API key must be redacted from error messages: {err}"
-        );
-        let reqs = h.join().unwrap();
-        assert!(reqs[0]
-            .request_line
-            .starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent?key=AIza-SUPER-SECRET"));
-        assert!(reqs[0].body.contains("systemInstruction"));
-
-        // 5. ExternalAgent returns clear error
-        let mut ext_cfg = AiConnectorConfig::default();
-        ext_cfg.switch_provider(AiProviderKind::ExternalAgent);
-        assert!(call_provider_chat(&ext_cfg, "sys", &history).is_err());
-    }
-
-    #[test]
-    fn engine_chat_context_tag_prompt_and_response_parser_work() {
-        let tmp = TempDir::new("chat_prompt");
-        let mut rt = make_runtime_with_movement_config(&tmp);
-        let rep = rt
-            .execute_batch(CommandBatch {
-                actor: ActorKind::Human,
-                reason: "Spawn exit gate".into(),
-                ops: vec![BusOp::SpawnEntity {
-                    name: "ExitGate".into(),
-                    role: "exit".into(),
-                    slot_id: "slot://env/gate".into(),
-                    position: [0.0, 0.0, -24.0],
-                    rotation_deg: [0.0, 180.0, 0.0],
-                    scale: [2.0, 3.0, 1.0],
-                    volume_id: None,
-                    blueprint_id: None,
-                    physics: None,
-                    health: None,
-                    tags: vec!["exit".into()],
-                    persistent: true,
-                }],
-                ..CommandBatch::default()
-            })
-            .expect("spawn gate");
-        let gate_id = rep.spawned_entities[0];
-        rt.set_entity_lock(EntityId(gate_id), true).expect("lock gate");
-
-        let ctx = EngineChatContext {
-            selected_entity: Some(gate_id),
-            selected_volume: None,
-            camera_pos: [0.0, 6.0, -10.0],
-            camera_target: [0.0, 0.0, -24.0],
-            active_mode: "Editor".into(),
-        };
-
-        let tag = format_context_tag(&rt, &ctx);
-        assert!(tag.contains("Selected ExitGate (#"));
-        assert!(tag.contains("Looking at (0.0, 0.0, -24.0)"));
-
-        let prompt = build_engine_context_system_prompt(&rt, &ctx);
-        assert!(prompt.contains("ExitGate"));
-        assert!(prompt.contains("\"locked\":true"));
-        assert!(prompt.contains("movement"));
-        assert!(prompt.contains("move_speed"));
-        assert!(prompt.contains("Example 1"));
-        assert!(prompt.contains("Example 2"));
-
-        // Verify parser handles fenced envelope, null batch, raw CommandBatch, and plain text.
-        let fenced_envelope = r#"```json
-{
-  "reply": "Placed a crate near the gate.",
-  "batch": {
-    "reason": "Spawn crate",
-    "ops": [
-      {
-        "SpawnEntity": {
-          "name": "GateCrate",
-          "role": "cover",
-          "slot_id": "slot://env/crate",
-          "position": [2.0, 0.5, -22.0]
-        }
-      }
-    ]
-  }
-}
-```"#;
-        let (reply, batch) = parse_engine_chat_response(fenced_envelope);
-        assert_eq!(reply, "Placed a crate near the gate.");
-        assert_eq!(batch.expect("expected batch").ops.len(), 1);
-
-        let info_envelope = r#"{"reply": "ExitGate is currently locked at (0, 0, -24).", "batch": null}"#;
-        let (reply, batch) = parse_engine_chat_response(info_envelope);
-        assert_eq!(reply, "ExitGate is currently locked at (0, 0, -24).");
-        assert!(batch.is_none());
-
-        let raw_batch = r#"{"reason": "Raw batch test", "ops": [{"SetConfig": {"config": "movement", "field": "move_speed", "value": {"Float": 10.0}}}]}"#;
-        let (reply, batch) = parse_engine_chat_response(raw_batch);
-        assert_eq!(reply, "Raw batch test");
-        assert!(batch.is_some());
-
-        let plain = "There are currently 1 entities in the scene.";
-        let (reply, batch) = parse_engine_chat_response(plain);
-        assert_eq!(reply, plain);
-        assert!(batch.is_none());
-    }
-
-    #[test]
-    fn run_engine_chat_turn_executes_batches_retries_diagnostics_and_handles_questions() {
-        let tmp = TempDir::new("chat_turn");
+    fn connect_auth_token_lease_and_split_brain_editor_lock_guard() {
+        let tmp = TempDir::new("connect_auth_split_brain");
         let rt = make_runtime_with_movement_config(&tmp);
         let shared = Arc::new(RwLock::new(rt));
 
-        // 1. Informational question -> batch: null, no world mutation
-        let info_resp = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "content": r#"{"reply": "Move speed is currently 7.5 m/s.", "batch": null}"#
+        // 1. Live editor with Connect CLOSED -> refuses unforced offline fallback (`SAG_E001_CONNECT_CLOSED`)
+        write_editor_lock(&tmp.path, false).expect("write closed editor.lock");
+        let split_err = check_offline_split_brain(&tmp.path, false).unwrap_err();
+        assert_eq!(split_err.code, "SAG_E001_CONNECT_CLOSED");
+        assert!(check_offline_split_brain(&tmp.path, true).is_ok());
+
+        // 2. Open Engine for Connect -> unauthenticated or wrong-token client is rejected (`SAG_E002_UNAUTHORIZED`)
+        let mut daemon = BusDaemon::start(Arc::clone(&shared)).expect("start BusDaemon");
+        let mut unauth_client =
+            BusClient::connect(&daemon.addr().to_string()).expect("connect raw socket");
+        let err = unauth_client
+            .call("discover", serde_json::json!({}))
+            .expect_err("unauthenticated request must fail");
+        assert!(err.to_string().contains("SAG_E002_UNAUTHORIZED"));
+
+        // 3. Authenticated `connect` registers 90s renewable session lease
+        let mut auth_client = BusClient::connect_from_project(&tmp.path).expect("auth client");
+        auth_client.set_agent_id("antigravity-cli");
+        let hs = auth_client
+            .call("connect", serde_json::json!({ "agent_id": "antigravity-cli" }))
+            .expect("connect handshake");
+        assert_eq!(hs["connected"], true);
+        assert_eq!(hs["protocol_version"], 2);
+        assert_eq!(
+            daemon.leases().primary_agent().as_deref(),
+            Some("antigravity-cli")
+        );
+
+        daemon.stop();
+        remove_editor_lock_if_owned(&tmp.path);
+        assert!(check_offline_split_brain(&tmp.path, false).is_ok());
+    }
+
+    #[test]
+    fn append_only_board_jsonl_folds_board_ack_without_mutating_lines_and_conflates_watch() {
+        let tmp = TempDir::new("board_jsonl");
+        let board = BoardService::open(&tmp.path);
+
+        let sub_prompts_only = board.subscribe(TopicMask(TopicMask::PROMPT), None);
+        let sub_all = board.subscribe(TopicMask::ALL, None);
+
+        let e1 = board
+            .append(
+                BoardAuthor::Human,
+                BoardMessage::LevelBlockoutPrompt {
+                    level_id: "arena_01".into(),
+                    prompt_markdown: "Add two flanking towers".into(),
+                    target_game_mode: Some("arena".into()),
+                    volume_ids: vec!["vol/courtyard".into()],
+                    ref_images: vec![],
+                },
+            )
+            .expect("append prompt");
+        assert_eq!(e1.seq, 1);
+
+        let raw_line_1 = std::fs::read_to_string(board_file_path(&tmp.path))
+            .expect("read board.jsonl")
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Post 300 AgentStatus messages rapidly -> bounded 256-slot ring conflates without blocking!
+        for step in 0..300u64 {
+            board
+                .append(
+                    BoardAuthor::CliAgent("codex".into()),
+                    BoardMessage::AgentStatus {
+                        agent_id: "codex".into(),
+                        state: AgentWorkState::Editing,
+                        active_seq: Some(1),
+                        summary: format!("Step {step}"),
+                    },
+                )
+                .expect("append status");
+        }
+
+        // Topic-filtered subscriber ONLY received seq 1 (LevelBlockoutPrompt), zero AgentStatus noise!
+        match sub_prompts_only.recv_timeout(Duration::from_millis(20)) {
+            WatchPollEvent::Envelope { envelope, .. } => assert_eq!(envelope.seq, 1),
+            other => panic!("expected seq 1 prompt event, got {other:?}"),
+        }
+        assert_eq!(
+            sub_prompts_only.recv_timeout(Duration::from_millis(5)),
+            WatchPollEvent::Keepalive
+        );
+
+        // Unfiltered subscriber receives seq 1 followed by conflated latest AgentStatus (with lagged_seq > 0)
+        let first = sub_all.recv_timeout(Duration::from_millis(20));
+        assert!(matches!(first, WatchPollEvent::Envelope { envelope, .. } if envelope.seq == 1));
+        match sub_all.recv_timeout(Duration::from_millis(20)) {
+            WatchPollEvent::Envelope {
+                envelope,
+                lagged_seq,
+            } => {
+                assert_eq!(envelope.seq, 301);
+                assert!(lagged_seq >= 2);
+            }
+            other => panic!("expected conflated status, got {other:?}"),
+        }
+
+        // Append BoardAck for seq 1 -> line 1 on disk MUST remain 100% byte-identical!
+        board
+            .ack(BoardAuthor::Human, vec![1], Some("Approved towers".into()))
+            .expect("ack seq 1");
+        let after_lines: Vec<String> = std::fs::read_to_string(board_file_path(&tmp.path))
+            .expect("read board.jsonl after ack")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            after_lines[0], raw_line_1,
+            "line 1 in .sag/board.jsonl must never be mutated in-place!"
+        );
+
+        // Reload BoardService from disk -> folded acked_by materializes Human!
+        let reloaded = BoardService::open(&tmp.path);
+        let listed = reloaded.list(None, false, 10);
+        let prompt_entry = listed.iter().find(|e| e.seq == 1).expect("seq 1 entry");
+        assert_eq!(prompt_entry.acked_by, vec!["Human".to_string()]);
+        assert_eq!(reloaded.unread_count(), 0);
+    }
+
+    #[test]
+    fn v2_bus_ops_archetype_propagate_batch_local_shm_bulk_soa_and_pie_verify() {
+        let tmp = TempDir::new("v2_bus_ops");
+        let mut rt = ProjectRuntime::new_empty(&tmp.path);
+
+        // 1. UpsertArchetype + SpawnInstance parent/child using BatchLocal + SetEntityLocks
+        let default_slot = sag_assets::AssetSlot {
+            kind: sag_assets::AssetKind::Mesh3D,
+            semantic_role: sag_assets::SemanticRole::Character,
+            bounds_local: sag_assets::Aabb::new([-0.7, 0.0, -0.7], [0.7, 2.2, 0.7]),
+            pivot: sag_assets::PivotKind::BottomCenter,
+            collider: sag_assets::ColliderSpec::Box {
+                half_extents: [0.7, 1.1, 0.7],
+            },
+            proxy_recipe: sag_assets::ProxyRecipe::Cylinder { segments: 12 },
+            sockets: Vec::new(),
+            budgets: sag_assets::MeshBudget::default(),
+            override_policy: sag_assets::OverridePolicy::AllowHumanAndAi,
+        };
+        let turret_manifest = ObjectBundleManifest::from_legacy_slot(
+            "turret_guard",
+            "Turret Guard",
+            Some("slot://npc/turret_guard".into()),
+            &default_slot,
+        );
+        let barrel_manifest = ObjectBundleManifest::from_legacy_slot(
+            "turret_barrel",
+            "Turret Barrel",
+            None,
+            &default_slot,
+        );
+
+        let rep = rt
+            .execute_batch(CommandBatch {
+                actor: ActorKind::ExternalAgent("antigravity".into()),
+                linked_board_seqs: vec![1],
+                reason: "Create turret archetype & prefab hierarchy".into(),
+                ops: vec![
+                    BusOp::UpsertArchetype {
+                        manifest: Box::new(turret_manifest.clone()),
+                    },
+                    BusOp::UpsertArchetype {
+                        manifest: Box::new(barrel_manifest),
+                    },
+                    BusOp::SpawnInstance {
+                        local_ref: Some("base".into()),
+                        name: "NorthTurret".into(),
+                        archetype_id: "turret_guard".into(),
+                        pos: WorldPosSpec::Flat([0.0, 1.1, -12.0]),
+                        rotation_ypr_deg: [180.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        parent: None,
+                        volume_id: None,
+                        overrides: BTreeMap::new(),
+                        tags: vec!["enemy".into()],
+                        persistent: true,
+                    },
+                    BusOp::SpawnInstance {
+                        local_ref: Some("barrel".into()),
+                        name: "NorthTurretBarrel".into(),
+                        archetype_id: "turret_barrel".into(),
+                        pos: WorldPosSpec::Flat([0.0, 0.8, 0.4]),
+                        rotation_ypr_deg: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        parent: Some((EntityRef::BatchLocal("base".into()), None)),
+                        volume_id: None,
+                        overrides: BTreeMap::new(),
+                        tags: vec![],
+                        persistent: true,
+                    },
+                ],
+                ..CommandBatch::default()
+            })
+            .expect("v2 prefab batch");
+        assert_eq!(rep.spawned_entities.len(), 2);
+        let base_eid = EntityId(rep.spawned_entities[0]);
+        let barrel_eid = EntityId(rep.spawned_entities[1]);
+        assert_eq!(rt.world.parent_of(barrel_eid), Some(base_eid));
+        assert!(tmp.path.join("objects/turret_guard/archetype.ron").is_file());
+
+        // Lock transform on base_eid (Human): AI SetTransform must fail, but UpsertArchetype propagates!
+        rt.execute_batch(CommandBatch {
+            actor: ActorKind::Human,
+            reason: "Lock turret placement".into(),
+            ops: vec![BusOp::SetEntityLocks {
+                entity_id: base_eid.raw(),
+                transform_locked: Some(true),
+                instance_locked: Some(false),
+            }],
+            ..CommandBatch::default()
+        })
+        .expect("set transform lock");
+
+        let lock_err = rt
+            .execute_batch(CommandBatch {
+                actor: ActorKind::ExternalAgent("antigravity".into()),
+                reason: "Try moving TransformLocked turret".into(),
+                ops: vec![BusOp::SetTransform {
+                    entity_id: base_eid.raw(),
+                    position: [5.0, 1.1, -12.0],
+                    rotation_deg: None,
+                    scale: None,
+                }],
+                ..CommandBatch::default()
+            })
+            .unwrap_err();
+        assert_eq!(lock_err[0].code, "SAG_E014_LOCKED_ENTITY");
+
+        // 2. Bulk 50,000-instance SpawnBulkSoA via memmap2 SHM arena!
+        let count = 50_000u32;
+        let instances: Vec<BulkInstanceTransform> = (0..count)
+            .map(|i| {
+                BulkInstanceTransform::from_world_pos(
+                    [(i % 250) as f32 * 2.0, 0.0, (i / 250) as f32 * 2.0],
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                )
+            })
+            .collect();
+        let raw_pod = encode_bulk_transforms(&instances);
+        let shm_ref = rt.shm.write_payload(&raw_pod).expect("write 50k to SHM");
+        assert!(matches!(shm_ref, BulkPayloadRef::SharedMem { .. }));
+
+        let bulk_rep = rt
+            .execute_batch(CommandBatch {
+                actor: ActorKind::ExternalAgent("scatter-gen".into()),
+                reason: "Scatter 50k instances via SHM".into(),
+                ops: vec![BusOp::SpawnBulkSoA {
+                    archetype_id: "turret_barrel".into(),
+                    count,
+                    payload: shm_ref,
+                }],
+                ..CommandBatch::default()
+            })
+            .expect("SpawnBulkSoA 50k");
+        assert_eq!(bulk_rep.spawned_entities.len(), 50_000);
+        assert_eq!(rt.world.entity_count(), 50_002);
+
+        // 3. Headless pie_verify_json runs cleanly without mutating EditorAuthored state_hash!
+        let hash_before_pie = rt.world.state_hash();
+        let pie_rep = rt.pie_verify_json(sag_world::PieLaunchConfig::default(), 10);
+        assert_eq!(pie_rep["passed"], true);
+        assert_eq!(pie_rep["editor_untouched"], true);
+        assert_eq!(rt.world.state_hash(), hash_before_pie);
+    }
+
+    #[test]
+    fn multi_instance_router_queries_pie_worlds_and_forbids_pie_mutation() {
+        let tmp = TempDir::new("instance_router");
+        let rt = make_runtime_with_movement_config(&tmp);
+        let shared = Arc::new(RwLock::new(rt));
+        let mut daemon = BusDaemon::start(Arc::clone(&shared)).expect("start daemon");
+
+        // Publish a secondary PIE client world with 3 entities while editor has 0 entities.
+        let editor_view = daemon.router().load(Some("editor")).unwrap();
+        let mut pie_world = sag_world::World::new();
+        for i in 0..3 {
+            let e = pie_world.spawn();
+            let _ = pie_world
+                .set_local_transform(e, LocalTransform::from_position(Vec3::new(i as f32, 0.0, 0.0)));
+        }
+        let pie_phys = sag_world::PhysicsWorld::new();
+        let pie_view = PublishedWorldView::from_world_instance(
+            "pie-client-0",
+            &pie_world,
+            &pie_phys,
+            &editor_view,
+        );
+        daemon.router().publish_instance("pie-client-0", pie_view);
+
+        let mut client = BusClient::connect_from_project(&tmp.path).expect("connect");
+        let ed_status = client.call("status", serde_json::json!({})).unwrap();
+        assert_eq!(ed_status["entity_count"], 0);
+
+        client.set_default_instance(Some("pie-client-0".into()));
+        let pie_status = client.call("status", serde_json::json!({})).unwrap();
+        assert_eq!(pie_status["entity_count"], 3);
+
+        // Attempting world.tx against pie-client-0 MUST fail with SAG_E029_PIE_MUTATION_FORBIDDEN!
+        let err = client
+            .call(
+                "world.tx",
+                serde_json::to_value(CommandBatch::default()).unwrap(),
+            )
+            .expect_err("PIE mutation must be forbidden");
+        assert!(err.to_string().contains("SAG_E029_PIE_MUTATION_FORBIDDEN"));
+
+        daemon.stop();
+    }
+
+    /// Phase 2C Quantitative Exit Gate (`sagittarius_master_plan.md` §4 & `TDD-002` §5):
+    /// At `1,000,000` (`1M`) entities, concurrent CLI query floods add **`< 0.05 ms` (`50 us`)**
+    /// to Stage-1 `BusIngest` and execute `--volume` spatial queries in `< 1.5 ms`.
+    #[test]
+    #[ignore = "1M-entity release benchmark (`cargo test -p sag-bus --release bench_1m_entities_cli_query_flood_bus_ingest -- --ignored --nocapture`)"]
+    fn bench_1m_entities_cli_query_flood_bus_ingest() {
+        let tmp = TempDir::new("bench_1m_bus");
+        let mut rt = ProjectRuntime::new_empty(&tmp.path);
+
+        let courtyard = InformativeVolume {
+            id: "vol/courtyard".into(),
+            name: "Courtyard".into(),
+            shape: VolumeShape::OrientedBox {
+                center: [0.0, 2.0, 0.0],
+                half_extents: [12.0, 6.0, 12.0],
+                yaw_deg: 0.0,
+            },
+            brief_path: "brief.md".into(),
+            ref_images: vec![],
+            constraints: VolumeConstraints::default(),
+            locked: false,
+        };
+        rt.volumes.insert(courtyard.id.clone(), courtyard);
+
+        // Spawn 1,000,000 entities: 64 inside vol/courtyard, 999,936 spread across distant cells!
+        for i in 0..1_000_000u32 {
+            let eid = rt.world.spawn();
+            let pos = if i < 64 {
+                Vec3::new((i % 8) as f32 * 1.5 - 5.0, 1.0, (i / 8) as f32 * 1.5 - 5.0)
+            } else {
+                let gx = ((i % 1000) as f32) * 20.0 + 200.0;
+                let gz = ((i / 1000) as f32) * 20.0 + 200.0;
+                Vec3::new(gx, 0.0, gz)
+            };
+            let _ = rt
+                .world
+                .set_local_transform(eid, LocalTransform::from_position(pos));
+        }
+        assert_eq!(rt.world.entity_count(), 1_000_000);
+
+        let view = PublishedWorldView::from_runtime(&rt, "editor", None);
+        // Warm spatial index once (as Stage 7 / background publisher does on world_rev bump).
+        let _ = view.spatial_index();
+        let router = InstanceRouter::new(view);
+        let ingest = BusIngestQueue::new(64);
+
+        // 1. Measure single volume query latency at 1M entities.
+        let q_start = Instant::now();
+        let q_res = router
+            .load(Some("editor"))
+            .unwrap()
+            .query_world_ext(Some("vol/courtyard"), None, 1500, false, None);
+        let single_query_ms = q_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(q_res["total_matched"], 64);
+
+        // 2. Measure baseline Stage-1 BusIngest drain latency (idle).
+        let base_iters = 2_000u32;
+        let base_start = Instant::now();
+        for _ in 0..base_iters {
+            std::hint::black_box(ingest.drain_stage1(
+                &mut rt,
+                Some(&router),
+                Duration::from_micros(250),
+            ));
+        }
+        let baseline_ingest_ms =
+            (base_start.elapsed().as_secs_f64() * 1000.0) / f64::from(base_iters);
+
+        // 3. Spawn 6 concurrent CLI query flood threads hammering InstanceRouter continuously!
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let total_queries = Arc::new(AtomicU64::new(0));
+        let mut flood_threads = Vec::new();
+        for _ in 0..6 {
+            let r_clone = router.clone();
+            let stop_clone = Arc::clone(&stop_flood);
+            let cnt_clone = Arc::clone(&total_queries);
+            flood_threads.push(std::thread::spawn(move || {
+                while !stop_clone.load(Ordering::Relaxed) {
+                    let snap = r_clone.load(Some("editor")).unwrap();
+                    let v = snap.query_world_ext(Some("vol/courtyard"), None, 1200, false, None);
+                    std::hint::black_box(v);
+                    std::hint::black_box(snap.discover_json());
+                    cnt_clone.fetch_add(2, Ordering::Relaxed);
                 }
-            }]
-        })
-        .to_string();
+            }));
+        }
 
-        // 2. Mutation attempt 1 fails SAG_E010_ENTITY_NOT_FOUND -> attempt 2 spawns crate & commits!
-        let bad_edit = serde_json::json!({
-            "reply": "Moving nonexistent entity",
-            "batch": {
-                "reason": "Move missing entity",
-                "ops": [
-                    { "SetTransform": { "entity_id": 987654321, "position": [1.0, 0.0, -5.0] } }
-                ]
-            }
-        })
-        .to_string();
-        let good_edit = serde_json::json!({
-            "reply": "Spawned a cover crate where you're looking.",
-            "batch": {
-                "reason": "Spawn cover crate at camera target",
-                "verify": { "ticks": 5, "check_clipping": true },
-                "ops": [
-                    {
-                        "SpawnEntity": {
-                            "name": "ChatCrate",
-                            "role": "cover",
-                            "slot_id": "slot://env/crate",
-                            "position": [0.0, 0.5, -8.0]
-                        }
-                    }
-                ]
-            }
-        })
-        .to_string();
+        // Wait until flood threads are actively executing queries.
+        while total_queries.load(Ordering::Relaxed) < 64 {
+            std::hint::spin_loop();
+        }
 
-        let (ep, h) = spawn_detailed_mock_http_server(vec![
-            ("200 OK".into(), info_resp),
-            (
-                "200 OK".into(),
-                serde_json::json!({ "choices": [{ "message": { "content": bad_edit } }] })
-                    .to_string(),
-            ),
-            (
-                "200 OK".into(),
-                serde_json::json!({ "choices": [{ "message": { "content": good_edit } }] })
-                    .to_string(),
-            ),
-        ]);
+        let flood_iters = 2_000u32;
+        let flood_start = Instant::now();
+        for _ in 0..flood_iters {
+            std::hint::black_box(ingest.drain_stage1(
+                &mut rt,
+                Some(&router),
+                Duration::from_micros(250),
+            ));
+        }
+        let flooded_ingest_ms =
+            (flood_start.elapsed().as_secs_f64() * 1000.0) / f64::from(flood_iters);
 
-        let cfg = AiConnectorConfig {
-            provider: AiProviderKind::LmStudio,
-            endpoint: format!("{ep}/v1"),
-            model: "local-qwen".into(),
-            max_attempts: 3,
-            ..AiConnectorConfig::default()
-        };
-        let ctx = EngineChatContext {
-            selected_entity: None,
-            selected_volume: None,
-            camera_pos: [0.0, 5.0, 0.0],
-            camera_target: [0.0, 0.5, -8.0],
-            active_mode: "Editor".into(),
-        };
+        stop_flood.store(true, Ordering::Relaxed);
+        for th in flood_threads {
+            let _ = th.join();
+        }
 
-        let info_turn = run_engine_chat_turn(&cfg, &shared, &ctx, &[], "What is my move speed?")
-            .expect("info turn");
-        assert_eq!(info_turn.reply_text, "Move speed is currently 7.5 m/s.");
-        assert!(info_turn.report.is_none());
-        assert_eq!(shared.read().world.entity_count(), 0);
-
-        let edit_turn = run_engine_chat_turn(&cfg, &shared, &ctx, &[], "Put a crate here")
-            .expect("edit turn should succeed on retry");
-        assert_eq!(
-            edit_turn.reply_text,
-            "Spawned a cover crate where you're looking."
-        );
-        let report = edit_turn.report.expect("expected committed report");
-        assert!(report.committed);
-        assert_eq!(report.verified_ticks, 5);
-        assert_eq!(report.spawned_entities.len(), 1);
-        assert_eq!(shared.read().world.entity_count(), 1);
-        assert_eq!(
-            shared.read().ledger.last().unwrap().actor_label,
-            ActorKind::Dispatcher("local-qwen".to_string()).label()
+        let added_overhead_ms = (flooded_ingest_ms - baseline_ingest_ms).max(0.0);
+        println!(
+            "[BENCH 1M BUS] entities=1,000,000 | vol_query={:.4} ms | baseline_ingest={:.5} ms | flooded_ingest={:.5} ms | added_overhead={:.5} ms (total_flood_rpcs={})",
+            single_query_ms,
+            baseline_ingest_ms,
+            flooded_ingest_ms,
+            added_overhead_ms,
+            total_queries.load(Ordering::Relaxed)
         );
 
-        let reqs = h.join().unwrap();
-        assert_eq!(reqs.len(), 3);
         assert!(
-            reqs[2].body.contains("SAG_E010_ENTITY_NOT_FOUND"),
-            "attempt 2 must receive StructuredDiagnostic feedback"
+            single_query_ms < 1.50,
+            "1M-entity volume query took {single_query_ms:.3} ms (target < 1.50 ms)"
+        );
+        assert!(
+            added_overhead_ms < 0.05,
+            "Concurrent CLI query flood added {added_overhead_ms:.5} ms to BusIngest (exit gate < 0.05 ms)"
         );
     }
 
     #[test]
-    fn dispatch_reviser_with_connector_works_with_anthropic_and_retries() {
-        let tmp = TempDir::new("dispatch_connector");
+    fn shm_sandbox_path_traversal_and_schema_ron_examples_parse() {
+        let tmp = TempDir::new("shm_and_traversal_guard");
         let mut rt = make_runtime_with_movement_config(&tmp);
-        let rev_rep = rt
+
+        // 1. Verify schema RON examples actually parse into real engine structs!
+        let arch_schema = rt.schema_json("archetype", "all").expect("archetype schema");
+        let arch_ex = arch_schema["example"].as_str().unwrap();
+        sag_assets::ObjectBundleManifest::from_ron_str(arch_ex)
+            .expect("archetype schema example must parse cleanly");
+
+        let gm_schema = rt.schema_json("gamemode", "all").expect("gamemode schema");
+        let gm_ex = gm_schema["example"].as_str().unwrap();
+        ron::de::from_str::<sag_world::GameModeRules>(gm_ex)
+            .expect("gamemode schema example must parse cleanly");
+
+        for op_name in ["UpsertArchetype", "SetGameMode", "UpsertBlueprint"] {
+            let op_schema = bus_op_schema_json(op_name).expect("op schema");
+            let op_ex = op_schema["example"].as_str().unwrap();
+            let ron_opts = ron::Options::default()
+                .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+            ron_opts
+                .from_str::<BusOp>(op_ex)
+                .unwrap_or_else(|e| panic!("{op_name} example failed to parse as BusOp: {e}"));
+        }
+
+        // 2. Verify SHM sandbox rejects outside files even if BLAKE3 hash matches!
+        let mut arena = ShmBulkArena::new(&tmp.path, 4096);
+        let valid_ref = arena.write_payload(b"valid-shm-bytes").unwrap();
+        assert_eq!(
+            resolve_bulk_payload(&tmp.path, &valid_ref).unwrap(),
+            b"valid-shm-bytes"
+        );
+        let secret_path = tmp.path.join("secret.txt");
+        let secret_bytes = b"do-not-read-outside-shm";
+        std::fs::write(&secret_path, secret_bytes).unwrap();
+        let digest = *blake3::hash(secret_bytes).as_bytes();
+
+        for bad_name in [
+            "secret.txt".to_string(),
+            "../secret.txt".to_string(),
+            secret_path.display().to_string(),
+        ] {
+            let escape_ref = BulkPayloadRef::SharedMem {
+                shm_name: bad_name.clone(),
+                offset: 0,
+                byte_len: secret_bytes.len() as u64,
+                blake3: digest,
+            };
+            assert!(
+                resolve_bulk_payload(&tmp.path, &escape_ref).is_err(),
+                "SHM sandbox must reject '{bad_name}'"
+            );
+        }
+
+        // 3. Verify DeleteArchetype / UpsertArchetype / DeleteBlueprint reject traversal & respect locks!
+        let bad_del = CommandBatch {
+            actor: ActorKind::ExternalAgent("cli".into()),
+            ops: vec![BusOp::DeleteArchetype {
+                archetype_id: "../configs".into(),
+                cascade_instances: false,
+            }],
+            ..CommandBatch::default()
+        };
+        let errs = rt.execute_batch(bad_del).unwrap_err();
+        assert_eq!(errs[0].code, "SAG_E004_INVALID_ARCHETYPE_ID");
+
+        let bad_bp = CommandBatch {
+            actor: ActorKind::ExternalAgent("cli".into()),
+            ops: vec![BusOp::DeleteBlueprint {
+                path: "../project.sag.ron".into(),
+            }],
+            ..CommandBatch::default()
+        };
+        let bp_errs = rt.execute_batch(bad_bp).unwrap_err();
+        assert_eq!(bp_errs[0].code, "SAG_E008_INVALID_BLUEPRINT_PATH");
+    }
+
+    #[test]
+    fn upsert_archetype_preserves_components_collider_config_refs_and_reconciles_missing_reviser_ledger() {
+        let tmp = TempDir::new("bundle_props_and_reviser_ledger");
+        let mut rt = ProjectRuntime::load_project(&tmp.path).expect("load empty project");
+
+        let pillar_ron = r#"
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "stone_obelisk",
+    display_name: "Stone Obelisk",
+    semantic_role: Cover,
+    config_refs: ["destructible_stone", "arena_cover"],
+    bounds_local: Aabb(min: (-0.8, 0.0, -0.8), max: (0.8, 3.0, 0.8)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (0.8, 1.5, 0.8)),
+    components: { "Health": (max: 500.0, current: 350.0) },
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(
+            proxy_recipe: ChamferedBox(bevel: 0.06, grid_scale_m: 1.0),
+        ),
+    ),
+)
+"#;
+        let bundle = sag_assets::ObjectBundleManifest::from_ron_str(pillar_ron)
+            .expect("parse stone_obelisk RON");
+
+        let report = rt
             .execute_batch(CommandBatch {
-                actor: ActorKind::Human,
-                reason: "Create reviser for connector test".into(),
-                ops: vec![BusOp::CreateReviser {
-                    target: ReviserTarget::WorldPoint([3.0, 0.5, -4.0]),
-                    message: "Add a barrier at [3, 0.5, -4]".into(),
-                    author: Some("human".into()),
-                    allow_lock_override: false,
-                    camera_pose: None,
-                }],
+                actor: ActorKind::ExternalAgent("cli".into()),
+                reason: "Create stone_obelisk archetype and spawn instance".into(),
+                ops: vec![
+                    BusOp::UpsertArchetype {
+                        manifest: Box::new(bundle),
+                    },
+                    BusOp::SpawnInstance {
+                        local_ref: None,
+                        name: "Obelisk_A".into(),
+                        archetype_id: "stone_obelisk".into(),
+                        pos: WorldPosSpec::CellRelative {
+                            cell: [0, 0, 0],
+                            local: [4.0, 0.0, -6.0],
+                        },
+                        rotation_ypr_deg: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        parent: None,
+                        volume_id: None,
+                        overrides: std::collections::BTreeMap::new(),
+                        tags: Vec::new(),
+                        persistent: true,
+                    },
+                ],
                 ..CommandBatch::default()
             })
-            .expect("create reviser");
-        let rev_id = rev_rep.created_revisers[0].clone();
-        let shared = Arc::new(RwLock::new(rt));
+            .expect("execute UpsertArchetype + SpawnInstance");
 
-        let bad_batch = serde_json::json!({
-            "reason": "Wrong entity",
-            "ops": [{ "DespawnEntity": { "entity_id": 123456789 } }]
-        })
-        .to_string();
-        let good_batch = serde_json::json!({
-            "reason": "Place barrier per reviser",
-            "verify": { "ticks": 5, "check_clipping": true },
-            "ops": [{
-                "SpawnEntity": {
-                    "name": "AnthropicBarrier",
-                    "role": "cover",
-                    "slot_id": "slot://env/crate",
-                    "position": [3.0, 0.5, -4.0]
-                }
-            }]
-        })
-        .to_string();
-
-        let (ep, h) = spawn_detailed_mock_http_server(vec![
-            (
-                "200 OK".into(),
-                serde_json::json!({ "content": [{ "type": "text", "text": bad_batch }] })
-                    .to_string(),
-            ),
-            (
-                "200 OK".into(),
-                serde_json::json!({ "content": [{ "type": "text", "text": good_batch }] })
-                    .to_string(),
-            ),
-        ]);
-
-        let cfg = AiConnectorConfig {
-            provider: AiProviderKind::Anthropic,
-            endpoint: ep,
-            model: "claude-sonnet-4-20250514".into(),
-            api_key: "sk-ant-reviser".into(),
-            max_attempts: 3,
-            temperature: 0.1,
-        };
-
-        let report = dispatch_reviser_with_connector(&cfg, &shared, &rev_id)
-            .expect("connector reviser dispatch should succeed on attempt 2");
-        assert!(report.committed);
-        assert_eq!(report.spawned_entities.len(), 1);
+        let eid = EntityId(report.spawned_entities[0]);
+        let hp = rt.world.get_health(eid).expect("Health attached from bundle");
+        assert!((hp.max - 500.0).abs() < 1e-4 && (hp.current - 350.0).abs() < 1e-4);
+        let pb = rt
+            .world
+            .get_physics_body(eid)
+            .expect("PhysicsBody attached from bundle.collider");
         assert_eq!(
-            shared.read().revisers[&rev_id].status,
-            ReviserStatus::ReadyForReview
+            pb.collider,
+            sag_world::ColliderSpec::Box {
+                half_extents: glam::Vec3::new(0.8, 1.5, 0.8)
+            }
+        );
+        let meta = rt.world.get_semantic_meta(eid).expect("SemanticMeta");
+        assert_eq!(
+            meta.config_refs,
+            vec!["destructible_stone".to_string(), "arena_cover".to_string()]
         );
 
-        let reqs = h.join().unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert!(reqs[0].request_line.starts_with("POST /v1/messages"));
-        assert!(reqs[1].body.contains("SAG_E010_ENTITY_NOT_FOUND"));
+        // Manual human move stamps TransformLocked (and HumanLocked) without InstanceLocked,
+        // so subsequent archetype Health updates propagate while keeping the human transform intact!
+        rt.set_entity_transform_human(
+            eid,
+            glam::Vec3::new(10.0, 0.0, -2.0),
+            [45.0, 0.0, 0.0],
+            glam::Vec3::ONE,
+            true,
+        )
+        .expect("human transform edit");
+        assert_ne!(rt.world.flags_u16(eid) & sag_world::FLAG16_TRANSFORM_LOCKED, 0);
+        assert_eq!(rt.world.flags_u16(eid) & sag_world::FLAG16_INSTANCE_LOCKED, 0);
+
+        let mut updated_bundle =
+            sag_assets::ObjectBundleManifest::from_ron_str(pillar_ron).unwrap();
+        updated_bundle.components.insert(
+            "Health".to_string(),
+            serde_json::json!({ "max": 800.0, "current": 800.0 }),
+        );
+        rt.execute_batch(CommandBatch {
+            actor: ActorKind::ExternalAgent("cli".into()),
+            reason: "Buff stone_obelisk Health".into(),
+            ops: vec![BusOp::UpsertArchetype {
+                manifest: Box::new(updated_bundle),
+            }],
+            ..CommandBatch::default()
+        })
+        .expect("propagate updated archetype onto TransformLocked instance");
+
+        assert!((rt.world.get_health(eid).unwrap().max - 800.0).abs() < 1e-4);
+        assert!(
+            (rt.world.get_local_transform(eid).unwrap().position.x - 10.0).abs() < 1e-4,
+            "human-locked position must remain untouched during archetype Health propagation"
+        );
+
+        // Save manifest + write a tracked Reviser linked to batch 77, delete `.sag_cache`, and reload:
+        // `reconcile_missing_reviser_ledger_entries` must reconstruct batch 77!
+        rt.save_world_manifest().expect("save manifest");
+        let rev_dir = tmp.path.join("world").join("revisers");
+        std::fs::create_dir_all(&rev_dir).unwrap();
+        let rev = ReviserTicket {
+            id: "rev_0077".to_string(),
+            status: ReviserStatus::ReadyForReview,
+            target: ReviserTarget::Entity(eid.raw()),
+            camera_pose: CameraPose::default(),
+            context_hash: String::new(),
+            thread: Vec::new(),
+            linked_batches: vec![77],
+            allow_lock_override: false,
+            volume_id: None,
+            target_deleted: false,
+        };
+        save_reviser_to_project(&tmp.path, &rev).expect("save rev_0077");
+        let _ = std::fs::remove_dir_all(tmp.path.join(".sag_cache"));
+
+        let reloaded = ProjectRuntime::load_project(&tmp.path).expect("reload without .sag_cache");
+        assert!(
+            reloaded.ledger.iter().any(|e| e.batch_id == 77),
+            "reconcile_missing_reviser_ledger_entries must reconstruct missing batch 77 on clean git checkout"
+        );
     }
 }

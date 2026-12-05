@@ -1,7 +1,7 @@
 BlueprintDoc(
     id: "bp/turret_guard",
-    schema_version: 1,
-    target_archetype: ["Transform", "Health", "TurretConfig"],
+    schema_version: 2,
+    target_archetype: "turret_guard",
     state_machine: StateMachineDef(
         initial: "Idle",
         states: {
@@ -18,8 +18,8 @@ BlueprintDoc(
                     RotateToward(target: "target", speed_deg: "@cfg.turn_speed"),
                     IfLineOfSight(target: "target", then: [
                         CooldownGate(key: "fire", seconds: "@cfg.fire_cooldown", actions: [
-                            SpawnProjectile(slot: "slot://vfx/plasma_bolt", speed: "@cfg.bolt_speed"),
-                            PlayAudio(slot: "slot://sfx/turret_fire"),
+                            SpawnArchetype(slug: "plasma_bolt", socket: Some("muzzle"), impulse_speed: Some("@cfg.bolt_speed")),
+                            PlayOwnedAudio(slot: "fire"),
                         ]),
                     ]),
                     IfLostTarget(target: "target", timeout: "@cfg.lose_target_timeout", then: [

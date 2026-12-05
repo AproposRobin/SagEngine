@@ -1,0 +1,20 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "lava_pit",
+    display_name: "Lava Pit",
+    semantic_role: Hazard,
+    bounds_local: Aabb(min: (-2.0, -0.15, -1.5), max: (2.0, 0.02, 1.5)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (2.0, 0.085, 1.5)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: ChamferedBox(bevel: 0.03, grid_scale_m: 1.0)),
+        audio: {
+            "hum": AudioSlot(fallback_synth: PortalHum, gain_db: -6.0, max_distance_m: 20.0),
+        },
+    ),
+    sockets: [
+        SocketDef(name: "center_vfx", translation: (0.0, 0.05, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://hazard/lava_pit"),
+)

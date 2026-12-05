@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::cell::WorldPos;
-use crate::entity::{ArchetypeNetIndex, ComponentId, ObjectArchetypeId, SocketHash};
+use crate::entity::{
+    ArchetypeNetIndex, ComponentId, ObjectArchetypeId, SocketHash, FLAG16_INSTANCE_LOCKED,
+};
+use crate::gameplay::{Pawn, PlayerController, PlayerStart};
 
 /// Bitmask type identifying the set of low-64 components present on an archetype.
 pub type ComponentMask = u64;
@@ -29,6 +32,9 @@ pub const COMP_BIT_WORLD_POS: u8 = 8;
 pub const COMP_BIT_PREV_GLOBAL_TRANSFORM: u8 = 9;
 pub const COMP_BIT_PAWN_INPUT: u8 = 10;
 pub const COMP_BIT_ARCHETYPE_INSTANCE: u8 = 11;
+pub const COMP_BIT_PLAYER_START: u8 = 12;
+pub const COMP_BIT_PLAYER_CONTROLLER: u8 = 13;
+pub const COMP_BIT_PAWN: u8 = 14;
 
 pub const COMP_ID_LOCAL_TRANSFORM: ComponentId = ComponentId(0);
 pub const COMP_ID_GLOBAL_TRANSFORM: ComponentId = ComponentId(1);
@@ -42,9 +48,12 @@ pub const COMP_ID_WORLD_POS: ComponentId = ComponentId(8);
 pub const COMP_ID_PREV_GLOBAL_TRANSFORM: ComponentId = ComponentId(9);
 pub const COMP_ID_PAWN_INPUT: ComponentId = ComponentId(10);
 pub const COMP_ID_ARCHETYPE_INSTANCE: ComponentId = ComponentId(11);
+pub const COMP_ID_PLAYER_START: ComponentId = ComponentId(12);
+pub const COMP_ID_PLAYER_CONTROLLER: ComponentId = ComponentId(13);
+pub const COMP_ID_PAWN: ComponentId = ComponentId(14);
 
-/// First `ComponentId` available for dynamic user/plugin `Pod` components (`12..=65,534`).
-pub const FIRST_DYNAMIC_COMPONENT_ID: u16 = 12;
+/// First `ComponentId` available for dynamic user/plugin `Pod` components (`15..=65,534`).
+pub const FIRST_DYNAMIC_COMPONENT_ID: u16 = 15;
 
 pub const COMP_LOCAL_TRANSFORM: ComponentMask = 1 << COMP_BIT_LOCAL_TRANSFORM;
 pub const COMP_GLOBAL_TRANSFORM: ComponentMask = 1 << COMP_BIT_GLOBAL_TRANSFORM;
@@ -58,6 +67,9 @@ pub const COMP_WORLD_POS: ComponentMask = 1 << COMP_BIT_WORLD_POS;
 pub const COMP_PREV_GLOBAL_TRANSFORM: ComponentMask = 1 << COMP_BIT_PREV_GLOBAL_TRANSFORM;
 pub const COMP_PAWN_INPUT: ComponentMask = 1 << COMP_BIT_PAWN_INPUT;
 pub const COMP_ARCHETYPE_INSTANCE: ComponentMask = 1 << COMP_BIT_ARCHETYPE_INSTANCE;
+pub const COMP_PLAYER_START: ComponentMask = 1 << COMP_BIT_PLAYER_START;
+pub const COMP_PLAYER_CONTROLLER: ComponentMask = 1 << COMP_BIT_PLAYER_CONTROLLER;
+pub const COMP_PAWN: ComponentMask = 1 << COMP_BIT_PAWN;
 
 /// Local-space TRS transform relative to the entity's parent (or world/cell origin for roots).
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -461,6 +473,57 @@ impl ArchetypeRegistry {
         let &id = self.by_slug.get(slug)?;
         self.by_id.get(&id)
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&ObjectArchetypeId, &ObjectArchetypeManifest)> {
+        self.by_id.iter()
+    }
+
+    pub fn remove(&mut self, id: ObjectArchetypeId) -> Option<ObjectArchetypeManifest> {
+        let removed = self.by_id.remove(&id)?;
+        self.by_slug.remove(&removed.slug);
+        Some(removed)
+    }
+
+    /// Propagates updated defaults from `manifest` across all matching `EditorAuthored` instances
+    /// (`TDD-004` §6 & `OQ-004-04`):
+    /// - **`FLAG16_TRANSFORM_LOCKED`:** Protects entity transforms (`LocalTransform` / `WorldPos`)
+    ///   while **permitting** `default_collider`, `default_health`, and `config_refs` propagation!
+    /// - **`FLAG16_INSTANCE_LOCKED` / `override_mask`:** Skips explicitly overridden fields/instances!
+    pub fn propagate(&self, world: &mut crate::world::World, id: ObjectArchetypeId) -> usize {
+        let Some(manifest) = self.by_id.get(&id).cloned() else {
+            return 0;
+        };
+        let matching = world.entities_of_object_archetype(id);
+        let mut updated_count = 0usize;
+        for eid in matching {
+            let flags = world.flags_u16(eid);
+            if (flags & FLAG16_INSTANCE_LOCKED) != 0 {
+                continue;
+            }
+            let override_mask = world
+                .get_archetype_instance(eid)
+                .map(|ai| ai.override_mask)
+                .unwrap_or(0);
+
+            if let Some(pb) = manifest.default_collider {
+                if (override_mask & COMP_PHYSICS_BODY) == 0 {
+                    let _ = world.set_physics_body(eid, pb);
+                }
+            }
+            if let Some(hp) = manifest.default_health {
+                if (override_mask & COMP_HEALTH) == 0 {
+                    let _ = world.set_health(eid, hp);
+                }
+            }
+            if !manifest.config_refs.is_empty() && (override_mask & COMP_SEMANTIC_META) == 0 {
+                if let Some(sem) = world.get_semantic_meta_mut(eid) {
+                    sem.config_refs = manifest.config_refs.clone();
+                }
+            }
+            updated_count += 1;
+        }
+        updated_count
+    }
 }
 
 /// AI-readable semantic metadata binding an entity to asset slots, volumes, blueprints, and shared configs.
@@ -672,6 +735,18 @@ unsafe fn hash_arch_instance(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher)
     h.update(&v.archetype_id.0.to_le_bytes());
     h.update(&v.override_mask.to_le_bytes());
 }
+unsafe fn hash_player_start(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const PlayerStart) };
+    v.hash_into(h);
+}
+unsafe fn hash_player_controller(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const PlayerController) };
+    v.hash_into(h);
+}
+unsafe fn hash_pawn(ptr: *const u8, _sz: usize, h: &mut blake3::Hasher) {
+    let v = unsafe { &*(ptr as *const Pawn) };
+    v.hash_into(h);
+}
 
 /// Deterministic registry of all built-in and dynamically registered `ComponentId(u16)` columns.
 #[derive(Clone, Debug)]
@@ -728,6 +803,9 @@ impl ComponentRegistry {
         ); // 9
         reg.push_builtin::<PawnInputState>("PawnInputState", true, hash_pawn_input); // 10
         reg.push_builtin::<ArchetypeInstance>("ArchetypeInstance", true, hash_arch_instance); // 11
+        reg.push_builtin::<PlayerStart>("PlayerStart", true, hash_player_start); // 12
+        reg.push_builtin::<PlayerController>("PlayerController", true, hash_player_controller); // 13
+        reg.push_builtin::<Pawn>("Pawn", true, hash_pawn); // 14
 
         debug_assert_eq!(reg.infos.len(), FIRST_DYNAMIC_COMPONENT_ID as usize);
         reg

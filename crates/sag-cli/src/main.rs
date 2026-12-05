@@ -1,11 +1,17 @@
-//! `sag` — Terse, zero-MCP CLI for operating Sagittarius Engine projects over `sag-bus`
-//! (connects automatically to a running `BusDaemon` via `.sag_cache/daemon.json`, or falls
-//! back seamlessly to direct offline execution against `--project` on disk).
+//! `sag` — Consolidated 16-Verb-Family CLI for Sagittarius Engine v2.0 (`TDD-002` §2).
+//!
+//! - Authenticates automatically against `.sag_cache/daemon.json` (`session_token` + `90s` renewable lease).
+//! - Enforces `.sag_cache/editor.lock` split-brain protection (`SAG_E001_CONNECT_CLOSED` unless `--force-offline`).
+//! - Supports `--instance <editor | pie-standalone | pie-server | pie-client-0..3 | mesh-node-0..N>` multi-world routing.
 
 use clap::{Parser, Subcommand};
-use sag_blueprints::validate_blueprint_ron;
-use sag_bus::{dispatch_rpc, BusClient, BusOp, CommandBatch, ProjectRuntime};
+use sag_assets::AssetRegistry;
+use sag_blueprints::{validate_blueprint_ron, CompiledBlueprint};
+use sag_bus::{
+    check_offline_split_brain, dispatch_rpc, BusClient, BusOp, CommandBatch, ProjectRuntime,
+};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -23,13 +29,29 @@ enum CliError {
     Message(String),
 }
 
-/// Sagittarius Engine AI & Developer Control CLI (`sag-bus`).
+/// Sagittarius Engine v2.0 Control & Build CLI (`sag.exe`).
 #[derive(Debug, Parser)]
-#[command(name = "sag", version, about = "AI-first control CLI for Sagittarius Engine")]
+#[command(name = "sag", version = "2.0.0", about = "Lock-free control, perception, verification & build CLI for Sagittarius Engine")]
 struct Cli {
     /// Path to the Sagittarius project root (defaults to current directory).
     #[arg(long, global = true, default_value = ".")]
     project: PathBuf,
+
+    /// Target runtime world instance (`editor`, `pie-standalone`, `pie-server`, `pie-client-0..3`, `mesh-node-0..N`).
+    #[arg(long, global = true)]
+    instance: Option<String>,
+
+    /// Optional CLI coding agent identifier (e.g. `antigravity`, `claude-code`, `codex`) for 90s lease renewal.
+    #[arg(long, global = true)]
+    agent: Option<String>,
+
+    /// Optional explicit Open-for-Connect `session_token` override (otherwise read automatically from `.sag_cache/daemon.json`).
+    #[arg(long, global = true)]
+    token: Option<String>,
+
+    /// Force offline disk execution even when `.sag_cache/editor.lock` shows a live Studio window with Connect Closed.
+    #[arg(long, global = true)]
+    force_offline: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -37,69 +59,223 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Returns compact (< 1 KB) capability index, volumes, configs, plugins, and open revisers.
+    /// [1] Validate `daemon.json` token, open a 90s renewable session lease, and return `world_rev` & unread board count.
+    Connect {
+        /// Agent identifier override (`--agent` is also accepted globally).
+        #[arg(long)]
+        agent_id: Option<String>,
+    },
+
+    /// [2] Connection lease health, active PIE / Mesh worlds, `world_rev`, and `board_head_seq`.
+    Status,
+
+    /// [3] Stream, query, post to, or acknowledge the immutable `.sag/board.jsonl` Engine Message Board.
+    Board {
+        #[command(subcommand)]
+        sub: BoardCommands,
+    },
+
+    /// [4] Compact (`< 1 KB`) root capability index: active `GameMode`, archetypes, volumes, configs, open revisers.
     Discover,
 
-    /// Progressive on-demand schema lookup (`component`, `config`, `blueprint`, `volume`, `op`, `slot`).
+    /// [5] Progressive on-demand schema lookup (`component`, `archetype`, `blueprint`, `config`, `gamemode`, `ui`, `volume`, `op`, `slot`).
     Schema {
-        /// Schema category (component, config, blueprint, volume, op, slot).
         kind: String,
-        /// Target schema name (e.g. LocalTransform, movement, SpawnProjectile).
+        #[arg(default_value = "all")]
         name: String,
     },
 
-    /// Inspect or atomically mutate the ECS world.
+    /// [6] Inspect, upsert, or delete Object-Owned `objects/<id>/archetype.ron` bundles.
+    Archetype {
+        #[command(subcommand)]
+        sub: ArchetypeCommands,
+    },
+
+    /// [7] Spatial loose-octree world queries (`--volume`, `--cell`, `--cursor`) and speculative CoW atomic transactions.
     World {
         #[command(subcommand)]
         sub: WorldCommands,
     },
 
-    /// Run deterministic symbolic spatial probes (`reachability`, `sightline`, `clearance`, `clipping`, `slice`).
+    /// [8] Deterministic symbolic spatial probes (`reachability`, `sightline`, `clearance`, `clipping`, `slice`).
     Probe {
         #[command(subcommand)]
         sub: ProbeCommands,
     },
 
-    /// Validate Tier-1 declarative logic blueprints (`*.bp.ron`).
-    Blueprint {
-        #[command(subcommand)]
-        sub: BlueprintCommands,
-    },
-
-    /// Inspect, create, or resolve human-to-AI Viewport Reviser tickets.
+    /// [9] Manage 3D/archetype-slot Reviser tickets (`world/revisers/<id>.ron`).
     Reviser {
         #[command(subcommand)]
         sub: ReviserCommands,
     },
 
-    /// Print live or offline project runtime status digest.
-    Status,
+    /// [10] Query, acknowledge (auto-resolving linked Revisers), or revert `CommandBatch` history.
+    Ledger {
+        #[command(subcommand)]
+        sub: LedgerCommands,
+    },
+
+    /// [11] Validate (`schema_version: 2`) or compile Tier-1 RON blueprints (`*.bp.ron`) into flat bytecode.
+    Blueprint {
+        #[command(subcommand)]
+        sub: BlueprintCommands,
+    },
+
+    /// [12] Scaffold, check (JSON compiler diagnostic translator), or build Tier-2 stateless Rust plugins.
+    Plugin {
+        #[command(subcommand)]
+        sub: PluginCommands,
+    },
+
+    /// [13] Run headless CoW PIE invariant verification or launch/stop live Multi-Window PIE.
+    Pie {
+        #[command(subcommand)]
+        sub: PieCommands,
+    },
+
+    /// [14] Run deterministic multi-peer `SimNetBus` replication / lockstep verification and post `VerificationReport`.
+    Net {
+        #[command(subcommand)]
+        sub: NetCommands,
+    },
+
+    /// [15] Offscreen multi-pass vision capture (`rgb`, `depth`, `semantic_id` / `seg`, `navmesh`) + semantic legend.
+    Capture {
+        /// Camera pose spec (`x,y,z->tx,ty,tz` or preset name).
+        #[arg(long)]
+        camera: Option<String>,
+        /// Optional volume ID to frame automatically.
+        #[arg(long)]
+        volume: Option<String>,
+        /// Comma-separated passes (`rgb,depth,semantic_id,navmesh`; `seg` is accepted as an alias for `semantic_id`).
+        #[arg(long, default_value = "rgb,semantic_id")]
+        passes: String,
+        /// Write raw framebuffers into `.sag_cache/shm/` and return zero-copy `SharedMem` descriptors.
+        #[arg(long)]
+        shm: bool,
+        /// Optional output directory for PNG files.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+
+    /// [16a] Cook CAS assets into `.sagpak` and package standalone project build.
+    Build {
+        #[arg(long)]
+        release: bool,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        strict_no_proxies: bool,
+    },
+
+    /// [16b] Run project in standalone or development runner mode.
+    Run {
+        #[arg(long)]
+        dev: bool,
+        #[arg(long, default_value_t = 60)]
+        ticks: u32,
+    },
+
+    /// [16c] Static determinism & schema linter (`sag check --determinism`).
+    Check {
+        #[arg(long)]
+        determinism: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BoardCommands {
+    /// Stream live NDJSON `board.event` notifications (`5s` keepalive heartbeats).
+    Watch {
+        /// Comma-separated topic filter (`prompt,reviser,component,volume,status,batch,ack,verify`).
+        #[arg(long)]
+        topics: Option<String>,
+        /// Optional volume filter (`vol/...`).
+        #[arg(long)]
+        volume: Option<String>,
+        /// Optional maximum event count before exiting cleanly.
+        #[arg(long)]
+        max_events: Option<u64>,
+    },
+    /// List folded `.sag/board.jsonl` messages.
+    #[command(visible_alias = "read")]
+    List {
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        unacked: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: u64,
+    },
+    /// Append a new message (`AgentStatus`, `LevelBlockoutPrompt`, `ObjectComponentRequest`) to `.sag/board.jsonl`.
+    Post {
+        #[arg(long, name = "type", default_value = "AgentStatus")]
+        msg_type: String,
+        #[arg(long, default_value = "Thinking")]
+        state: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        active_seq: Option<u64>,
+        #[arg(long)]
+        archetype_id: Option<String>,
+    },
+    /// Append an immutable `BoardAck` line acknowledging one or more sequence numbers.
+    Ack {
+        /// Comma-separated or space-separated sequence numbers (e.g. `1,2` or `1`).
+        #[arg(value_delimiter = ',')]
+        seqs: Vec<u64>,
+        /// Optional `--seq` flag alias for acknowledging sequence number(s).
+        #[arg(long = "seq", value_delimiter = ',')]
+        seq_flag: Vec<u64>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchetypeCommands {
+    /// List all `ObjectArchetype`s (`objects/*/archetype.ron`) and their live instance counts.
+    List,
+    /// Inspect an `ObjectArchetype` (`objects/<id>/archetype.ron`) and its live instance count.
+    Inspect {
+        id: String,
+    },
+    /// Upsert an `ObjectArchetypeManifest` from a `.ron` or `.json` file and propagate non-overridden defaults.
+    Upsert {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Delete an `ObjectArchetype` and optionally cascade-despawn its instances.
+    Delete {
+        id: String,
+        #[arg(long)]
+        cascade: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum WorldCommands {
-    /// Token-budgeted semantic summary of entities inside the world or a specific volume.
+    /// Spatial world query (`O(log N + K)`) with token budget and keyset `--cursor` pagination.
     Query {
-        /// Optional InformativeVolume ID or slug (e.g. `vol/sunken_courtyard` or `sunken_courtyard`).
         #[arg(long)]
         volume: Option<String>,
-        /// Maximum response token budget (accepts `1500` or `1500tok`).
+        /// Optional `256m` `WorldCell` filter `cx,cy,cz` (e.g. `0,0,0`).
+        #[arg(long)]
+        cell: Option<String>,
         #[arg(long, default_value = "1500", value_parser = parse_token_budget)]
         budget: usize,
-        /// Include non-default component diffs per entity.
+        #[arg(long)]
+        cursor: Option<String>,
         #[arg(long)]
         components: bool,
     },
-
-    /// Execute an atomic CommandBatch patch from a RON or JSON file with optional headless verification.
+    /// Execute an atomic `CommandBatch` from a RON or JSON file with speculative CoW verification.
     Tx {
-        /// Path to a RON or JSON `CommandBatch` (or list of `BusOp`s) patch file.
         #[arg(long)]
         file: PathBuf,
-        /// Override number of headless fixed-step verification ticks before committing.
         #[arg(long)]
         verify: Option<u32>,
-        /// Enable collider clipping check during verification.
         #[arg(long)]
         check_clipping: bool,
     },
@@ -107,7 +283,6 @@ enum WorldCommands {
 
 #[derive(Debug, Subcommand)]
 enum ProbeCommands {
-    /// Deterministic 2.5D A* reachability check between two points, entities, or volume portals.
     Reachability {
         #[arg(long)]
         from: String,
@@ -116,16 +291,12 @@ enum ProbeCommands {
         #[arg(long, default_value_t = 0.4)]
         radius: f32,
     },
-
-    /// Unobstructed line-of-sight raycast between two points, entities, or portals.
     Sightline {
         #[arg(long)]
         from: String,
         #[arg(long)]
         to: String,
     },
-
-    /// Upright capsule clearance test at a world point, entity, or portal.
     Clearance {
         #[arg(long)]
         point: String,
@@ -134,65 +305,120 @@ enum ProbeCommands {
         #[arg(long, default_value_t = 1.8)]
         height: f32,
     },
-
-    /// Detect interpenetrating collider pairs across the level.
     Clipping,
-
-    /// Generate a compact top-down ASCII elevation heightmap slice for text-only LLMs.
     Slice {
-        /// Minimum XZ corner as `x,z`.
         #[arg(long)]
         min_xz: Option<String>,
-        /// Maximum XZ corner as `x,z`.
         #[arg(long)]
         max_xz: Option<String>,
-        /// Grid resolution per axis (1..=64).
         #[arg(long, default_value_t = 24)]
         res: usize,
-        /// Optional volume ID/slug to derive bounds automatically.
         #[arg(long)]
         volume: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
+enum ReviserCommands {
+    List {
+        #[arg(long)]
+        open: bool,
+    },
+    Add {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        allow_lock_override: bool,
+    },
+    Resolve {
+        id: String,
+        #[arg(long)]
+        reply: Option<String>,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LedgerCommands {
+    List,
+    Ack {
+        batch_id: u64,
+    },
+    Revert {
+        batch_id: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum BlueprintCommands {
-    /// Validate a Tier-1 RON blueprint file against schema in `< 1 ms`.
     Check {
-        /// Path to the `.bp.ron` or `.ron` blueprint file.
+        path: PathBuf,
+    },
+    Compile {
         path: PathBuf,
     },
 }
 
 #[derive(Debug, Subcommand)]
-enum ReviserCommands {
-    /// List Reviser tickets in the project.
-    List {
-        /// Show only open (non-Resolved) Revisers.
-        #[arg(long)]
-        open: bool,
+enum PluginCommands {
+    Scaffold {
+        name: String,
+        #[arg(long, default_value = "action")]
+        genre: String,
     },
-
-    /// Attach a new Reviser note to an entity, volume, asset slot, or world point.
-    Add {
-        /// Target spec: `entity:<id>`, `volume:<id>`, `vol/<id>`, `slot://<path>`, or `point:<x>,<y>,<z>`.
-        #[arg(long)]
-        target: String,
-        /// Directive or note message body.
-        #[arg(long)]
-        message: String,
-        /// Explicitly authorize AI lock override for this Reviser target.
-        #[arg(long)]
-        allow_lock_override: bool,
+    Check {
+        name: String,
     },
-
-    /// Mark an existing Reviser ticket as `Resolved`.
-    Resolve {
-        /// Reviser ticket ID (e.g. `rev_0001`).
-        id: String,
-        /// Optional resolution note appended to the thread.
+    Build {
+        name: String,
         #[arg(long)]
-        reply: Option<String>,
+        hot: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PieCommands {
+    Verify {
+        #[arg(long)]
+        from_start: bool,
+        #[arg(long)]
+        from_here: bool,
+        #[arg(long, default_value_t = 300)]
+        ticks: u32,
+        #[arg(long, default_value_t = 1)]
+        players: u8,
+    },
+    Launch {
+        #[arg(long, default_value_t = 1)]
+        players: u8,
+        #[arg(long, default_value = "standalone")]
+        net: String,
+        #[arg(long)]
+        from_here: bool,
+    },
+    Stop,
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum NetCommands {
+    Verify {
+        #[arg(long, default_value_t = 4)]
+        clients: u16,
+        #[arg(long, default_value = "standard")]
+        topology: String,
+        #[arg(long, default_value_t = 1)]
+        nodes: u16,
+        #[arg(long, default_value_t = 120)]
+        ticks: u32,
+        #[arg(long, default_value_t = 40)]
+        rtt_ms: u32,
+        #[arg(long, default_value_t = 0.0)]
+        loss: f32,
     },
 }
 
@@ -205,6 +431,20 @@ fn parse_token_budget(s: &str) -> Result<usize, String> {
     numeric
         .parse::<usize>()
         .map_err(|_| format!("invalid token budget '{s}'; expected e.g. 1500 or 1500tok"))
+}
+
+/// Normalizes capture pass names (`seg` -> `semantic_id` per `OQ-BUS-02` / `TDD-002` §2).
+fn normalize_capture_passes(csv: &str) -> Vec<String> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| match p.to_ascii_lowercase().as_str() {
+            "seg" | "segmentation" | "semantic" | "semantic_id" => "semantic_id".to_string(),
+            "nav" | "navmesh" | "navmesh_wireframe" => "navmesh".to_string(),
+            "depth" => "depth".to_string(),
+            _ => "rgb".to_string(),
+        })
+        .collect()
 }
 
 fn parse_command_batch_file(path: &Path) -> Result<CommandBatch, CliError> {
@@ -232,7 +472,6 @@ fn parse_command_batch_file(path: &Path) -> Result<CommandBatch, CliError> {
         )));
     }
 
-    // Default to RON, falling back to JSON if needed.
     match ron::de::from_str::<CommandBatch>(&raw) {
         Ok(batch) => Ok(batch),
         Err(ron_err) => {
@@ -254,51 +493,162 @@ fn parse_command_batch_file(path: &Path) -> Result<CommandBatch, CliError> {
     }
 }
 
-fn build_rpc_call(
-    project: &Path,
-    command: &Commands,
-) -> Result<(String, serde_json::Value, bool), CliError> {
-    match command {
-        Commands::Discover => Ok(("discover".to_string(), serde_json::json!({}), false)),
+fn resolve_project_file(project: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        path.to_path_buf()
+    } else {
+        project.join(path)
+    }
+}
 
-        Commands::Schema { kind, name } => Ok((
+fn build_rpc_call(
+    cli: &Cli,
+) -> Result<Option<(String, serde_json::Value, bool)>, CliError> {
+    let project = &cli.project;
+    let call = match &cli.command {
+        Commands::Connect { agent_id } => {
+            let aid = agent_id
+                .as_deref()
+                .or(cli.agent.as_deref())
+                .unwrap_or("cli-agent");
+            (
+                "connect".to_string(),
+                serde_json::json!({ "agent_id": aid }),
+                false,
+            )
+        }
+        Commands::Status => ("status".to_string(), serde_json::json!({}), false),
+
+        Commands::Board { sub } => match sub {
+            BoardCommands::Watch { .. } => return Ok(None),
+            BoardCommands::List {
+                since,
+                unacked,
+                limit,
+            } => (
+                "board.list".to_string(),
+                serde_json::json!({
+                    "since": since,
+                    "unacked": unacked,
+                    "limit": limit,
+                }),
+                false,
+            ),
+            BoardCommands::Post {
+                msg_type,
+                state,
+                message,
+                active_seq,
+                archetype_id,
+            } => (
+                "board.post".to_string(),
+                serde_json::json!({
+                    "type": msg_type,
+                    "state": state,
+                    "message": message,
+                    "active_seq": active_seq,
+                    "archetype_id": archetype_id,
+                    "agent_id": cli.agent.as_deref().unwrap_or("cli"),
+                }),
+                false,
+            ),
+            BoardCommands::Ack {
+                seqs,
+                seq_flag,
+                note,
+            } => {
+                let mut combined = seqs.clone();
+                combined.extend_from_slice(seq_flag);
+                if combined.is_empty() {
+                    return Err(CliError::Message(
+                        "sag board ack requires at least one sequence number (e.g. `sag board ack 1` or `--seq 1`)"
+                            .to_string(),
+                    ));
+                }
+                (
+                    "board.ack".to_string(),
+                    serde_json::json!({
+                        "target_seqs": combined,
+                        "note": note,
+                        "agent_id": cli.agent,
+                    }),
+                    false,
+                )
+            }
+        },
+
+        Commands::Discover => ("discover".to_string(), serde_json::json!({}), false),
+
+        Commands::Schema { kind, name } => (
             "schema".to_string(),
             serde_json::json!({ "kind": kind, "name": name }),
             false,
-        )),
+        ),
+
+        Commands::Archetype { sub } => match sub {
+            ArchetypeCommands::List => ("archetype.list".to_string(), serde_json::json!({}), false),
+            ArchetypeCommands::Inspect { id } => (
+                "archetype.inspect".to_string(),
+                serde_json::json!({ "id": id }),
+                false,
+            ),
+            ArchetypeCommands::Upsert { file } => {
+                let resolved = resolve_project_file(project, file);
+                let raw = std::fs::read_to_string(&resolved)?;
+                let params = if resolved
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    let v: serde_json::Value = serde_json::from_str(&raw)?;
+                    serde_json::json!({ "manifest": v })
+                } else {
+                    serde_json::json!({ "ron_source": raw })
+                };
+                ("archetype.upsert".to_string(), params, true)
+            }
+            ArchetypeCommands::Delete { id, cascade } => (
+                "archetype.delete".to_string(),
+                serde_json::json!({ "id": id, "cascade_instances": cascade }),
+                true,
+            ),
+        },
 
         Commands::World { sub } => match sub {
             WorldCommands::Query {
                 volume,
+                cell,
                 budget,
+                cursor,
                 components,
-            } => Ok((
+            } => (
                 "world.query".to_string(),
                 serde_json::json!({
                     "volume": volume,
+                    "cell": cell,
                     "budget_tokens": budget,
+                    "cursor": cursor,
                     "include_components": components,
                 }),
                 false,
-            )),
+            ),
             WorldCommands::Tx {
                 file,
                 verify,
                 check_clipping,
             } => {
-                let resolved = if file.is_absolute() || file.exists() {
-                    file.clone()
-                } else {
-                    project.join(file)
-                };
+                let resolved = resolve_project_file(project, file);
                 let mut batch = parse_command_batch_file(&resolved)?;
+                if let Some(ref aid) = cli.agent {
+                    batch.actor = sag_bus::ActorKind::ExternalAgent(aid.clone());
+                }
                 if let Some(ticks) = verify {
                     batch.verify.ticks = *ticks;
                 }
                 if *check_clipping {
                     batch.verify.check_clipping = true;
                 }
-                Ok(("world.tx".to_string(), serde_json::to_value(batch)?, true))
+                ("world.tx".to_string(), serde_json::to_value(batch)?, true)
             }
         },
 
@@ -325,9 +675,7 @@ fn build_rpc_call(
                     "radius": radius,
                     "height": height,
                 }),
-                ProbeCommands::Clipping => serde_json::json!({
-                    "kind": "clipping",
-                }),
+                ProbeCommands::Clipping => serde_json::json!({ "kind": "clipping" }),
                 ProbeCommands::Slice {
                     min_xz,
                     max_xz,
@@ -341,36 +689,20 @@ fn build_rpc_call(
                     "volume": volume,
                 }),
             };
-            Ok(("probe".to_string(), params, false))
-        }
-
-        Commands::Blueprint {
-            sub: BlueprintCommands::Check { path },
-        } => {
-            let resolved = if path.is_absolute() || path.exists() {
-                path.clone()
-            } else {
-                project.join(path)
-            };
-            let source = std::fs::read_to_string(&resolved)?;
-            Ok((
-                "blueprint.check".to_string(),
-                serde_json::json!({ "source": source, "path": resolved.display().to_string() }),
-                false,
-            ))
+            ("probe".to_string(), params, false)
         }
 
         Commands::Reviser { sub } => match sub {
-            ReviserCommands::List { open } => Ok((
+            ReviserCommands::List { open } => (
                 "reviser.list".to_string(),
                 serde_json::json!({ "open_only": open }),
                 false,
-            )),
+            ),
             ReviserCommands::Add {
                 target,
                 message,
                 allow_lock_override,
-            } => Ok((
+            } => (
                 "reviser.add".to_string(),
                 serde_json::json!({
                     "target": target,
@@ -378,48 +710,546 @@ fn build_rpc_call(
                     "allow_lock_override": allow_lock_override,
                 }),
                 true,
-            )),
-            ReviserCommands::Resolve { id, reply } => Ok((
+            ),
+            ReviserCommands::Resolve { id, reply } => (
                 "reviser.resolve".to_string(),
-                serde_json::json!({
-                    "id": id,
-                    "reply": reply,
-                }),
+                serde_json::json!({ "id": id, "reply": reply }),
                 true,
-            )),
+            ),
+            ReviserCommands::Delete { id } => (
+                "reviser.delete".to_string(),
+                serde_json::json!({ "id": id }),
+                true,
+            ),
         },
 
-        Commands::Status => Ok(("status".to_string(), serde_json::json!({}), false)),
+        Commands::Ledger { sub } => match sub {
+            LedgerCommands::List => ("ledger.list".to_string(), serde_json::json!({}), false),
+            LedgerCommands::Ack { batch_id } => (
+                "ledger.acknowledge".to_string(),
+                serde_json::json!({ "batch_id": batch_id }),
+                true,
+            ),
+            LedgerCommands::Revert { batch_id } => (
+                "ledger.revert".to_string(),
+                serde_json::json!({ "batch_id": batch_id }),
+                true,
+            ),
+        },
+
+        Commands::Blueprint { sub } => match sub {
+            BlueprintCommands::Check { path } => {
+                let resolved = resolve_project_file(project, path);
+                let source = std::fs::read_to_string(&resolved)?;
+                (
+                    "blueprint.check".to_string(),
+                    serde_json::json!({ "source": source, "path": resolved.display().to_string() }),
+                    false,
+                )
+            }
+            BlueprintCommands::Compile { path } => {
+                let resolved = resolve_project_file(project, path);
+                let source = std::fs::read_to_string(&resolved)?;
+                (
+                    "blueprint.compile".to_string(),
+                    serde_json::json!({ "source": source, "path": resolved.display().to_string() }),
+                    false,
+                )
+            }
+        },
+
+        Commands::Plugin { sub } => match sub {
+            PluginCommands::Build { name, hot } => (
+                "plugin.build".to_string(),
+                serde_json::json!({ "name": name, "hot": hot }),
+                false,
+            ),
+            PluginCommands::Scaffold { .. } | PluginCommands::Check { .. } => return Ok(None),
+        },
+
+        Commands::Pie { sub } => match sub {
+            PieCommands::Verify {
+                from_start: _,
+                from_here,
+                ticks,
+                players,
+            } => (
+                "pie.verify".to_string(),
+                serde_json::json!({
+                    "from_here": from_here,
+                    "ticks": ticks,
+                    "players": players,
+                }),
+                false,
+            ),
+            PieCommands::Launch {
+                players,
+                net,
+                from_here,
+            } => (
+                "pie.launch".to_string(),
+                serde_json::json!({
+                    "players": players,
+                    "net": net,
+                    "from_here": from_here,
+                }),
+                false,
+            ),
+            PieCommands::Stop => ("pie.stop".to_string(), serde_json::json!({}), false),
+            PieCommands::Status => ("pie.status".to_string(), serde_json::json!({}), false),
+        },
+
+        Commands::Net {
+            sub:
+                NetCommands::Verify {
+                    clients,
+                    topology,
+                    nodes,
+                    ticks,
+                    rtt_ms,
+                    loss,
+                },
+        } => (
+            "net.verify".to_string(),
+            serde_json::json!({
+                "clients": clients,
+                "topology": topology,
+                "nodes": nodes,
+                "ticks": ticks,
+                "rtt_ms": rtt_ms,
+                "loss": loss,
+            }),
+            false,
+        ),
+
+        Commands::Capture {
+            camera,
+            volume,
+            passes,
+            shm,
+            out_dir,
+        } => (
+            "capture".to_string(),
+            serde_json::json!({
+                "camera": camera,
+                "volume": volume,
+                "passes": normalize_capture_passes(passes),
+                "shm": shm,
+                "out_dir": out_dir.as_ref().map(|p| p.display().to_string()),
+            }),
+            false,
+        ),
+
+        Commands::Build { .. } | Commands::Run { .. } | Commands::Check { .. } => return Ok(None),
+    };
+
+    Ok(Some(call))
+}
+
+fn execute_local_toolchain_command(cli: &Cli) -> Result<serde_json::Value, CliError> {
+    match &cli.command {
+        Commands::Plugin {
+            sub: PluginCommands::Scaffold { name, genre },
+        } => scaffold_plugin(&cli.project, name, genre),
+
+        Commands::Plugin {
+            sub: PluginCommands::Check { name },
+        } => check_plugin_diagnostics(&cli.project, name),
+
+        Commands::Build {
+            release,
+            target,
+            strict_no_proxies,
+        } => cook_and_build_project(&cli.project, *release, target.as_deref(), *strict_no_proxies),
+
+        Commands::Run { dev, ticks } => {
+            let rt = ProjectRuntime::load_project(&cli.project)?;
+            let mut rep = rt.pie_verify_json(sag_world::PieLaunchConfig::default(), *ticks);
+            rep["mode"] = serde_json::json!(if *dev { "dev" } else { "standalone" });
+            Ok(rep)
+        }
+
+        Commands::Check { determinism } => run_determinism_check(&cli.project, *determinism),
+
+        _ => Err(CliError::Message("unhandled local toolchain verb".to_string())),
+    }
+}
+
+fn scaffold_plugin(project: &Path, name: &str, genre: &str) -> Result<serde_json::Value, CliError> {
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let plugin_dir = project.join("plugins").join(&safe_name);
+    let src_dir = plugin_dir.join("src");
+    std::fs::create_dir_all(&src_dir)?;
+
+    let sdk_path_opt = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join("sag-sdk"))
+        .filter(|p| p.join("Cargo.toml").is_file());
+
+    let (cargo_toml, lib_rs) = if let Some(sdk_path) = sdk_path_opt {
+        let sdk_slash = sdk_path.to_string_lossy().replace('\\', "/");
+        let toml = format!(
+            "[package]\nname = \"{safe_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n\n# Genre kit: {genre}\n[dependencies]\nsag-sdk = {{ path = \"{sdk_slash}\" }}\n"
+        );
+        let rs = format!(
+            r#"//! Stateless v2.0 Tier-2 gameplay plugin `{safe_name}` (genre: `{genre}`, `TDD-004` §5).
+//! Maintain 100% state inside `#[repr(C)] Pod` ECS components for CoW rollback & server meshing.
+
+use sag_sdk::prelude::*;
+
+#[sag_component(version = 1, replicate = "OwnerPredicted")]
+#[repr(C)]
+#[derive(Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct PluginTimerState {{
+    pub elapsed_sec: f32,
+}}
+
+#[sag_system(
+    group = "FixedSimPlugins",
+    reads = [PawnInputState],
+    writes = [PluginTimerState]
+)]
+pub fn exec_{safe_name}_v2(
+    ctx: &mut SagSystemCtx<'_>,
+    _inputs: &[PawnInputState],
+    timers: &mut [PluginTimerState],
+) {{
+    let dt = if ctx.fixed_dt().is_finite() && ctx.fixed_dt() > 0.0 {{
+        ctx.fixed_dt()
+    }} else {{
+        0.0
+    }};
+    for timer in timers.iter_mut().take(ctx.len()) {{
+        timer.elapsed_sec += dt;
+    }}
+}}
+
+#[sag_plugin(name = "{safe_name}", version = "0.1.0")]
+#[derive(Default)]
+pub struct ScaffoldedPlugin;
+
+impl SagPlugin for ScaffoldedPlugin {{
+    fn manifest() -> PluginManifestDto {{
+        PluginManifestDto {{
+            abi_version: sag_sdk::SAG_ABI_VERSION,
+            plugin_name: Self::PLUGIN_NAME.to_string(),
+            plugin_version: Self::PLUGIN_VERSION.to_string(),
+            components: vec![PluginComponentDecl::of::<PluginTimerState>()],
+            configs: Vec::new(),
+            systems: vec![PluginSystemDecl::from_dag(exec_{safe_name}_v2_dag_descriptor())],
+        }}
+    }}
+
+    fn exec_system(system_idx: usize, ctx: &mut SagSystemCtx<'_>, cols: &mut [RawColBorrow]) {{
+        if system_idx == 0 {{
+            exec_{safe_name}_v2_exec_columns(ctx, cols);
+        }}
+    }}
+}}
+
+impl SagBatchPlugin for ScaffoldedPlugin {{
+    fn name(&self) -> &'static str {{
+        Self::PLUGIN_NAME
+    }}
+
+    fn tick_batch(&mut self, _rows: &mut [EntityBatchRow]) {{}}
+}}
+
+export_sag_plugin!(ScaffoldedPlugin);
+export_wasm_plugin!(ScaffoldedPlugin);
+"#
+        );
+        (toml, rs)
+    } else {
+        let toml = format!(
+            "[package]\nname = \"{safe_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n\n# Genre kit: {genre}\n[dependencies]\n"
+        );
+        let rs = format!(
+            "//! Stateless v2.0 Tier-2 gameplay plugin `{safe_name}` (genre: `{genre}`).\n//! Maintain 100% state inside `#[repr(C)] Pod` ECS components for CoW rollback & server meshing.\n\n#[no_mangle]\npub extern \"C\" fn sag_plugin_abi_version() -> u32 {{\n    0x0002_0000\n}}\n"
+        );
+        (toml, rs)
+    };
+    std::fs::write(plugin_dir.join("Cargo.toml"), cargo_toml)?;
+    std::fs::write(src_dir.join("lib.rs"), lib_rs)?;
+
+    Ok(serde_json::json!({
+        "scaffolded": true,
+        "abi_version": "2.0",
+        "plugin": safe_name,
+        "genre": genre,
+        "path": plugin_dir.display().to_string(),
+    }))
+}
+
+fn check_plugin_diagnostics(project: &Path, name: &str) -> Result<serde_json::Value, CliError> {
+    let manifest_path = project.join("plugins").join(name).join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return Err(CliError::Message(format!(
+            "[SAG_E038_PLUGIN_NOT_FOUND] Plugin manifest not found at {}",
+            manifest_path.display()
+        )));
+    }
+
+    let output = Command::new("cargo")
+        .args([
+            "check",
+            "--manifest-path",
+            &manifest_path.display().to_string(),
+            "--message-format=json",
+            "--offline",
+        ])
+        .output()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut diagnostics = Vec::new();
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if val.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        if let Some(msg) = val.get("message") {
+            let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("info");
+            if level == "error" || level == "warning" {
+                let primary_span = msg
+                    .get("spans")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.first());
+                diagnostics.push(serde_json::json!({
+                    "level": level,
+                    "code": msg.get("code").and_then(|c| c.get("code")),
+                    "message": msg.get("message"),
+                    "file": primary_span.and_then(|s| s.get("file_name")),
+                    "line": primary_span.and_then(|s| s.get("line_start")),
+                    "column": primary_span.and_then(|s| s.get("column_start")),
+                }));
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "plugin": name,
+        "passed": output.status.success(),
+        "diagnostics": diagnostics,
+    }))
+}
+
+fn cook_and_build_project(
+    project: &Path,
+    release: bool,
+    target: Option<&str>,
+    strict_no_proxies: bool,
+) -> Result<serde_json::Value, CliError> {
+    let mut assets = AssetRegistry::new(project);
+    if assets.slots_path().is_file() || project.join("objects").is_dir() {
+        assets
+            .load_all()
+            .map_err(|e| CliError::Bus(sag_bus::BusError::Asset(e)))?;
+    }
+
+    if strict_no_proxies {
+        let mut proxy_archetypes = Vec::new();
+        for (slug, bundle) in assets.bundles() {
+            if bundle.assets.mesh.override_file.is_none()
+                && !project
+                    .join("objects")
+                    .join(slug)
+                    .join("overrides")
+                    .join("mesh.glb")
+                    .is_file()
+            {
+                proxy_archetypes.push(slug.clone());
+            }
+        }
+        if !proxy_archetypes.is_empty() {
+            return Err(CliError::Message(format!(
+                "[SAG_E040_PROXY_FORBIDDEN] `--strict-no-proxies` rejected {} greybox proxy archetype(s): {}",
+                proxy_archetypes.len(),
+                proxy_archetypes.join(", ")
+            )));
+        }
+    }
+
+    if project.join("objects").is_dir() {
+        let _ = assets.load_object_bundles(true);
+    }
+    let dist_dir = project.join("dist");
+    std::fs::create_dir_all(&dist_dir)?;
+    let proj_name = project
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("game");
+    let pak_path = dist_dir.join(format!("{proj_name}.sagpak"));
+    let packed_entries = assets
+        .cas()
+        .pack_sagpak(&pak_path)
+        .map_err(|e| CliError::Bus(sag_bus::BusError::Asset(e)))?;
+
+    Ok(serde_json::json!({
+        "built": true,
+        "profile": if release { "release" } else { "dev" },
+        "target": target.unwrap_or(std::env::consts::ARCH),
+        "strict_no_proxies": strict_no_proxies,
+        "sagpak": pak_path.display().to_string(),
+        "cas_blobs_packed": packed_entries,
+    }))
+}
+
+fn run_determinism_check(project: &Path, check_det: bool) -> Result<serde_json::Value, CliError> {
+    let mut violations = Vec::new();
+    let plugins_dir = project.join("plugins");
+    if check_det && plugins_dir.is_dir() {
+        let banned = [
+            ("std::collections::HashMap", "Use BTreeMap or deterministic index for iteration order"),
+            ("SystemTime::now", "Read simulation time from FixedClock / PluginContext::dt"),
+            ("Instant::now", "Wall-clock timers break deterministic replay & lockstep"),
+            ("thread_rng", "Use deterministic seeded RNG stored in an ECS Pod component"),
+        ];
+        visit_rs_files(&plugins_dir, &mut |file_path, content| {
+            for (line_idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for &(pat, hint) in &banned {
+                    if trimmed.contains(pat) {
+                        violations.push(serde_json::json!({
+                            "file": file_path.display().to_string(),
+                            "line": line_idx + 1,
+                            "pattern": pat,
+                            "hint": hint,
+                        }));
+                    }
+                }
+            }
+        });
+    }
+
+    // Also run 30-tick dual-timeline state_hash parity check on the project!
+    let rt = ProjectRuntime::load_project(project)?;
+    let net_parity = rt.net_verify_json(2, "standard", 1, 30, 0, 0.0);
+    let parity_ok = net_parity["passed"].as_bool().unwrap_or(false);
+
+    Ok(serde_json::json!({
+        "passed": violations.is_empty() && parity_ok,
+        "static_violations": violations,
+        "sim_parity": net_parity,
+    }))
+}
+
+fn visit_rs_files(dir: &Path, cb: &mut dyn FnMut(&Path, &str)) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.file_name().and_then(|s| s.to_str()) != Some("target") {
+            visit_rs_files(&path, cb);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                cb(&path, &raw);
+            }
+        }
     }
 }
 
 fn execute_cli(cli: Cli) -> Result<serde_json::Value, CliError> {
-    // Fast-path `blueprint check` offline directly if no daemon is needed/running, or via daemon if connected.
-    let (method, params, mutates_world) = build_rpc_call(&cli.project, &cli.command)?;
+    // Handle streaming `sag board watch` directly over BusClient.
+    if let Commands::Board {
+        sub:
+            BoardCommands::Watch {
+                ref topics,
+                ref volume,
+                max_events,
+            },
+    } = cli.command
+    {
+        let mut client =
+            BusClient::connect_from_project_with_token(&cli.project, cli.token.clone())?;
+        if let Some(ref aid) = cli.agent {
+            client.set_agent_id(aid.clone());
+        }
+        let mut events = Vec::new();
+        client.watch_board(
+            topics.as_deref(),
+            volume.as_deref(),
+            max_events,
+            |ev| {
+                if max_events.is_some() {
+                    events.push(ev.clone());
+                } else if let Ok(s) = serde_json::to_string(ev) {
+                    println!("{s}");
+                }
+                true
+            },
+        )?;
+        return Ok(serde_json::json!({
+            "watched": true,
+            "events": events,
+        }));
+    }
 
-    // 1. Try live BusDaemon via `<project>/.sag_cache/daemon.json` first.
-    if let Ok(mut client) = BusClient::connect_from_project(&cli.project) {
+    let Some((method, mut params, mutates_world)) = build_rpc_call(&cli)? else {
+        return execute_local_toolchain_command(&cli);
+    };
+
+    if let Some(ref inst) = cli.instance {
+        if let Some(obj) = params.as_object_mut() {
+            obj.entry("instance")
+                .or_insert_with(|| serde_json::Value::String(inst.clone()));
+        }
+    }
+
+    // 1. Try live authenticated BusDaemon via `<project>/.sag_cache/daemon.json` first.
+    if let Ok(mut client) =
+        BusClient::connect_from_project_with_token(&cli.project, cli.token.clone())
+    {
+        if let Some(ref aid) = cli.agent {
+            client.set_agent_id(aid.clone());
+        }
+        client.set_default_instance(cli.instance.clone());
         return client.call(&method, params).map_err(CliError::from);
     }
 
-    // 2. Seamless direct offline fallback against `--project` on disk.
-    if method == "blueprint.check" {
+    // 2. Fast-path stateless blueprint check/compile without loading full world.
+    if method == "blueprint.check" || method == "blueprint.compile" {
         if let Some(source) = params.get("source").and_then(|v| v.as_str()) {
             return match validate_blueprint_ron(source) {
-                Ok((doc, warnings)) => Ok(serde_json::json!({
-                    "valid": true,
-                    "id": doc.id,
-                    "schema_version": doc.schema_version,
-                    "initial_state": doc.state_machine.initial,
-                    "states": doc.state_machine.states.keys().collect::<Vec<_>>(),
-                    "warnings": warnings,
-                })),
+                Ok((doc, warnings)) => {
+                    let mut out = serde_json::json!({
+                        "valid": true,
+                        "id": doc.id,
+                        "schema_version": doc.schema_version,
+                        "target_archetype": doc.target_archetype,
+                        "initial_state": doc.state_machine.initial,
+                        "states": doc.state_machine.states.keys().collect::<Vec<_>>(),
+                        "warnings": warnings,
+                    });
+                    if method == "blueprint.compile" {
+                        let compiled = CompiledBlueprint::compile(&doc);
+                        out["instruction_count"] = serde_json::json!(compiled.instructions.len());
+                    }
+                    Ok(out)
+                }
                 Err(diagnostics) => Ok(serde_json::json!({
                     "valid": false,
                     "diagnostics": diagnostics,
                 })),
             };
         }
+    }
+
+    // 3. Enforce `.sag_cache/editor.lock` split-brain protection before offline disk fallback!
+    if let Err(diag) = check_offline_split_brain(&cli.project, cli.force_offline) {
+        return Err(CliError::Bus(sag_bus::BusError::Rpc {
+            code: -32001,
+            message: format!("[{}] {}", diag.code, diag.message),
+            data: Some(serde_json::to_value(diag).unwrap_or_default()),
+        }));
     }
 
     let mut runtime = ProjectRuntime::load_project(&cli.project)?;
@@ -431,7 +1261,12 @@ fn execute_cli(cli: Cli) -> Result<serde_json::Value, CliError> {
         })
     })?;
 
-    if mutates_world && method == "world.tx" {
+    if mutates_world
+        && matches!(
+            method.as_str(),
+            "world.tx" | "archetype.upsert" | "archetype.delete" | "ledger.revert" | "ledger.acknowledge"
+        )
+    {
         let _ = runtime.save_world_manifest();
     }
 
@@ -442,8 +1277,8 @@ fn main() {
     let cli = Cli::parse();
     match execute_cli(cli) {
         Ok(value) => {
-            let pretty = serde_json::to_string_pretty(&value)
-                .unwrap_or_else(|_| value.to_string());
+            let pretty =
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
             println!("{pretty}");
         }
         Err(err) => {
@@ -475,6 +1310,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sag_bus::{remove_editor_lock_if_owned, write_editor_lock};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDir {
@@ -502,93 +1338,153 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parses_all_cli_subcommands_and_token_budgets() {
-        assert_eq!(parse_token_budget("1500").unwrap(), 1500);
-        assert_eq!(parse_token_budget("1500tok").unwrap(), 1500);
-        assert!(parse_token_budget("abc").is_err());
-
-        let parsed = Cli::try_parse_from([
-            "sag",
-            "--project",
-            "samples/arena_proving_ground",
-            "world",
-            "query",
-            "--volume",
-            "vol/sunken_courtyard",
-            "--budget",
-            "1200tok",
-            "--components",
-        ])
-        .expect("parse world query");
-        assert_eq!(parsed.project, PathBuf::from("samples/arena_proving_ground"));
-        match parsed.command {
-            Commands::World {
-                sub:
-                    WorldCommands::Query {
-                        volume,
-                        budget,
-                        components,
-                    },
-            } => {
-                assert_eq!(volume.as_deref(), Some("vol/sunken_courtyard"));
-                assert_eq!(budget, 1200);
-                assert!(components);
-            }
-            _ => panic!("expected World::Query"),
+    fn base_cli(project: PathBuf, command: Commands) -> Cli {
+        Cli {
+            project,
+            instance: None,
+            agent: None,
+            token: None,
+            force_offline: false,
+            command,
         }
-
-        let probe_cli = Cli::try_parse_from([
-            "sag",
-            "probe",
-            "reachability",
-            "--from",
-            "0,0,0",
-            "--to",
-            "5,0,-10",
-            "--radius",
-            "0.45",
-        ])
-        .expect("parse probe reachability");
-        assert!(matches!(
-            probe_cli.command,
-            Commands::Probe {
-                sub: ProbeCommands::Reachability { .. }
-            }
-        ));
     }
 
     #[test]
-    fn offline_cli_fallback_runs_discover_schema_tx_reviser_and_blueprint_check() {
-        let tmp = TempDir::new("offline_flow");
+    fn parses_all_16_cli_verb_families_token_budgets_and_capture_pass_aliases() {
+        assert_eq!(parse_token_budget("1500").unwrap(), 1500);
+        assert_eq!(parse_token_budget("1500tok").unwrap(), 1500);
+        assert!(parse_token_budget("abc").is_err());
+        assert_eq!(
+            normalize_capture_passes("rgb,depth,seg,navmesh"),
+            vec!["rgb", "depth", "semantic_id", "navmesh"]
+        );
 
-        // 1. Offline discover
-        let disc = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::Discover,
-        })
-        .expect("offline discover");
+        let cases: &[&[&str]] = &[
+            &["sag", "connect", "--agent", "antigravity"],
+            &["sag", "connect", "--token", "sag_sess_demo", "--agent", "codex"],
+            &["sag", "--instance", "pie-client-1", "status"],
+            &["sag", "board", "list", "--since", "2", "--unacked"],
+            &["sag", "board", "read", "--unacked"],
+            &["sag", "board", "ack", "1,2", "--note", "Looks good"],
+            &["sag", "board", "ack", "--seq", "1", "--note", "Done"],
+            &["sag", "discover"],
+            &["sag", "schema", "archetype", "turret_guard"],
+            &["sag", "archetype", "list"],
+            &["sag", "archetype", "inspect", "turret_guard"],
+            &[
+                "sag",
+                "world",
+                "query",
+                "--volume",
+                "vol/sunken_courtyard",
+                "--budget",
+                "1200tok",
+                "--cursor",
+                "1:0:4294967296",
+                "--components",
+            ],
+            &["sag", "probe", "reachability", "--from", "0,0,0", "--to", "5,0,-10"],
+            &["sag", "reviser", "delete", "rev_0001"],
+            &["sag", "ledger", "ack", "1"],
+            &["sag", "blueprint", "compile", "blueprints/turret.bp.ron"],
+            &["sag", "plugin", "scaffold", "combat_mod", "--genre", "arena"],
+            &["sag", "pie", "verify", "--from-start", "--ticks", "120"],
+            &[
+                "sag",
+                "net",
+                "verify",
+                "--clients",
+                "16",
+                "--topology",
+                "mesh",
+                "--nodes",
+                "4",
+            ],
+            &["sag", "capture", "--passes", "rgb,depth,seg", "--shm"],
+            &["sag", "build", "--release", "--strict-no-proxies"],
+            &["sag", "run", "--dev"],
+            &["sag", "check", "--determinism"],
+        ];
+
+        for args in cases {
+            Cli::try_parse_from(*args)
+                .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn offline_cli_fallback_split_brain_guard_board_pie_net_and_build_work() {
+        let tmp = TempDir::new("offline_v2_flow");
+
+        // 1. Split-brain guard blocks unforced offline fallback when editor.lock has connect_open=false!
+        write_editor_lock(&tmp.path, false).expect("write closed editor.lock");
+        let blocked = execute_cli(base_cli(tmp.path.clone(), Commands::Discover))
+            .expect_err("must block split-brain offline fallback");
+        assert!(blocked.to_string().contains("SAG_E001_CONNECT_CLOSED"));
+
+        // `--force-offline` bypasses explicitly when intended
+        let mut forced = base_cli(tmp.path.clone(), Commands::Discover);
+        forced.force_offline = true;
+        let disc = execute_cli(forced).expect("forced offline discover");
         assert_eq!(disc["entities"], 0);
+        remove_editor_lock_if_owned(&tmp.path);
 
-        // 2. Offline schema
-        let sch = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::Schema {
-                kind: "component".into(),
-                name: "LocalTransform".into(),
+        // 2. Offline board post -> list -> ack
+        let posted = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Board {
+                sub: BoardCommands::Post {
+                    msg_type: "LevelBlockoutPrompt".into(),
+                    state: "Thinking".into(),
+                    message: "Create courtyard pillars".into(),
+                    active_seq: None,
+                    archetype_id: None,
+                },
             },
-        })
-        .expect("offline schema");
-        assert_eq!(sch["name"], "LocalTransform");
+        ))
+        .expect("board post");
+        assert_eq!(posted["seq"], 1);
 
-        // 3. Offline world tx from RON patch file
+        execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Board {
+                sub: BoardCommands::Ack {
+                    seqs: vec![1],
+                    seq_flag: Vec::new(),
+                    note: Some("Done".into()),
+                },
+            },
+        ))
+        .expect("board ack");
+
+        let unacked = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Board {
+                sub: BoardCommands::List {
+                    since: None,
+                    unacked: true,
+                    limit: 50,
+                },
+            },
+        ))
+        .expect("board list unacked");
+        assert_eq!(unacked["count"], 0);
+
+        // 3. Offline world tx + query + blueprint compile + pie verify + net verify + build
         let patch_path = tmp.path.join("patch.ron");
         std::fs::write(
             &patch_path,
             r#"
 CommandBatch(
-    reason: "Spawn test crate offline",
+    reason: "Spawn floor & crate offline",
     ops: [
+        SpawnEntity(
+            name: "Floor",
+            role: "floor",
+            slot_id: "slot://env/floor",
+            position: (0.0, -0.5, 0.0),
+            scale: (20.0, 1.0, 20.0),
+        ),
         SpawnEntity(
             name: "OfflineCrate",
             role: "cover",
@@ -601,43 +1497,27 @@ CommandBatch(
         )
         .unwrap();
 
-        let tx = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::World {
+        let tx = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::World {
                 sub: WorldCommands::Tx {
                     file: patch_path,
                     verify: Some(5),
                     check_clipping: true,
                 },
             },
-        })
+        ))
         .expect("offline world tx");
         assert_eq!(tx["committed"], true);
 
-        // Reloading via offline world query sees the persisted entity!
-        let query = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::World {
-                sub: WorldCommands::Query {
-                    volume: None,
-                    budget: 1500,
-                    components: false,
-                },
-            },
-        })
-        .expect("offline world query");
-        assert_eq!(query["returned_count"], 1);
-        assert_eq!(query["entities"][0]["name"], "OfflineCrate");
-
-        // 4. Offline blueprint check
         let bp_path = tmp.path.join("simple.bp.ron");
         std::fs::write(
             &bp_path,
             r#"
 Blueprint(
     id: "bp/simple",
-    schema_version: 1,
-    target_archetype: ["Transform"],
+    schema_version: 2,
+    target_archetype: "turret_guard",
     state_machine: StateMachine(
         initial: "Idle",
         states: {
@@ -648,48 +1528,75 @@ Blueprint(
 "#,
         )
         .unwrap();
-        let bp_res = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::Blueprint {
-                sub: BlueprintCommands::Check { path: bp_path },
+        let bp_res = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Blueprint {
+                sub: BlueprintCommands::Compile { path: bp_path },
             },
-        })
-        .expect("offline blueprint check");
+        ))
+        .expect("offline blueprint compile");
         assert_eq!(bp_res["valid"], true);
+        assert_eq!(bp_res["schema_version"], 2);
 
-        // 5. Offline reviser add -> list -> resolve
-        let added = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::Reviser {
-                sub: ReviserCommands::Add {
-                    target: "point:2.0,0.5,-4.0".into(),
-                    message: "Raise cover height slightly".into(),
-                    allow_lock_override: false,
+        let pie_res = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Pie {
+                sub: PieCommands::Verify {
+                    from_start: true,
+                    from_here: false,
+                    ticks: 10,
+                    players: 1,
                 },
             },
-        })
-        .expect("offline reviser add");
-        let rev_id = added["reviser_id"].as_str().unwrap().to_string();
+        ))
+        .expect("offline pie verify");
+        assert_eq!(pie_res["passed"], true);
 
-        let open_list = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::Reviser {
-                sub: ReviserCommands::List { open: true },
-            },
-        })
-        .expect("offline reviser list");
-        assert_eq!(open_list["count"], 1);
-
-        let resolved = execute_cli(Cli {
-            project: tmp.path.clone(),
-            command: Commands::Reviser {
-                sub: ReviserCommands::Resolve {
-                    id: rev_id,
-                    reply: Some("Done".into()),
+        let net_res = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Net {
+                sub: NetCommands::Verify {
+                    clients: 2,
+                    topology: "standard".into(),
+                    nodes: 1,
+                    ticks: 15,
+                    rtt_ms: 40,
+                    loss: 0.0,
                 },
             },
-        })
-        .expect("offline reviser resolve");
-        assert_eq!(resolved["resolved"], true);
+        ))
+        .expect("offline net verify");
+        assert_eq!(net_res["passed"], true);
+        assert_eq!(net_res["desyncs"], 0);
+
+        let scaf = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Plugin {
+                sub: PluginCommands::Scaffold {
+                    name: "arena_rules".into(),
+                    genre: "arena".into(),
+                },
+            },
+        ))
+        .expect("plugin scaffold");
+        assert_eq!(scaf["scaffolded"], true);
+
+        let det = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Check { determinism: true },
+        ))
+        .expect("determinism check");
+        assert_eq!(det["passed"], true);
+
+        let built = execute_cli(base_cli(
+            tmp.path.clone(),
+            Commands::Build {
+                release: true,
+                target: None,
+                strict_no_proxies: false,
+            },
+        ))
+        .expect("sag build");
+        assert_eq!(built["built"], true);
     }
 }

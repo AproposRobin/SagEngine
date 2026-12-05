@@ -12,8 +12,8 @@ path = "src/main.rs"
 [dependencies]
 sag-bus.workspace = true
 sag-blueprints.workspace = true
-sag-config.workspace = true
 sag-world.workspace = true
+sag-assets.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 ron.workspace = true

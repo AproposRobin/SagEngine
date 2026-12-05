@@ -1,16 +1,13 @@
-//! Windowed `winit 0.30` + `wgpu 23` application loop for `sag-app` / `Sagittarius`.
+//! Windowed `winit 0.30` + `wgpu 23` application loop for `sag-app` / `Sagittarius` v2.0.
 //!
 //! - **Startup Project Launcher** (`feature = "director"` + `feature = "bus"`): rendered via
-//!   `wgpu` + `egui` whenever launched without `--project` (e.g. double-clicking `Sagittarius.exe`)
-//!   or when clicking `"Projects"` (`DirectorAction::ReturnToLauncher`) in Bridge Designer mode.
-//! - **Playtest Mode** (both dev and `shipping-static`): runs deterministic 60 Hz simulation
-//!   with third-person follow camera, WASD / Space (Jump) / Shift (Dash), right-drag orbit,
-//!   and smooth Mouse Wheel zoom (`3.0m..=22.0m`).
-//! - **Dev Bridge Designer Mode** (`feature = "director"` + `feature = "bus"`): toggles via
-//!   `Tab`/`F1` into a free-fly camera (Mouse Wheel adjusts fly speed `4.0..=45.0 m/s`) with
-//!   GPU click picking, Informative Volume overlays, Object Notes / Revisers, multi-provider
-//!   BYO-AI Connector & Engine-Context AI Chat (`/`), Semantic Change-Ledger (`C`), Live Config
-//!   Tuning (`F2`), and CoW Timeline Scrubbing.
+//!   `wgpu` + `egui` whenever launched without `--project` or when clicking `"Projects"`.
+//! - **Viewport Browse (`BridgeMode::Designer`, default in dev mode)**: simulation paused at `Tick 0`,
+//!   `>= 75%` clear `MainViewport` scissor hole, `RMB`-gated fly-camera, unmodified `W/E/R/Q` 3D Gizmos,
+//!   3-tier viewport picker, dirty-only `ObjectEditorPreview`, `.sag/board.jsonl` Message Board,
+//!   opt-in **Open Engine for Connect**, and `256`-step `O(delta)` `UndoStack`.
+//! - **Playtest / CoW PIE (`BridgeMode::Playtest` or `shipping-static`)**: runs deterministic 60 Hz
+//!   simulation on isolated CoW `Pie*` forks (in dev) or standalone world (in `shipping-static`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,9 +24,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 #[cfg(all(feature = "director", feature = "bus"))]
-use std::collections::BTreeMap;
+use winit::window::CursorGrabMode;
+
 #[cfg(all(feature = "director", feature = "bus"))]
-use std::sync::mpsc;
+use std::collections::BTreeMap;
 
 #[cfg(all(feature = "director", feature = "bus"))]
 use glam::Vec4;
@@ -37,22 +35,24 @@ use glam::Vec4;
 use sag_assets::AssetRegistry;
 #[cfg(all(feature = "director", feature = "bus"))]
 use sag_bus::{
-    discover_provider_models, dispatch_reviser_with_connector, format_context_tag,
-    load_connector_config, run_engine_chat_turn, save_connector_config, save_volume_to_project,
-    test_connector, ActorKind, AiConnectorConfig, AiProviderKind, BatchExecutionReport, BusOp,
-    CameraPose, ChatRole, CommandBatch, EngineChatContext, EngineChatMessage, EngineChatTurnResult,
-    InformativeVolume, VolumeConstraints, VolumeShape,
+    load_volume_brief, remove_editor_lock_if_owned, save_volume_to_project, write_editor_lock,
+    ActorKind, AgentWorkState, BoardAuthor, BoardMessage, BusOp, CameraPose, CommandBatch,
+    ComponentReqKind, InformativeVolume, ReviserEventKind, VolumeConstraints, VolumeShape,
 };
 #[cfg(all(feature = "director", feature = "bus"))]
 use sag_director::{
-    build_volume_overlays, compute_entity_highlight, draw_director_ui, draw_launcher_ui,
-    volume_id_from_name, DirectorAction, DirectorState, DirectorViewSnapshot, EguiOverlayRenderer,
-    LauncherAction, LauncherState, SelectMode,
+    apply_accumulated_gizmo_drag, build_gizmo_draw_spec, build_volume_overlays,
+    compute_drop_to_floor_position, draw_director_ui, draw_launcher_ui, extract_volume_yaws,
+    ray_pick_gizmo, ray_pick_oriented_volume, volume_id_from_name, DirectorAction, DirectorState,
+    DirectorViewSnapshot, DockTab, EditorDelta, EditorSceneIndex, EguiOverlayRenderer,
+    LauncherAction, LauncherState, SelectMode, StudioDockWorkspace, TransformRecord, ViewportRay,
 };
 #[cfg(all(feature = "director", feature = "bus"))]
-use sag_render::{RenderFrameInput, VisionCaptureRequest, VisionPassKind};
+use sag_render::{GizmoAxisId, RenderFrameInput, ViewportRect, VisionCaptureRequest, VisionPassKind};
 #[cfg(all(feature = "director", feature = "bus"))]
-use sag_world::EntityId;
+use sag_world::{
+    EntityId, LocalTransform, FLAG16_INSTANCE_LOCKED, FLAG16_TRANSFORM_LOCKED, FLAG_HUMAN_LOCKED,
+};
 
 use crate::engine::{AppError, EngineRunner, InputFrame};
 use crate::project_scaffold;
@@ -60,8 +60,6 @@ use crate::project_scaffold;
 /// Launch parameters for windowed execution.
 #[derive(Clone, Debug)]
 pub struct WindowedConfig {
-    /// Optional path to a Sagittarius project root. When `None` in dev mode, opens the
-    /// Startup Project Launcher; in stripped shipping mode, locates the bundled sample.
     pub project_root: Option<PathBuf>,
     pub width: u32,
     pub height: u32,
@@ -94,25 +92,27 @@ impl PressedKeys {
     fn contains(&self, code: &KeyCode) -> bool {
         self.0.contains(code)
     }
+
+    #[allow(dead_code)]
+    fn ctrl_held(&self) -> bool {
+        self.contains(&KeyCode::ControlLeft) || self.contains(&KeyCode::ControlRight)
+    }
+
+    #[allow(dead_code)]
+    fn shift_held(&self) -> bool {
+        self.contains(&KeyCode::ShiftLeft) || self.contains(&KeyCode::ShiftRight)
+    }
 }
 
-/// Dual-mode camera controller supporting third-person Playtest follow and free-fly Designer views.
+/// Dual-mode camera controller supporting third-person Playtest follow and `RMB`-gated free-fly Designer views.
 #[derive(Clone, Debug)]
 struct CameraController {
-    /// Horizontal orbit yaw (radians) around the player in Playtest mode.
     play_yaw: f32,
-    /// Vertical orbit pitch (radians, negative looks slightly downward) in Playtest mode.
     play_pitch: f32,
-    /// Orbit distance behind the player in Playtest mode (meters, clamped `3.0..=22.0`).
     play_distance: f32,
-
-    /// Free-fly camera world position in Bridge Designer mode.
     fly_pos: Vec3,
-    /// Free-fly yaw (radians) in Bridge Designer mode.
     fly_yaw: f32,
-    /// Free-fly pitch (radians) in Bridge Designer mode.
     fly_pitch: f32,
-    /// Free-fly base speed in Bridge Designer mode (m/s, clamped `4.0..=45.0`).
     #[allow(dead_code)]
     fly_speed: f32,
 }
@@ -143,12 +143,10 @@ impl CameraController {
         }
     }
 
-    /// Zooms the third-person playtest orbit camera smoothly between `3.0` and `22.0` meters.
     fn zoom_play_distance(&mut self, scroll_lines: f32) {
         self.play_distance = (self.play_distance - scroll_lines * 0.9).clamp(3.0, 22.0);
     }
 
-    /// Adjusts the Bridge Designer free-fly camera speed smoothly between `4.0` and `45.0` m/s.
     #[allow(dead_code)]
     fn adjust_fly_speed(&mut self, scroll_lines: f32) -> f32 {
         self.fly_speed = (self.fly_speed * 1.12_f32.powf(scroll_lines)).clamp(4.0, 45.0);
@@ -192,12 +190,7 @@ impl CameraController {
         }
 
         if dir.length_squared() > 1e-6 {
-            let boost = if keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight)
-            {
-                2.5
-            } else {
-                1.0
-            };
+            let boost = if keys.shift_held() { 2.5 } else { 1.0 };
             self.fly_pos += dir.normalize() * (self.fly_speed * boost * dt);
         }
     }
@@ -254,58 +247,27 @@ impl CameraController {
     }
 }
 
-/// Asynchronous messages posted back to the render loop from background AI connector/agent worker threads.
-#[cfg(all(feature = "director", feature = "bus"))]
-enum BgAgentEvent {
-    ModelsDiscovered {
-        provider: AiProviderKind,
-        endpoint: String,
-        manual_refresh: bool,
-        result: Result<Vec<String>, String>,
-    },
-    ConnectorTested {
-        result: Result<String, String>,
-    },
-    ChatCompleted {
-        result: Result<EngineChatTurnResult, String>,
-    },
-    ReviserDispatched {
-        reviser_id: String,
-        result: Result<BatchExecutionReport, String>,
-    },
-}
-
-/// Active loaded project session state (simulation + camera + dev director).
+/// Active loaded project session state (simulation + camera + dev director + incremental scene index).
 struct ActiveSession {
     engine: EngineRunner,
     clock: FixedClock,
     camera: CameraController,
     #[cfg(all(feature = "director", feature = "bus"))]
     director_state: DirectorState,
+    #[cfg(all(feature = "director", feature = "bus"))]
+    scene_index: EditorSceneIndex,
+    #[cfg(all(feature = "director", feature = "bus"))]
+    cached_volume_brief: Option<(String, u64, String)>,
+    #[cfg(all(feature = "director", feature = "bus"))]
+    last_cached_frame: Option<RenderFrameInput>,
+    #[cfg(all(feature = "director", feature = "bus"))]
+    pending_clipboard_text: Option<String>,
 }
 
 impl ActiveSession {
     fn open(project_root: &std::path::Path, dev_mode: bool) -> Result<Self, AppError> {
         let start_watchers = dev_mode && cfg!(feature = "bus");
-        #[cfg_attr(not(feature = "bus"), allow(unused_mut))]
-        let mut engine = EngineRunner::load(project_root, start_watchers)?;
-
-        #[cfg(feature = "bus")]
-        #[cfg_attr(not(feature = "director"), allow(unused_variables))]
-        let daemon_addr_display: Option<String> = if dev_mode {
-            match engine.start_bus_daemon() {
-                Ok(addr) => {
-                    tracing::info!(addr = %addr, "Started background sag-bus IPC daemon");
-                    Some(addr.to_string())
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to start background BusDaemon");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let engine = EngineRunner::load(project_root, start_watchers)?;
 
         let mut camera = CameraController::default();
         if let Some((pos, _yaw)) = engine.player_pose() {
@@ -320,7 +282,19 @@ impl ActiveSession {
         #[cfg(all(feature = "director", feature = "bus"))]
         let director_state = {
             let mut state = DirectorState::new();
-            state.daemon_addr_display = daemon_addr_display;
+            if dev_mode {
+                // Opt-in Open-for-Connect starts CLOSED by default (`TDD-002` §3.1):
+                // write `.sag_cache/editor.lock` with `connect_open: false` for split-brain protection!
+                let _ = write_editor_lock(&engine.project_root(), false);
+                let layout_path = StudioDockWorkspace::default_layout_path();
+                if layout_path.is_file() {
+                    state.dock = StudioDockWorkspace::load_from_file_clamped(
+                        &layout_path,
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+                    );
+                    state.sync_flags_from_dock();
+                }
+            }
             state
         };
 
@@ -330,16 +304,27 @@ impl ActiveSession {
             camera,
             #[cfg(all(feature = "director", feature = "bus"))]
             director_state,
+            #[cfg(all(feature = "director", feature = "bus"))]
+            scene_index: EditorSceneIndex::new(),
+            #[cfg(all(feature = "director", feature = "bus"))]
+            cached_volume_brief: None,
+            #[cfg(all(feature = "director", feature = "bus"))]
+            last_cached_frame: None,
+            #[cfg(all(feature = "director", feature = "bus"))]
+            pending_clipboard_text: None,
         })
     }
-}
 
-#[cfg(all(feature = "director", feature = "bus"))]
-fn current_utc_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    #[cfg(all(feature = "director", feature = "bus"))]
+    fn shutdown_editor(&mut self) {
+        let _ = self
+            .director_state
+            .dock
+            .save_to_file(&StudioDockWorkspace::default_layout_path());
+        self.engine.stop_pie();
+        self.engine.stop_bus_daemon();
+        remove_editor_lock_if_owned(&self.engine.project_root());
+    }
 }
 
 #[cfg(all(feature = "director", feature = "bus"))]
@@ -358,106 +343,15 @@ fn compute_camera_look_target(cam_data: &CameraUniformData, designer_mode: bool)
 }
 
 #[cfg(all(feature = "director", feature = "bus"))]
-fn spawn_model_discovery(
-    tx: mpsc::Sender<BgAgentEvent>,
-    cfg: AiConnectorConfig,
-    manual_refresh: bool,
-) {
-    let provider = cfg.provider;
-    let endpoint = cfg.endpoint.clone();
-    std::thread::spawn(move || {
-        let result = discover_provider_models(&cfg);
-        let _ = tx.send(BgAgentEvent::ModelsDiscovered {
-            provider,
-            endpoint,
-            manual_refresh,
-            result,
-        });
-    });
-}
-
-#[cfg(all(feature = "director", feature = "bus"))]
-fn spawn_connector_test(tx: mpsc::Sender<BgAgentEvent>, cfg: AiConnectorConfig) {
-    std::thread::spawn(move || {
-        let result = test_connector(&cfg);
-        let _ = tx.send(BgAgentEvent::ConnectorTested { result });
-    });
-}
-
-#[cfg(all(feature = "director", feature = "bus"))]
-fn spawn_reviser_dispatch(
-    tx: &mpsc::Sender<BgAgentEvent>,
-    director_state: &mut DirectorState,
-    shared_rt: &Arc<parking_lot::RwLock<sag_bus::ProjectRuntime>>,
-    reviser_id: String,
-    mut cfg: AiConnectorConfig,
-) {
-    if director_state.agent_busy {
-        director_state.push_toast("AI agent is already working.", 3.0);
-        return;
-    }
-    if cfg.provider == AiProviderKind::ExternalAgent {
-        director_state.push_toast(
-            "External Agent mode uses the sag CLI / bus daemon rather than in-app dispatch.",
-            4.5,
-        );
-        return;
-    }
-    cfg.endpoint = cfg.endpoint.trim().to_string();
-    cfg.model = cfg.model.trim().to_string();
-    if cfg.endpoint.is_empty() || cfg.model.is_empty() {
-        director_state.push_toast(
-            "Configure a valid AI endpoint and model before dispatching.",
-            4.0,
-        );
-        return;
-    }
-    if cfg.provider.requires_api_key() && cfg.api_key.trim().is_empty() {
-        director_state.push_toast(
-            format!(
-                "{} requires an API key in AI Connector.",
-                cfg.provider.label()
-            ),
-            4.5,
-        );
-        return;
-    }
-
-    director_state.connector = cfg.clone();
-    director_state.agent_busy = true;
-    director_state.agent_status_text = Some(format!(
-        "Running {} ({}) on {reviser_id}...",
-        cfg.provider.label(),
-        cfg.model
-    ));
-
-    let shared_rt = Arc::clone(shared_rt);
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        let result = dispatch_reviser_with_connector(&cfg, &shared_rt, &reviser_id);
-        let _ = tx.send(BgAgentEvent::ReviserDispatched { reviser_id, result });
-    });
-}
-
-#[cfg(all(feature = "director", feature = "bus"))]
-fn build_launcher_state(
-    connector: AiConnectorConfig,
-    available_models: Vec<String>,
-    connector_status: Option<(bool, String)>,
-) -> LauncherState {
+fn build_launcher_state() -> LauncherState {
     let recent = project_scaffold::load_recent_projects();
     let sample_available = project_scaffold::locate_bundled_sample().is_some();
     let default_parent = project_scaffold::default_projects_parent_dir()
         .to_string_lossy()
         .into_owned();
-    let mut launcher = LauncherState::new(recent, sample_available, default_parent);
-    launcher.connector = connector;
-    launcher.available_models = available_models;
-    launcher.connector_status = connector_status;
-    launcher
+    LauncherState::new(recent, sample_available, default_parent)
 }
 
-/// Top-level windowed application screen.
 enum AppScreen {
     #[cfg(all(feature = "director", feature = "bus"))]
     Launcher(Box<LauncherState>),
@@ -480,6 +374,7 @@ struct WindowedApp {
     keys: PressedKeys,
     jump_pending: bool,
     dash_pending: bool,
+    left_mouse_down: bool,
     right_mouse_down: bool,
     cursor_pos: Option<(f64, f64)>,
     last_frame: Instant,
@@ -491,61 +386,22 @@ struct WindowedApp {
     overlay: Option<EguiOverlayRenderer>,
     #[cfg(all(feature = "director", feature = "bus"))]
     empty_assets: AssetRegistry,
-    #[cfg(all(feature = "director", feature = "bus"))]
-    connector: AiConnectorConfig,
-    #[cfg(all(feature = "director", feature = "bus"))]
-    available_models: Vec<String>,
-    #[cfg(all(feature = "director", feature = "bus"))]
-    connector_status: Option<(bool, String)>,
-    #[cfg(all(feature = "director", feature = "bus"))]
-    bg_tx: mpsc::Sender<BgAgentEvent>,
-    #[cfg(all(feature = "director", feature = "bus"))]
-    bg_rx: mpsc::Receiver<BgAgentEvent>,
     fatal_error: Option<AppError>,
 }
 
 impl WindowedApp {
     fn new(config: WindowedConfig) -> Result<Self, AppError> {
-        #[cfg(all(feature = "director", feature = "bus"))]
-        let (connector, bg_tx, bg_rx) = {
-            let cfg = load_connector_config();
-            let (tx, rx) = mpsc::channel();
-            if config.dev_mode
-                && matches!(
-                    cfg.provider,
-                    AiProviderKind::Ollama | AiProviderKind::LmStudio
-                )
-            {
-                spawn_model_discovery(tx.clone(), cfg.clone(), false);
-            }
-            (cfg, tx, rx)
-        };
-
         let screen = match &config.project_root {
-            Some(path) => {
-                #[cfg_attr(not(all(feature = "director", feature = "bus")), allow(unused_mut))]
-                let mut session = ActiveSession::open(path, config.dev_mode)?;
-                #[cfg(all(feature = "director", feature = "bus"))]
-                {
-                    session.director_state.connector = connector.clone();
-                }
-                AppScreen::Active(Box::new(session))
-            }
+            Some(path) => AppScreen::Active(Box::new(ActiveSession::open(path, config.dev_mode)?)),
             None => {
                 #[cfg(all(feature = "director", feature = "bus"))]
                 {
                     if config.dev_mode {
-                        AppScreen::Launcher(Box::new(build_launcher_state(
-                            connector.clone(),
-                            Vec::new(),
-                            None,
-                        )))
+                        AppScreen::Launcher(Box::new(build_launcher_state()))
                     } else {
                         let fallback = project_scaffold::locate_bundled_sample()
                             .unwrap_or_else(|| PathBuf::from("samples/arena_proving_ground"));
-                        let mut session = ActiveSession::open(&fallback, false)?;
-                        session.director_state.connector = connector.clone();
-                        AppScreen::Active(Box::new(session))
+                        AppScreen::Active(Box::new(ActiveSession::open(&fallback, false)?))
                     }
                 }
                 #[cfg(not(all(feature = "director", feature = "bus")))]
@@ -563,6 +419,7 @@ impl WindowedApp {
             keys: PressedKeys::default(),
             jump_pending: false,
             dash_pending: false,
+            left_mouse_down: false,
             right_mouse_down: false,
             cursor_pos: None,
             last_frame: Instant::now(),
@@ -573,332 +430,19 @@ impl WindowedApp {
             overlay: None,
             #[cfg(all(feature = "director", feature = "bus"))]
             empty_assets: AssetRegistry::new(PathBuf::new()),
-            #[cfg(all(feature = "director", feature = "bus"))]
-            connector,
-            #[cfg(all(feature = "director", feature = "bus"))]
-            available_models: Vec::new(),
-            #[cfg(all(feature = "director", feature = "bus"))]
-            connector_status: None,
-            #[cfg(all(feature = "director", feature = "bus"))]
-            bg_tx,
-            #[cfg(all(feature = "director", feature = "bus"))]
-            bg_rx,
             fatal_error: None,
         })
-    }
-
-    #[cfg(all(feature = "director", feature = "bus"))]
-    fn poll_bg_agent_events(&mut self) {
-        while let Ok(ev) = self.bg_rx.try_recv() {
-            match ev {
-                BgAgentEvent::ModelsDiscovered {
-                    provider,
-                    endpoint,
-                    manual_refresh,
-                    result,
-                } => match result {
-                    Ok(models) => {
-                        let count = models.len();
-                        self.available_models = models.clone();
-                        if !models.is_empty()
-                            && self.connector.provider == provider
-                            && (self.connector.model.trim().is_empty()
-                                || !models.contains(&self.connector.model))
-                        {
-                            self.connector.model = models[0].clone();
-                        }
-
-                        match &mut self.screen {
-                            AppScreen::Launcher(launcher) => {
-                                launcher.available_models = models.clone();
-                                if !models.is_empty()
-                                    && launcher.connector.provider == provider
-                                    && (launcher.connector.model.trim().is_empty()
-                                        || !models.contains(&launcher.connector.model))
-                                {
-                                    launcher.connector.model = models[0].clone();
-                                }
-                                if manual_refresh {
-                                    let msg = if count == 0 {
-                                        format!(
-                                            "Connected to {endpoint}, but no models were returned."
-                                        )
-                                    } else {
-                                        format!(
-                                            "Loaded {count} {} model(s) (active: {})",
-                                            provider.label(),
-                                            launcher.connector.model
-                                        )
-                                    };
-                                    let status = (count > 0, msg);
-                                    self.connector_status = Some(status.clone());
-                                    launcher.connector_status = Some(status);
-                                }
-                            }
-                            AppScreen::Active(session) => {
-                                session.director_state.available_models = models.clone();
-                                if !models.is_empty()
-                                    && session.director_state.connector.provider == provider
-                                    && (session.director_state.connector.model.trim().is_empty()
-                                        || !models.contains(&session.director_state.connector.model))
-                                {
-                                    session.director_state.connector.model = models[0].clone();
-                                }
-                                if manual_refresh {
-                                    let msg = if count == 0 {
-                                        format!(
-                                            "Connected to {endpoint}, but no models were returned."
-                                        )
-                                    } else {
-                                        format!(
-                                            "Loaded {count} {} model(s) (active: {})",
-                                            provider.label(),
-                                            session.director_state.connector.model
-                                        )
-                                    };
-                                    let status = (count > 0, msg.clone());
-                                    self.connector_status = Some(status.clone());
-                                    session.director_state.connector_status = Some(status);
-                                    session.director_state.push_toast(msg, 3.5);
-                                } else if count > 0 {
-                                    tracing::info!(
-                                        provider = %provider.label(),
-                                        count,
-                                        active_model = %session.director_state.connector.model,
-                                        "Discovered local AI models"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if manual_refresh {
-                            let status = (false, err.clone());
-                            self.connector_status = Some(status.clone());
-                            match &mut self.screen {
-                                AppScreen::Launcher(launcher) => {
-                                    launcher.connector_status = Some(status);
-                                }
-                                AppScreen::Active(session) => {
-                                    session.director_state.connector_status = Some(status);
-                                    session
-                                        .director_state
-                                        .push_toast(format!("Model refresh failed: {err}"), 4.5);
-                                }
-                            }
-                        } else {
-                            tracing::debug!(
-                                provider = %provider.label(),
-                                endpoint = %endpoint,
-                                error = %err,
-                                "Startup local model probe skipped"
-                            );
-                        }
-                    }
-                },
-
-                BgAgentEvent::ConnectorTested { result } => {
-                    let status = match result {
-                        Ok(msg) => (true, msg),
-                        Err(err) => (false, err),
-                    };
-                    self.connector_status = Some(status.clone());
-                    match &mut self.screen {
-                        AppScreen::Launcher(launcher) => {
-                            launcher.connector_testing = false;
-                            launcher.connector_status = Some(status);
-                        }
-                        AppScreen::Active(session) => {
-                            session.director_state.connector_testing = false;
-                            session.director_state.connector_status = Some(status);
-                        }
-                    }
-                }
-
-                BgAgentEvent::ChatCompleted { result } => {
-                    if let AppScreen::Active(ref mut session) = self.screen {
-                        session.director_state.agent_busy = false;
-                        session.director_state.agent_status_text = None;
-                        let msg_id = session.director_state.next_chat_id;
-                        session.director_state.next_chat_id =
-                            session.director_state.next_chat_id.saturating_add(1);
-                        match result {
-                            Ok(turn) => {
-                                let (batch_id, affected_count, verified_ticks) =
-                                    if let Some(ref report) = turn.report {
-                                        // `execute_batch` already rebuilds `rt.physics`; sync as safety guard.
-                                        {
-                                            let shared_rt = session.engine.shared_runtime();
-                                            let mut rt_guard = shared_rt.write();
-                                            let rt = &mut *rt_guard;
-                                            rt.physics.rebuild_from_world(&rt.world);
-                                        }
-                                        let count = report.affected_entities.len();
-                                        session.director_state.push_toast(
-                                            format!(
-                                                "AI Chat committed Batch #{} ({count} object change(s))",
-                                                report.batch_id
-                                            ),
-                                            5.0,
-                                        );
-                                        (Some(report.batch_id), count, report.verified_ticks)
-                                    } else {
-                                        (None, 0, 0)
-                                    };
-                                session.director_state.chat_messages.push(EngineChatMessage {
-                                    id: msg_id,
-                                    role: ChatRole::Agent,
-                                    text: turn.reply_text,
-                                    context_tag: Some(turn.context_tag),
-                                    batch_id,
-                                    affected_count,
-                                    verified_ticks,
-                                    timestamp_utc: current_utc_secs(),
-                                });
-                            }
-                            Err(err) => {
-                                session.director_state.chat_messages.push(EngineChatMessage {
-                                    id: msg_id,
-                                    role: ChatRole::System,
-                                    text: format!("AI Chat error: {err}"),
-                                    context_tag: None,
-                                    batch_id: None,
-                                    affected_count: 0,
-                                    verified_ticks: 0,
-                                    timestamp_utc: current_utc_secs(),
-                                });
-                                session
-                                    .director_state
-                                    .push_toast(format!("AI Chat failed: {err}"), 5.5);
-                            }
-                        }
-                    }
-                }
-
-                BgAgentEvent::ReviserDispatched { reviser_id, result } => {
-                    if let AppScreen::Active(ref mut session) = self.screen {
-                        session.director_state.agent_busy = false;
-                        session.director_state.agent_status_text = None;
-                        match result {
-                            Ok(report) => {
-                                // `execute_batch` already rebuilds `rt.physics` atomically; sync here as a safety guard.
-                                {
-                                    let shared_rt = session.engine.shared_runtime();
-                                    let mut rt_guard = shared_rt.write();
-                                    let rt = &mut *rt_guard;
-                                    rt.physics.rebuild_from_world(&rt.world);
-                                }
-                                session.director_state.push_toast(
-                                    format!(
-                                        "Agent applied {reviser_id} -> Batch #{} ({} entity change(s))",
-                                        report.batch_id,
-                                        report.affected_entities.len()
-                                    ),
-                                    5.0,
-                                );
-                            }
-                            Err(err) => {
-                                session.director_state.push_toast(
-                                    format!("Agent failed on {reviser_id}: {err}"),
-                                    6.0,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(all(feature = "director", feature = "bus"))]
-    fn apply_save_connector_config(&mut self, cfg: AiConnectorConfig) {
-        match save_connector_config(&cfg) {
-            Ok(_) => {
-                self.connector = cfg.clone();
-                let status = (true, format!("Saved AI Connector ({})", cfg.provider.label()));
-                self.connector_status = Some(status.clone());
-                match &mut self.screen {
-                    AppScreen::Launcher(launcher) => {
-                        launcher.connector = cfg;
-                        launcher.connector_status = Some(status);
-                    }
-                    AppScreen::Active(session) => {
-                        session.director_state.connector = cfg;
-                        session.director_state.connector_status = Some(status);
-                        session
-                            .director_state
-                            .push_toast("Saved AI Connector", 3.5);
-                    }
-                }
-            }
-            Err(err) => {
-                let status = (false, err.clone());
-                self.connector_status = Some(status.clone());
-                match &mut self.screen {
-                    AppScreen::Launcher(launcher) => {
-                        launcher.connector_status = Some(status);
-                        launcher.error_banner =
-                            Some(format!("Failed to save AI Connector: {err}"));
-                    }
-                    AppScreen::Active(session) => {
-                        session.director_state.connector_status = Some(status);
-                        session
-                            .director_state
-                            .push_toast(format!("Save AI Connector failed: {err}"), 4.5);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(all(feature = "director", feature = "bus"))]
-    fn start_test_connector(&mut self, cfg: AiConnectorConfig) {
-        self.connector = cfg.clone();
-        self.connector_status = None;
-        match &mut self.screen {
-            AppScreen::Launcher(launcher) => {
-                launcher.connector = cfg.clone();
-                launcher.connector_testing = true;
-                launcher.connector_status = None;
-            }
-            AppScreen::Active(session) => {
-                session.director_state.connector = cfg.clone();
-                session.director_state.connector_testing = true;
-                session.director_state.connector_status = None;
-            }
-        }
-        spawn_connector_test(self.bg_tx.clone(), cfg);
-    }
-
-    #[cfg(all(feature = "director", feature = "bus"))]
-    fn start_discover_models(&mut self, cfg: AiConnectorConfig, manual_refresh: bool) {
-        self.connector = cfg.clone();
-        match &mut self.screen {
-            AppScreen::Launcher(launcher) => {
-                launcher.connector = cfg.clone();
-            }
-            AppScreen::Active(session) => {
-                session.director_state.connector = cfg.clone();
-                if manual_refresh {
-                    session.director_state.push_toast(
-                        format!("Discovering {} models...", cfg.provider.label()),
-                        2.0,
-                    );
-                }
-            }
-        }
-        spawn_model_discovery(self.bg_tx.clone(), cfg, manual_refresh);
     }
 
     fn desired_window_title(&self) -> String {
         match &self.screen {
             #[cfg(all(feature = "director", feature = "bus"))]
-            AppScreen::Launcher(_) => "Sagittarius Engine — Project Launcher".to_string(),
+            AppScreen::Launcher(_) => "Sagittarius Engine v2.0 — Project Launcher".to_string(),
             AppScreen::Active(session) => format!(
-                "Sagittarius Engine — {}{}",
+                "Sagittarius Engine v2.0 — {}{}",
                 session.engine.project_name(),
                 if self.config.dev_mode {
-                    " [Dev Viewport Bridge]"
+                    " [Studio Bridge]"
                 } else {
                     " [Shipping]"
                 }
@@ -918,6 +462,7 @@ impl WindowedApp {
         self.keys.clear();
         self.jump_pending = false;
         self.dash_pending = false;
+        self.left_mouse_down = false;
         self.right_mouse_down = false;
     }
 
@@ -964,17 +509,29 @@ impl WindowedApp {
     }
 
     #[cfg(all(feature = "director", feature = "bus"))]
-    fn open_project_from_launcher(&mut self, path: &std::path::Path) {
-        if let AppScreen::Launcher(ref launcher) = self.screen {
-            self.connector = launcher.connector.clone();
-            self.available_models = launcher.available_models.clone();
-            self.connector_status = launcher.connector_status.clone();
+    fn work_area_for_window(win: &Window) -> egui::Rect {
+        let sf = win.scale_factor().max(0.5);
+        let win_sz = win.inner_size();
+        let mut w = (win_sz.width.max(320) as f64 / sf) as f32;
+        let mut h = (win_sz.height.max(240) as f64 / sf) as f32;
+        if let Some(mon) = win.current_monitor() {
+            let mon_sz = mon.size();
+            let mon_w = (mon_sz.width.max(320) as f64 / sf) as f32;
+            let mon_h = (mon_sz.height.max(240) as f64 / sf) as f32;
+            w = w.min(mon_w);
+            h = h.min(mon_h);
         }
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w.max(240.0), h.max(180.0)))
+    }
+
+    #[cfg(all(feature = "director", feature = "bus"))]
+    fn open_project_from_launcher(&mut self, path: &std::path::Path) {
         match ActiveSession::open(path, self.config.dev_mode) {
             Ok(mut session) => {
-                session.director_state.connector = self.connector.clone();
-                session.director_state.available_models = self.available_models.clone();
-                session.director_state.connector_status = self.connector_status.clone();
+                if let Some(ref win) = self.window {
+                    let rect = Self::work_area_for_window(win);
+                    session.director_state.dock.clamp_floating_windows(rect);
+                }
                 self.reset_input_state();
                 self.screen = AppScreen::Active(Box::new(session));
                 self.sync_window_title();
@@ -991,17 +548,10 @@ impl WindowedApp {
     #[cfg(all(feature = "director", feature = "bus"))]
     fn return_to_launcher(&mut self) {
         if let AppScreen::Active(ref mut session) = self.screen {
-            self.connector = session.director_state.connector.clone();
-            self.available_models = session.director_state.available_models.clone();
-            self.connector_status = session.director_state.connector_status.clone();
-            session.engine.stop_bus_daemon();
+            session.shutdown_editor();
         }
         self.reset_input_state();
-        self.screen = AppScreen::Launcher(Box::new(build_launcher_state(
-            self.connector.clone(),
-            self.available_models.clone(),
-            self.connector_status.clone(),
-        )));
+        self.screen = AppScreen::Launcher(Box::new(build_launcher_state()));
         self.sync_window_title();
     }
 
@@ -1018,11 +568,6 @@ impl WindowedApp {
             return;
         }
 
-        #[cfg(all(feature = "director", feature = "bus"))]
-        if self.config.dev_mode {
-            self.poll_bg_agent_events();
-        }
-
         let ui_captures_keys = self.egui_wants_keyboard();
         let designer_mode = self.is_designer_mode();
 
@@ -1034,6 +579,7 @@ impl WindowedApp {
             #[cfg(all(feature = "director", feature = "bus"))]
             let scrub_tick = if self.config.dev_mode {
                 session.director_state.tick_toast(real_dt);
+                session.director_state.rmb_camera_held = self.right_mouse_down;
                 session.director_state.timeline_tick
             } else {
                 None
@@ -1041,13 +587,20 @@ impl WindowedApp {
             #[cfg(not(all(feature = "director", feature = "bus")))]
             let scrub_tick: Option<u64> = None;
 
-            // Update free-fly camera in Bridge Designer mode.
-            if designer_mode && !ui_captures_keys {
+            // `RMB`-gated free-fly camera in Bridge Designer mode (`TDD-003` §3 & Risk #5):
+            // W/A/S/D/E/Q move camera ONLY while Right Mouse Button is held!
+            if designer_mode && self.right_mouse_down && !ui_captures_keys {
                 session.camera.update_free_fly(&self.keys, real_dt);
             }
 
-            // Advance deterministic 60 Hz simulation when not paused on a scrubbed timeline tick.
-            if scrub_tick.is_none() {
+            // Paused `ViewportBrowse` (`TDD-003` §1 & §3): simulation Stages 2..5 run ONLY during
+            // active Playtest / CoW PIE (or in standalone `shipping-static` builds)!
+            let should_step_sim = !designer_mode || session.engine.is_pie_active();
+            if !should_step_sim {
+                session.engine.ingest_only_editor();
+                self.jump_pending = false;
+                self.dash_pending = false;
+            } else if scrub_tick.is_none() {
                 let steps = session.clock.advance_clamped(real_dt, 4);
                 let commit_snapshots = self.config.dev_mode;
                 for _ in 0..steps {
@@ -1105,6 +658,7 @@ impl WindowedApp {
         );
 
         if let Some(ref mut renderer) = self.renderer {
+            renderer.set_viewport_rect(None);
             let render_res = session
                 .engine
                 .with_assets(|assets| renderer.render_frame(&frame, assets));
@@ -1116,8 +670,6 @@ impl WindowedApp {
 
     #[cfg(all(feature = "director", feature = "bus"))]
     fn render_launcher_frame(&mut self) {
-        self.poll_bg_agent_events();
-
         let mut action: Option<LauncherAction> = None;
         if let (Some(ref window), Some(ref mut overlay), AppScreen::Launcher(ref mut launcher)) =
             (&self.window, &mut self.overlay, &mut self.screen)
@@ -1126,6 +678,8 @@ impl WindowedApp {
         }
 
         if let Some(ref mut renderer) = self.renderer {
+            renderer.set_viewport_rect(None);
+            renderer.set_gizmo_overlay(None);
             let width = renderer.width();
             let height = renderer.height();
             let overlay_opt = &mut self.overlay;
@@ -1191,15 +745,6 @@ impl WindowedApp {
                     );
                 }
             }
-            LauncherAction::SaveConnectorConfig(cfg) => {
-                self.apply_save_connector_config(cfg);
-            }
-            LauncherAction::TestConnector(cfg) => {
-                self.start_test_connector(cfg);
-            }
-            LauncherAction::DiscoverConnectorModels(cfg) => {
-                self.start_discover_models(cfg, true);
-            }
         }
     }
 
@@ -1216,89 +761,183 @@ impl WindowedApp {
                 return;
             };
             let shared_rt = session.engine.shared_runtime();
+            if session.director_state.connect_open {
+                session.director_state.connected_agent = session.engine.daemon_primary_agent();
+            }
 
-            // Observe newly arrived Change-Ledger batches & build Volume overlays + highlights.
-            let (volume_overlays, ledger_snapshot, entity_flags) = {
+            // 1. Incremental O(1) EditorSceneIndex sync (`0` per-frame `world.entities()` loops!)
+            let (volume_overlays, volume_yaws, board_entries) = {
                 let rt = shared_rt.read();
+                session.scene_index.sync_if_needed(&rt);
                 session.director_state.observe_ledger_updates(&rt.ledger);
+
+                // Cache selected volume's `brief.md` strictly per `(vol_id, world_rev)` (zero per-frame disk I/O!)
+                if let Some(ref sel_vol) = session.director_state.selected_volume {
+                    let needs_load = session
+                        .cached_volume_brief
+                        .as_ref()
+                        .is_none_or(|(id, rev, _)| id != sel_vol || *rev != rt.world_rev);
+                    if needs_load {
+                        let brief = rt
+                            .volumes
+                            .get(sel_vol)
+                            .and_then(|v| load_volume_brief(&rt.project_root, v))
+                            .unwrap_or_default();
+                        session.cached_volume_brief =
+                            Some((sel_vol.clone(), rt.world_rev, brief));
+                    }
+                }
+
                 let overlays = build_volume_overlays(
                     &rt.volumes,
                     session.director_state.selected_volume.as_deref(),
                     session.director_state.mode.is_designer()
                         && session.director_state.layers.volumes,
                 );
-                let mut flags_map = std::collections::BTreeMap::new();
-                for eid in rt.world.entities() {
-                    flags_map.insert(eid.canonical().raw(), rt.world.flags(eid));
-                }
-                (overlays, rt.ledger.clone(), flags_map)
+                let yaws = extract_volume_yaws(&rt.volumes);
+                let need_board = session.director_state.show_board_panel
+                    || session.director_state.connect_open
+                    || session
+                        .director_state
+                        .dock
+                        .has_tab(&DockTab::EngineMessageBoard);
+                let board = if need_board {
+                    let entries = rt.board.list(None, false, 64);
+                    let latest_status = entries.iter().rev().find_map(|f| match &f.payload {
+                        BoardMessage::AgentStatus { state, summary, .. } => {
+                            Some((*state != AgentWorkState::Idle, summary.clone()))
+                        }
+                        _ => None,
+                    });
+                    if let Some((is_busy, msg)) = latest_status {
+                        if is_busy && session.director_state.connect_open {
+                            session.director_state.agent_busy = true;
+                            session.director_state.agent_status_text = Some(msg);
+                        } else {
+                            session.director_state.agent_busy = false;
+                            session.director_state.agent_status_text = None;
+                        }
+                    } else {
+                        session.director_state.agent_busy = false;
+                        session.director_state.agent_status_text = None;
+                    }
+                    entries
+                } else {
+                    Vec::new()
+                };
+                (overlays, yaws, board)
             };
 
-            let selected_entity = session.director_state.selected_entity;
-            let layers = session.director_state.layers;
+            let selected_set = session.director_state.multi_selection.clone();
+            let change_glow = session.director_state.layers.change_glow;
+            let scene_index_ref = &session.scene_index;
             let frame = session.engine.extract_render_frame(
                 cam_data,
                 false,
                 volume_overlays,
                 scrub_tick,
-                |eid| {
-                    let flags = entity_flags
-                        .get(&eid.canonical().raw())
-                        .copied()
-                        .unwrap_or(0);
-                    compute_entity_highlight(
-                        eid.raw(),
-                        flags,
-                        selected_entity,
-                        &ledger_snapshot,
-                        &layers,
-                    )
-                },
+                |eid| scene_index_ref.entity_highlight_o1(eid, &selected_set, change_glow),
             );
+            session.last_cached_frame = Some(frame.clone());
 
-            // Prepare egui HUD frame & collect DirectorActions.
+            // 2. Dirty-only Object Editor 3-point Studio Preview (`<= 768x768`, 0.00 ms GPU when idle!)
+            if session.director_state.preview_dirty {
+                let active_arch = session
+                    .director_state
+                    .dock
+                    .dock_state
+                    .iter_all_tabs()
+                    .find_map(|(_, tab)| match tab {
+                        DockTab::ObjectEditorPreview { archetype_id } => Some(archetype_id.clone()),
+                        _ => None,
+                    });
+                if let (Some(arch_id), Some(ref mut renderer), Some(ref mut overlay)) =
+                    (active_arch, &mut self.renderer, &mut self.overlay)
+                {
+                    let yaw = session.director_state.preview_orbit_yaw;
+                    let pitch = session.director_state.preview_orbit_pitch;
+                    let zoom = session.director_state.preview_zoom;
+                    let existing = session.director_state.preview_texture_id;
+                    let rendered = session.engine.with_assets(|assets| {
+                        renderer
+                            .render_object_preview_if_dirty(
+                                &arch_id,
+                                yaw.to_radians(),
+                                pitch.to_radians(),
+                                3.8 / zoom.max(0.2),
+                                768,
+                                true,
+                                assets,
+                            )
+                            .is_ok()
+                    });
+                    if rendered {
+                        if let Some((device, view)) = renderer.object_preview_device_and_view() {
+                            let tex_id = overlay.register_or_update_preview_texture(
+                                device,
+                                view,
+                                existing,
+                            );
+                            session.director_state.preview_texture_id = Some(tex_id);
+                        }
+                    }
+                }
+                session.director_state.preview_dirty = false;
+            }
+
+            // 3. Prepare egui Studio Dock HUD frame & collect DirectorActions.
             let mut actions = Vec::new();
+            let mut gizmo_spec = None;
             if let (Some(ref window), Some(ref mut overlay)) = (&self.window, &mut self.overlay) {
                 let look_target = compute_camera_look_target(
                     &cam_data,
                     session.director_state.mode.is_designer(),
                 );
                 session.director_state.camera_look_target = Some(look_target);
-                let dispatcher_enabled =
-                    session.director_state.connector.provider != AiProviderKind::ExternalAgent;
                 let dash_cd = session.engine.player_dash_cooldown_status();
                 let rt = shared_rt.read();
-                let mut snap = DirectorViewSnapshot::from_runtime(
+                let mut snap = DirectorViewSnapshot::from_runtime_indexed(
                     &rt,
+                    &session.scene_index,
+                    &board_entries,
                     session.director_state.selected_entity,
                     self.smoothed_fps,
                     render_stats,
-                    dispatcher_enabled,
                 )
                 .with_player_dash_cd(dash_cd);
-                if snap.player_config_refs.is_empty() {
-                    if let Some(player_refs) = rt
-                        .world
-                        .entities()
-                        .into_iter()
-                        .find(|&eid| rt.world.get_player_controlled(eid).is_some())
-                        .and_then(|eid| rt.world.get_semantic_meta(eid))
-                        .map(|m| m.config_refs.clone())
-                    {
-                        snap.player_config_refs = player_refs;
+
+                if let Some((ref vid, _, ref brief)) = session.cached_volume_brief {
+                    snap = snap.with_volume_brief(vid.clone(), brief.clone());
+                }
+
+                if session.director_state.mode.is_designer() {
+                    if let Some(ref sel) = snap.selected_entity {
+                        gizmo_spec = build_gizmo_draw_spec(
+                            cam_data.position,
+                            sel.position,
+                            sel.rotation_deg,
+                            session.director_state.transform_mode,
+                            session.director_state.transform_space,
+                            session.director_state.active_gizmo_axis,
+                        );
                     }
                 }
-                if let Some(ref sel_vol) = session.director_state.selected_volume {
-                    snap = snap.load_volume_brief_from_disk(&rt.project_root, sel_vol);
-                }
+
+                let pending_clip = session.pending_clipboard_text.take();
                 let director_state = &mut session.director_state;
                 actions = overlay.prepare_frame(window, |ctx| {
+                    if let Some(clip) = pending_clip.as_ref() {
+                        ctx.copy_text(clip.clone());
+                    }
                     draw_director_ui(ctx, director_state, &snap)
                 });
             }
 
-            // Render 3D scene + composite egui overlay in one GPU submission.
+            // 4. Configure `MainViewport` scissor hole, `yaw_deg` volumes & 3D Gizmo on `WgpuRenderer`, then submit!
             if let Some(ref mut renderer) = self.renderer {
+                renderer.set_viewport_rect(session.director_state.main_viewport_rect);
+                renderer.set_volume_yaws(volume_yaws);
+                renderer.set_gizmo_overlay(gizmo_spec);
                 let width = renderer.width();
                 let height = renderer.height();
                 let overlay_opt = &mut self.overlay;
@@ -1340,16 +979,399 @@ impl WindowedApp {
         };
 
         let mut return_to_launcher = false;
-        let mut deferred_save_connector: Option<AiConnectorConfig> = None;
-        let mut deferred_test_connector: Option<AiConnectorConfig> = None;
-        let mut deferred_discover_models: Option<AiConnectorConfig> = None;
-        let bg_tx = self.bg_tx.clone();
 
         if let AppScreen::Active(ref mut session) = self.screen {
             let shared_rt = session.engine.shared_runtime();
 
             for action in actions {
                 match action {
+                    DirectorAction::SetConnectOpen(open) => {
+                        let proj_root = session.engine.project_root();
+                        if open {
+                            match session.engine.start_bus_daemon() {
+                                Ok(addr) => {
+                                    let tok = session.engine.daemon_session_token();
+                                    session.director_state.connect_open = true;
+                                    session.director_state.daemon_addr_display =
+                                        Some(addr.to_string());
+                                    session.director_state.session_token_preview = tok;
+                                    let _ = write_editor_lock(&proj_root, true);
+                                    session.director_state.push_toast(
+                                        format!("Open for Connect listening on {addr}"),
+                                        4.0,
+                                    );
+                                }
+                                Err(err) => {
+                                    session.director_state.connect_open = false;
+                                    session.director_state.push_toast(
+                                        format!("Failed to open Connect bus: {err}"),
+                                        4.5,
+                                    );
+                                }
+                            }
+                        } else {
+                            session.engine.stop_bus_daemon();
+                            session.director_state.connect_open = false;
+                            session.director_state.connected_agent = None;
+                            session.director_state.daemon_addr_display = None;
+                            session.director_state.session_token_preview = None;
+                            let _ = write_editor_lock(&proj_root, false);
+                            session
+                                .director_state
+                                .push_toast("Closed Open-for-Connect listener", 3.0);
+                        }
+                    }
+
+                    DirectorAction::CopyConnectCommand => {
+                        if let Some(tok) = session.engine.daemon_session_token() {
+                            let cmd = format!(
+                                "sag --project \"{}\" connect --agent antigravity --token {tok}",
+                                session.engine.project_root().display()
+                            );
+                            session.pending_clipboard_text = Some(cmd);
+                            session.director_state.push_toast(
+                                "Copied `sag connect` command to clipboard",
+                                3.0,
+                            );
+                        }
+                    }
+
+                    DirectorAction::PostBoardPrompt {
+                        prompt_markdown,
+                        volume_ids,
+                    } => {
+                        let rt = shared_rt.read();
+                        let res = rt.board.append(
+                            BoardAuthor::Human,
+                            BoardMessage::LevelBlockoutPrompt {
+                                level_id: rt.start_level.clone(),
+                                prompt_markdown,
+                                target_game_mode: rt
+                                    .world
+                                    .game_mode_rules()
+                                    .map(|g| g.mode_id.clone()),
+                                volume_ids,
+                                ref_images: Vec::new(),
+                            },
+                        );
+                        if let Ok(env) = res {
+                            session.director_state.push_toast(
+                                format!("Posted Prompt #{} to .sag/board.jsonl", env.seq),
+                                3.0,
+                            );
+                        }
+                    }
+
+                    DirectorAction::AcknowledgeBoardSeqs(seqs) => {
+                        let _ = shared_rt
+                            .read()
+                            .board
+                            .ack(BoardAuthor::Human, seqs, None);
+                    }
+
+                    DirectorAction::RequestObjectComponent {
+                        archetype_id,
+                        description,
+                    } => {
+                        let rt = shared_rt.read();
+                        let res = rt.board.append(
+                            BoardAuthor::Human,
+                            BoardMessage::ObjectComponentRequest {
+                                archetype_id: archetype_id.clone(),
+                                request_kind: ComponentReqKind::AddComponent,
+                                component_name: None,
+                                slot_name: None,
+                                description,
+                                affected_instance_count: 0,
+                            },
+                        );
+                        if let Ok(env) = res {
+                            session.director_state.push_toast(
+                                format!("Posted Component Request #{} for {archetype_id}", env.seq),
+                                3.5,
+                            );
+                        }
+                    }
+
+                    DirectorAction::OpenObjectEditor { .. } => {
+                        session.director_state.preview_dirty = true;
+                    }
+
+                    DirectorAction::LaunchPie(cfg) => {
+                        // Commit any active two-phase gizmo drag & exit TransformMode before forking CoW PIE (`TDD-003` §2).
+                        let _ = session.director_state.prepare_pie_launch(cfg.spawn_origin);
+                        if session.director_state.undo_stack.end_drag().is_some() {
+                            let mut rt_guard = shared_rt.write();
+                            let rt = &mut *rt_guard;
+                            rt.physics.rebuild_from_world(&rt.world);
+                            if rt.project_root.is_dir() {
+                                let _ = rt.save_world_manifest();
+                            }
+                        }
+                        match session.engine.launch_pie(&cfg) {
+                            Ok(report) => {
+                                session.director_state.pie_running = true;
+                                session.director_state.pie_cursor_grabbed = true;
+                                if let Some(ref win) = self.window {
+                                    let _ = win.set_cursor_grab(CursorGrabMode::Confined);
+                                }
+                                session.director_state.push_toast(
+                                    format!(
+                                        "PIE forked in {:.2} ms ({} instance(s))",
+                                        report.fork_elapsed_us as f64 / 1000.0,
+                                        report.instances_spawned.len()
+                                    ),
+                                    3.5,
+                                );
+                            }
+                            Err(err) => {
+                                session.director_state.pie_running = false;
+                                session
+                                    .director_state
+                                    .push_toast(format!("PIE launch failed: {err}"), 4.5);
+                            }
+                        }
+                    }
+
+                    DirectorAction::StopPie => {
+                        session.engine.stop_pie();
+                        session.director_state.pie_running = false;
+                        session.director_state.pie_cursor_grabbed = false;
+                        if let Some(ref win) = self.window {
+                            let _ = win.set_cursor_grab(CursorGrabMode::None);
+                            win.set_cursor_visible(true);
+                        }
+                        session
+                            .director_state
+                            .push_toast("Stopped PIE — EditorAuthored world untouched", 3.0);
+                    }
+
+                    DirectorAction::ReleasePieCursor => {
+                        session.director_state.pie_cursor_grabbed = false;
+                        if let Some(ref win) = self.window {
+                            let _ = win.set_cursor_grab(CursorGrabMode::None);
+                            win.set_cursor_visible(true);
+                        }
+                        session
+                            .director_state
+                            .push_toast("Released cursor (PIE still running)", 2.5);
+                    }
+
+                    DirectorAction::SetPieAudioFocus(idx) => {
+                        session.engine.set_pie_audio_focus(idx);
+                    }
+
+                    DirectorAction::TeleportCamera(pos) => {
+                        session.camera.fly_pos = Vec3::from_array(pos);
+                    }
+
+                    DirectorAction::FocusSelection => {
+                        let target_pos = {
+                            let rt = shared_rt.read();
+                            session
+                                .director_state
+                                .selected_entity
+                                .and_then(|raw| {
+                                    rt.world
+                                        .get_local_transform(EntityId::upgrade_legacy_v1_raw(raw))
+                                        .map(|t| t.position)
+                                })
+                                .or_else(|| {
+                                    session
+                                        .director_state
+                                        .selected_volume
+                                        .as_deref()
+                                        .and_then(|vid| rt.volumes.get(vid))
+                                        .map(|v| {
+                                            let (mn, mx) = v.shape.aabb();
+                                            (mn + mx) * 0.5
+                                        })
+                                })
+                        };
+                        if let Some(p) = target_pos {
+                            let fwd = session.camera.fly_forward();
+                            session.camera.fly_pos = p - fwd * 8.0;
+                        }
+                    }
+
+                    DirectorAction::DropEntityToFloor(raw_id) => {
+                        let mut targets = if session.director_state.multi_selection.len() > 1
+                            && session.director_state.multi_selection.contains(&raw_id)
+                        {
+                            session.director_state.multi_selection.clone()
+                        } else {
+                            vec![raw_id]
+                        };
+                        targets.dedup();
+
+                        let mut ids = Vec::new();
+                        let mut before_vec = Vec::new();
+                        let mut after_vec = Vec::new();
+                        let mut pending_moves = Vec::new();
+                        {
+                            let rt = shared_rt.read();
+                            for tid in targets {
+                                let eid = EntityId::upgrade_legacy_v1_raw(tid);
+                                if let (Some(tf), Some(new_pos)) = (
+                                    rt.world.get_local_transform(eid).copied(),
+                                    compute_drop_to_floor_position(
+                                        &rt.world,
+                                        &rt.physics,
+                                        &rt.assets,
+                                        eid,
+                                    ),
+                                ) {
+                                    let (yaw, pitch, roll) =
+                                        tf.rotation.to_euler(glam::EulerRot::YXZ);
+                                    let rot_deg =
+                                        [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()];
+                                    let scale = tf.scale.to_array();
+                                    ids.push(eid.raw());
+                                    before_vec.push(TransformRecord {
+                                        position: tf.position.to_array(),
+                                        rotation_ypr_deg: rot_deg,
+                                        scale,
+                                    });
+                                    after_vec.push(TransformRecord {
+                                        position: new_pos,
+                                        rotation_ypr_deg: rot_deg,
+                                        scale,
+                                    });
+                                    pending_moves.push((eid, new_pos, rot_deg, tf.scale));
+                                }
+                            }
+                        }
+                        if !ids.is_empty() {
+                            session.director_state.undo_stack.push(
+                                EditorDelta::TransformBatch {
+                                    ids,
+                                    before: before_vec,
+                                    after: after_vec,
+                                },
+                            );
+                            let mut rt = shared_rt.write();
+                            for (eid, new_pos, rot_deg, scale) in pending_moves {
+                                let _ = rt.set_entity_transform_human(
+                                    eid,
+                                    Vec3::from_array(new_pos),
+                                    rot_deg,
+                                    scale,
+                                    session.director_state.auto_lock_on_manual_edit,
+                                );
+                            }
+                        }
+                    }
+
+                    DirectorAction::SetEntityLocks {
+                        entity_id,
+                        transform_locked,
+                        instance_locked,
+                    } => {
+                        let eid = EntityId::upgrade_legacy_v1_raw(entity_id);
+                        let mut rt = shared_rt.write();
+                        if let Some(tl) = transform_locked {
+                            if tl {
+                                let _ = rt.world.set_flags_u16(eid, FLAG16_TRANSFORM_LOCKED);
+                            } else {
+                                let _ = rt.world.clear_flags_u16(eid, FLAG16_TRANSFORM_LOCKED);
+                            }
+                        }
+                        if let Some(il) = instance_locked {
+                            if il {
+                                let _ = rt.world.set_flags_u16(eid, FLAG16_INSTANCE_LOCKED);
+                            } else {
+                                let _ = rt.world.clear_flags_u16(eid, FLAG16_INSTANCE_LOCKED);
+                            }
+                        }
+                        rt.world_rev = rt.world_rev.saturating_add(1);
+                    }
+
+                    DirectorAction::ApplyUndoDelta(delta) => match delta {
+                        EditorDelta::TransformBatch { ids, after, .. } => {
+                            let mut rt = shared_rt.write();
+                            for (raw_id, rec) in ids.into_iter().zip(after) {
+                                let _ = rt.set_entity_transform_human(
+                                    EntityId::upgrade_legacy_v1_raw(raw_id),
+                                    Vec3::from_array(rec.position),
+                                    rec.rotation_ypr_deg,
+                                    Vec3::from_array(rec.scale),
+                                    false,
+                                );
+                            }
+                        }
+                        EditorDelta::ConfigTune {
+                            config,
+                            field,
+                            after,
+                            ..
+                        } => {
+                            let mut rt = shared_rt.write();
+                            let _ = rt.configs.set_human(&config, &field, after);
+                            let _ = rt.configs.save_config(&config);
+                        }
+                        EditorDelta::VolumeEdit {
+                            volume_id, after, ..
+                        } => {
+                            if let Some(boxed) = after {
+                                let (vol, brief) = *boxed;
+                                let mut rt = shared_rt.write();
+                                if rt.project_root.is_dir() {
+                                    let _ = save_volume_to_project(
+                                        &rt.project_root,
+                                        &vol,
+                                        Some(&brief),
+                                    );
+                                }
+                                rt.volumes.insert(volume_id, vol);
+                                rt.world_rev = rt.world_rev.saturating_add(1);
+                            } else {
+                                let _ = shared_rt.write().delete_volume(&volume_id);
+                            }
+                        }
+                        EditorDelta::TerrainPatch { .. } => {}
+                    },
+
+                    DirectorAction::ToggleSceneGroupExpand(key) => {
+                        session.scene_index.toggle_group_expanded(&key);
+                    }
+
+                    DirectorAction::SetSceneFilterQuery(q) => {
+                        session.scene_index.set_filter_query(&q);
+                    }
+
+                    DirectorAction::ApplyTerrainBrush {
+                        center_xz,
+                        radius_m,
+                        strength,
+                        op,
+                        splat_layer,
+                    } => {
+                        let mut inline = Vec::with_capacity(16);
+                        inline.extend_from_slice(&center_xz[0].to_le_bytes());
+                        inline.extend_from_slice(&center_xz[1].to_le_bytes());
+                        inline.extend_from_slice(&radius_m.to_le_bytes());
+                        inline.extend_from_slice(&strength.to_le_bytes());
+                        inline.push(splat_layer);
+                        let batch = CommandBatch {
+                            actor: ActorKind::Human,
+                            reason: "Studio Terrain Brush stroke".to_string(),
+                            ops: vec![BusOp::SculptTerrainOrFoliage {
+                                cell: [0, 0],
+                                op_kind: op,
+                                payload: sag_bus::BulkPayloadRef::InlineBytes(inline),
+                            }],
+                            ..CommandBatch::default()
+                        };
+                        let _ = shared_rt.write().execute_batch(batch);
+                    }
+
+                    DirectorAction::ResetDockLayout => {
+                        let _ = session
+                            .director_state
+                            .dock
+                            .save_to_file(&StudioDockWorkspace::default_layout_path());
+                    }
+
                     DirectorAction::CreateVolume(volume, brief_md) => {
                         let vol_id = volume.id.clone();
                         let batch = CommandBatch {
@@ -1361,21 +1383,11 @@ impl WindowedApp {
                             }],
                             ..CommandBatch::default()
                         };
-                        let res = shared_rt.write().execute_batch(batch);
-                        match res {
-                            Ok(_) => {
-                                session.director_state.selected_volume = Some(vol_id.clone());
-                                session
-                                    .director_state
-                                    .push_toast(format!("Saved volume {vol_id}"), 3.5);
-                            }
-                            Err(diags) => {
-                                let msg = diags
-                                    .first()
-                                    .map(|d| d.message.clone())
-                                    .unwrap_or_else(|| "Volume save failed".to_string());
-                                session.director_state.push_toast(msg, 4.5);
-                            }
+                        if shared_rt.write().execute_batch(batch).is_ok() {
+                            session.director_state.selected_volume = Some(vol_id.clone());
+                            session
+                                .director_state
+                                .push_toast(format!("Saved volume {vol_id}"), 3.5);
                         }
                     }
 
@@ -1389,8 +1401,8 @@ impl WindowedApp {
                             actor: ActorKind::Human,
                             reason: "Create viewport Reviser note".to_string(),
                             ops: vec![BusOp::CreateReviser {
-                                target,
-                                message,
+                                target: target.clone(),
+                                message: message.clone(),
                                 author: Some("human".to_string()),
                                 allow_lock_override,
                                 camera_pose: Some(cam_pose),
@@ -1398,150 +1410,34 @@ impl WindowedApp {
                             ..CommandBatch::default()
                         };
                         let res = shared_rt.write().execute_batch(batch);
-                        match res {
-                            Ok(report) => {
-                                let rev_id = report
-                                    .created_revisers
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| "reviser".to_string());
-                                if dispatch_now {
-                                    let cfg = session.director_state.connector.clone();
-                                    session.director_state.push_toast(
-                                        format!("Created {rev_id} — running {}...", cfg.model),
-                                        3.5,
-                                    );
-                                    spawn_reviser_dispatch(
-                                        &bg_tx,
-                                        &mut session.director_state,
-                                        &shared_rt,
-                                        rev_id,
-                                        cfg,
-                                    );
-                                } else {
-                                    session.director_state.push_toast(
-                                        format!("Created {rev_id} (saved to world/revisers/)"),
-                                        4.0,
-                                    );
-                                }
-                            }
-                            Err(diags) => {
-                                let msg = diags
-                                    .first()
-                                    .map(|d| d.message.clone())
-                                    .unwrap_or_else(|| "Failed to create Reviser".to_string());
-                                session.director_state.push_toast(msg, 4.5);
+                        if let Ok(report) = res {
+                            let rev_id = report
+                                .created_revisers
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "reviser".to_string());
+                            if dispatch_now {
+                                let _ = shared_rt.read().board.append(
+                                    BoardAuthor::Human,
+                                    BoardMessage::ReviserNotification {
+                                        reviser_id: rev_id.clone(),
+                                        action: ReviserEventKind::Created,
+                                        target,
+                                        summary: message,
+                                        allow_lock_override,
+                                    },
+                                );
+                                session.director_state.push_toast(
+                                    format!("Posted {rev_id} to .sag/board.jsonl for CLI agent"),
+                                    3.5,
+                                );
+                            } else {
+                                session.director_state.push_toast(
+                                    format!("Saved {rev_id} to world/revisers/"),
+                                    3.5,
+                                );
                             }
                         }
-                    }
-
-                    DirectorAction::DispatchReviser {
-                        reviser_id,
-                        endpoint,
-                        model,
-                    } => {
-                        let mut cfg = session.director_state.connector.clone();
-                        if !endpoint.trim().is_empty() {
-                            cfg.endpoint = endpoint.trim().to_string();
-                        }
-                        if !model.trim().is_empty() {
-                            cfg.model = model.trim().to_string();
-                        }
-                        spawn_reviser_dispatch(
-                            &bg_tx,
-                            &mut session.director_state,
-                            &shared_rt,
-                            reviser_id,
-                            cfg,
-                        );
-                    }
-
-                    DirectorAction::RefreshOllamaModels(endpoint) => {
-                        let mut cfg = session.director_state.connector.clone();
-                        cfg.endpoint = endpoint.trim().to_string();
-                        deferred_discover_models = Some(cfg);
-                    }
-
-                    DirectorAction::SaveConnectorConfig(cfg) => {
-                        deferred_save_connector = Some(cfg);
-                    }
-
-                    DirectorAction::TestConnector(cfg) => {
-                        deferred_test_connector = Some(cfg);
-                    }
-
-                    DirectorAction::DiscoverConnectorModels(cfg) => {
-                        deferred_discover_models = Some(cfg);
-                    }
-
-                    DirectorAction::SendEngineChat { text } => {
-                        let trimmed = text.trim().to_string();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if session.director_state.agent_busy {
-                            session
-                                .director_state
-                                .push_toast("AI agent is already working.", 3.0);
-                            continue;
-                        }
-                        let cfg = session.director_state.connector.clone();
-                        let look_target = compute_camera_look_target(
-                            &cam_data,
-                            session.director_state.mode.is_designer(),
-                        );
-                        let chat_ctx = EngineChatContext {
-                            selected_entity: session.director_state.selected_entity,
-                            selected_volume: session.director_state.selected_volume.clone(),
-                            camera_pos: cam_data.position.to_array(),
-                            camera_target: look_target,
-                            active_mode: session.director_state.mode.label().to_string(),
-                        };
-                        let context_tag = {
-                            let rt = shared_rt.read();
-                            format_context_tag(&rt, &chat_ctx)
-                        };
-                        // Snapshot prior history BEFORE appending the new user turn because
-                        // `run_engine_chat_turn` appends the current `user_text` itself.
-                        let history = session.director_state.chat_messages.clone();
-                        let msg_id = session.director_state.next_chat_id;
-                        session.director_state.next_chat_id =
-                            session.director_state.next_chat_id.saturating_add(1);
-                        session.director_state.chat_messages.push(EngineChatMessage {
-                            id: msg_id,
-                            role: ChatRole::User,
-                            text: trimmed.clone(),
-                            context_tag: Some(context_tag),
-                            batch_id: None,
-                            affected_count: 0,
-                            verified_ticks: 0,
-                            timestamp_utc: current_utc_secs(),
-                        });
-                        let label = if cfg.model.trim().is_empty() {
-                            cfg.provider.label().to_string()
-                        } else {
-                            cfg.model.clone()
-                        };
-                        session.director_state.agent_busy = true;
-                        session.director_state.agent_status_text =
-                            Some(format!("{label} thinking..."));
-
-                        let rt_for_thread = Arc::clone(&shared_rt);
-                        let tx = bg_tx.clone();
-                        std::thread::spawn(move || {
-                            let result = run_engine_chat_turn(
-                                &cfg,
-                                &rt_for_thread,
-                                &chat_ctx,
-                                &history,
-                                &trimmed,
-                            );
-                            let _ = tx.send(BgAgentEvent::ChatCompleted { result });
-                        });
-                    }
-
-                    DirectorAction::ClearEngineChat => {
-                        session.director_state.chat_messages.clear();
                     }
 
                     DirectorAction::ReturnToLauncher => {
@@ -1550,42 +1446,25 @@ impl WindowedApp {
                     }
 
                     DirectorAction::AcknowledgeBatch(batch_id) => {
-                        let res = shared_rt.write().acknowledge_batch(batch_id);
-                        match res {
-                            Ok(()) => session
+                        if shared_rt.write().acknowledge_batch(batch_id).is_ok() {
+                            session
                                 .director_state
-                                .push_toast(format!("Acknowledged Batch #{batch_id}"), 3.0),
-                            Err(diag) => session.director_state.push_toast(diag.message, 4.0),
+                                .push_toast(format!("Acknowledged Batch #{batch_id}"), 3.0);
                         }
                     }
 
                     DirectorAction::RevertBatch(batch_id) => {
-                        let res = shared_rt.write().revert_batch(batch_id);
-                        match res {
-                            Ok(()) => session
+                        if shared_rt.write().revert_batch(batch_id).is_ok() {
+                            session
                                 .director_state
-                                .push_toast(format!("Reverted Batch #{batch_id}"), 3.5),
-                            Err(diag) => session.director_state.push_toast(diag.message, 4.0),
+                                .push_toast(format!("Reverted Batch #{batch_id}"), 3.5);
                         }
                     }
 
                     DirectorAction::ToggleHumanLock { entity_id, locked } => {
-                        let res = shared_rt
+                        let _ = shared_rt
                             .write()
                             .set_entity_lock(EntityId(entity_id), locked);
-                        match res {
-                            Ok(_) => {
-                                let state_str = if locked {
-                                    "Pinned (HumanLocked)"
-                                } else {
-                                    "Unlocked"
-                                };
-                                session
-                                    .director_state
-                                    .push_toast(format!("Entity {entity_id}: {state_str}"), 3.0);
-                            }
-                            Err(diag) => session.director_state.push_toast(diag.message, 4.0),
-                        }
                     }
 
                     DirectorAction::SetHumanConfig {
@@ -1594,21 +1473,23 @@ impl WindowedApp {
                         value,
                     } => {
                         let mut rt = shared_rt.write();
-                        match rt.configs.set_human(&config, &field, value) {
-                            Ok(()) => {
-                                if let Err(err) = rt.configs.save_config(&config) {
-                                    tracing::warn!(
-                                        config = %config,
-                                        error = %err,
-                                        "Failed to persist human-tuned config to disk"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                session
-                                    .director_state
-                                    .push_toast(format!("Config error: {err}"), 4.0);
-                            }
+                        if let Some(before) = rt
+                            .configs
+                            .get_doc(&config)
+                            .and_then(|d| d.fields.get(&field))
+                            .map(|f| f.value.clone())
+                        {
+                            session.director_state.undo_stack.push(
+                                EditorDelta::ConfigTune {
+                                    config: config.clone(),
+                                    field: field.clone(),
+                                    before,
+                                    after: value.clone(),
+                                },
+                            );
+                        }
+                        if rt.configs.set_human(&config, &field, value).is_ok() {
+                            let _ = rt.configs.save_config(&config);
                         }
                     }
 
@@ -1617,29 +1498,13 @@ impl WindowedApp {
                     }
 
                     DirectorAction::RevertToTick(tick) => {
-                        let res = {
-                            let mut rt_guard = shared_rt.write();
-                            let rt = &mut *rt_guard;
-                            let r = rt.world.restore_snapshot(tick);
-                            if r.is_ok() {
-                                rt.physics.rebuild_from_world(&rt.world);
-                                rt.world.sync_hierarchy();
-                                rt.world_rev = rt.world_rev.saturating_add(1);
-                            }
-                            r
-                        };
-                        match res {
-                            Ok(()) => {
-                                session.director_state.timeline_tick = None;
-                                session
-                                    .director_state
-                                    .push_toast(format!("Reverted world to tick {tick}"), 3.5);
-                            }
-                            Err(err) => {
-                                session
-                                    .director_state
-                                    .push_toast(format!("Snapshot revert failed: {err}"), 4.0);
-                            }
+                        let mut rt_guard = shared_rt.write();
+                        let rt = &mut *rt_guard;
+                        if rt.world.restore_snapshot(tick).is_ok() {
+                            rt.physics.rebuild_from_world(&rt.world);
+                            rt.world.sync_hierarchy();
+                            rt.world_rev = rt.world_rev.saturating_add(1);
+                            session.director_state.timeline_tick = None;
                         }
                     }
 
@@ -1662,30 +1527,18 @@ impl WindowedApp {
                             ],
                         };
                         if let Some(ref mut renderer) = self.renderer {
-                            let res = session.engine.with_assets(|assets| {
+                            let _ = session.engine.with_assets(|assets| {
                                 renderer.capture_vision_passes(&req, frame, assets, &out_dir)
                             });
-                            match res {
-                                Ok(_) => session.director_state.push_toast(
-                                    format!("Captured vision passes -> {}", out_dir.display()),
-                                    4.0,
-                                ),
-                                Err(err) => session
-                                    .director_state
-                                    .push_toast(format!("Vision capture failed: {err}"), 4.5),
-                            }
                         }
                     }
 
                     DirectorAction::AutoFitSlotOverride(slot_id) => {
-                        let res = shared_rt.write().assets.auto_fit_slot(&slot_id);
-                        match res {
-                            Ok(_) => session
+                        if shared_rt.write().assets.auto_fit_slot(&slot_id).is_ok() {
+                            session.director_state.preview_dirty = true;
+                            session
                                 .director_state
-                                .push_toast(format!("Auto-fit override for {slot_id}"), 3.5),
-                            Err(err) => session
-                                .director_state
-                                .push_toast(format!("Auto-fit failed: {err}"), 4.5),
+                                .push_toast(format!("Auto-fit override for {slot_id}"), 3.5);
                         }
                     }
 
@@ -1696,13 +1549,11 @@ impl WindowedApp {
                         scale,
                         auto_lock,
                     } => {
-                        // `sag-director` emits `rotation_deg` in `[yaw, pitch, roll]` (YXZ) order,
-                        // whereas `ProjectRuntime::set_entity_transform_human` expects `[pitch, yaw, roll]`.
-                        let bus_rot_deg = [rotation_deg[1], rotation_deg[0], rotation_deg[2]];
+                        // Canonical v2.0 `EulerRot::YXZ` (`[yaw, pitch, roll]`) end-to-end (`XDRIFT-16`)!
                         let res = shared_rt.write().set_entity_transform_human(
                             EntityId(entity_id),
                             Vec3::from_array(position),
-                            bus_rot_deg,
+                            rotation_deg,
                             Vec3::from_array(scale),
                             auto_lock,
                         );
@@ -1729,7 +1580,6 @@ impl WindowedApp {
                         };
                         let cx = (center_xz.0 * 10.0).round() * 0.1;
                         let cz = (center_xz.1 * 10.0).round() * 0.1;
-
                         let display_name = if name.trim().is_empty() {
                             "New Volume".to_string()
                         } else {
@@ -1751,7 +1601,6 @@ impl WindowedApp {
                                 }
                             }
                         };
-
                         let volume = InformativeVolume {
                             id: vol_id.clone(),
                             name: display_name,
@@ -1774,21 +1623,8 @@ impl WindowedApp {
                             }],
                             ..CommandBatch::default()
                         };
-                        let res = shared_rt.write().execute_batch(batch);
-                        match res {
-                            Ok(_) => {
-                                session.director_state.select_volume(Some(vol_id.clone()));
-                                session
-                                    .director_state
-                                    .push_toast(format!("Placed volume {vol_id}"), 3.5);
-                            }
-                            Err(diags) => {
-                                let msg = diags
-                                    .first()
-                                    .map(|d| d.message.clone())
-                                    .unwrap_or_else(|| "Volume placement failed".to_string());
-                                session.director_state.push_toast(msg, 4.5);
-                            }
+                        if shared_rt.write().execute_batch(batch).is_ok() {
+                            session.director_state.select_volume(Some(vol_id));
                         }
                     }
 
@@ -1796,77 +1632,42 @@ impl WindowedApp {
                         let vol_id = volume.id.clone();
                         let mut rt = shared_rt.write();
                         if rt.project_root.is_dir() {
-                            if let Err(err) =
-                                save_volume_to_project(&rt.project_root, &volume, Some(&brief_md))
-                            {
-                                tracing::warn!(
-                                    volume = %vol_id,
-                                    error = %err,
-                                    "Failed to persist live volume update"
-                                );
-                            }
+                            let _ = save_volume_to_project(
+                                &rt.project_root,
+                                &volume,
+                                Some(&brief_md),
+                            );
                         }
                         rt.volumes.insert(vol_id, volume);
                         rt.world_rev = rt.world_rev.saturating_add(1);
                     }
 
                     DirectorAction::DeleteVolume(vol_id) => {
-                        let res = shared_rt.write().delete_volume(&vol_id);
-                        match res {
-                            Ok(()) => {
-                                if session.director_state.selected_volume.as_deref()
-                                    == Some(vol_id.as_str())
-                                {
-                                    session.director_state.selected_volume = None;
-                                    session.director_state.edit_volume_loaded_id = None;
-                                }
-                                session
-                                    .director_state
-                                    .push_toast(format!("Deleted volume {vol_id}"), 3.5);
-                            }
-                            Err(diag) => session.director_state.push_toast(diag.message, 4.5),
+                        if shared_rt.write().delete_volume(&vol_id).is_ok()
+                            && session.director_state.selected_volume.as_deref()
+                                == Some(vol_id.as_str())
+                        {
+                            session.director_state.selected_volume = None;
+                            session.director_state.edit_volume_loaded_id = None;
                         }
                     }
 
                     DirectorAction::ResolveReviser(reviser_id) => {
-                        let res = shared_rt.write().resolve_reviser(&reviser_id);
-                        match res {
-                            Ok(()) => session
-                                .director_state
-                                .push_toast(format!("Resolved {reviser_id}"), 3.0),
-                            Err(diag) => session.director_state.push_toast(diag.message, 4.0),
-                        }
+                        let _ = shared_rt.write().resolve_reviser(&reviser_id);
                     }
 
                     DirectorAction::DeleteReviser(reviser_id) => {
-                        let res = shared_rt.write().delete_reviser(&reviser_id);
-                        match res {
-                            Ok(()) => session
-                                .director_state
-                                .push_toast(format!("Deleted {reviser_id}"), 3.0),
-                            Err(diag) => session.director_state.push_toast(diag.message, 4.0),
-                        }
+                        let _ = shared_rt.write().delete_reviser(&reviser_id);
                     }
 
                     DirectorAction::ClearResolvedRevisers => {
-                        let removed = shared_rt.write().clear_resolved_revisers();
-                        session.director_state.push_toast(
-                            format!("Cleared {removed} resolved Reviser(s)"),
-                            3.0,
-                        );
+                        let _ = shared_rt.write().clear_resolved_revisers();
                     }
                 }
             }
-        }
-
-        if let Some(cfg) = deferred_save_connector {
-            self.apply_save_connector_config(cfg);
-        }
-        if let Some(cfg) = deferred_test_connector {
-            self.start_test_connector(cfg);
-        }
-        if let Some(cfg) = deferred_discover_models {
-            self.start_discover_models(cfg, true);
+            if !return_to_launcher {
+                session.engine.sync_daemon_editor_view();
+            }
         }
 
         if return_to_launcher {
@@ -1901,6 +1702,10 @@ impl ApplicationHandler for WindowedApp {
                                 renderer.surface_format(),
                                 &win,
                             ));
+                            let work_rect = Self::work_area_for_window(&win);
+                            if let AppScreen::Active(ref mut session) = self.screen {
+                                session.director_state.dock.clamp_floating_windows(work_rect);
+                            }
                         }
                         self.renderer = Some(renderer);
                         self.window = Some(win);
@@ -1939,15 +1744,51 @@ impl ApplicationHandler for WindowedApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                #[cfg(feature = "bus")]
+                #[cfg(all(feature = "director", feature = "bus"))]
                 if let AppScreen::Active(ref mut session) = self.screen {
-                    session.engine.stop_bus_daemon();
+                    session.shutdown_editor();
                 }
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(ref mut renderer) = self.renderer {
                     renderer.resize(new_size.width.max(1), new_size.height.max(1));
+                }
+                #[cfg(all(feature = "director", feature = "bus"))]
+                if let (Some(ref win), AppScreen::Active(ref mut session)) =
+                    (&self.window, &mut self.screen)
+                {
+                    session
+                        .director_state
+                        .dock
+                        .clamp_floating_windows(Self::work_area_for_window(win));
+                }
+            }
+            WindowEvent::Focused(false) => {
+                // Prevent stuck keys/mouse buttons or trapped cursor on OS focus loss (`TDD-003` Risk #5).
+                self.reset_input_state();
+                #[cfg(all(feature = "director", feature = "bus"))]
+                if let AppScreen::Active(ref mut session) = self.screen {
+                    session.director_state.clear_gizmo_drag();
+                    if session.director_state.pie_cursor_grabbed {
+                        session.director_state.pie_cursor_grabbed = false;
+                        if let Some(ref win) = self.window {
+                            let _ = win.set_cursor_grab(CursorGrabMode::None);
+                            win.set_cursor_visible(true);
+                        }
+                    }
+                    if session.director_state.undo_stack.end_drag().is_some() {
+                        let shared_rt = session.engine.shared_runtime();
+                        {
+                            let mut rt_guard = shared_rt.write();
+                            let rt = &mut *rt_guard;
+                            rt.physics.rebuild_from_world(&rt.world);
+                            if rt.project_root.is_dir() {
+                                let _ = rt.save_world_manifest();
+                            }
+                        }
+                        session.engine.sync_daemon_editor_view();
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1959,10 +1800,32 @@ impl ApplicationHandler for WindowedApp {
                                 let wants_kb = self.egui_wants_keyboard();
                                 #[cfg(all(feature = "director", feature = "bus"))]
                                 if self.config.dev_mode && !wants_kb {
+                                    let ctrl = self.keys.ctrl_held();
+                                    let shift = self.keys.shift_held();
+                                    let rmb = self.right_mouse_down;
+                                    let mut shortcut_action = None;
+                                    let mut handled = false;
+                                    let mut cam = CameraUniformData::default();
+                                    let mut cached_frame = RenderFrameInput::default();
                                     if let AppScreen::Active(ref mut session) = self.screen {
-                                        if session.director_state.handle_key_shortcut(code) {
-                                            return;
-                                        }
+                                        let (h, act) = session
+                                            .director_state
+                                            .handle_editor_shortcut(code, ctrl, shift, rmb);
+                                        handled = h;
+                                        shortcut_action = act;
+                                        cam = session.camera.designer_camera();
+                                        cached_frame =
+                                            session.last_cached_frame.clone().unwrap_or_default();
+                                    }
+                                    if let Some(act) = shortcut_action {
+                                        self.execute_director_actions(
+                                            vec![act],
+                                            cam,
+                                            &cached_frame,
+                                        );
+                                    }
+                                    if handled {
+                                        return;
                                     }
                                 }
 
@@ -1999,6 +1862,26 @@ impl ApplicationHandler for WindowedApp {
                     }
                 }
 
+                if button == MouseButton::Left && state == ElementState::Released {
+                    self.left_mouse_down = false;
+                    #[cfg(all(feature = "director", feature = "bus"))]
+                    if let AppScreen::Active(ref mut session) = self.screen {
+                        session.director_state.clear_gizmo_drag();
+                        if session.director_state.undo_stack.end_drag().is_some() {
+                            let shared_rt = session.engine.shared_runtime();
+                            {
+                                let mut rt_guard = shared_rt.write();
+                                let rt = &mut *rt_guard;
+                                rt.physics.rebuild_from_world(&rt.world);
+                                if rt.project_root.is_dir() {
+                                    let _ = rt.save_world_manifest();
+                                }
+                            }
+                            session.engine.sync_daemon_editor_view();
+                        }
+                    }
+                }
+
                 #[cfg(all(feature = "director", feature = "bus"))]
                 if button == MouseButton::Left
                     && state == ElementState::Pressed
@@ -2006,58 +1889,154 @@ impl ApplicationHandler for WindowedApp {
                     && !egui_consumed
                     && !self.egui_wants_pointer()
                 {
+                    self.left_mouse_down = true;
+                    let shift_held = self.keys.shift_held();
                     if let (
                         Some((cx, cy)),
-                        Some(ref renderer),
+                        Some(ref mut renderer),
                         AppScreen::Active(ref mut session),
-                    ) = (self.cursor_pos, &self.renderer, &mut self.screen)
+                    ) = (self.cursor_pos, &mut self.renderer, &mut self.screen)
                     {
-                        let px = cx.max(0.0) as u32;
-                        let py = cy.max(0.0) as u32;
+                        let vp_rect = session.director_state.main_viewport_rect.unwrap_or(
+                            ViewportRect {
+                                x: 0,
+                                y: 0,
+                                width: renderer.width(),
+                                height: renderer.height(),
+                            },
+                        );
                         let cam_data = session.camera.designer_camera();
-                        let (ray_origin, ray_dir) = ray_from_cursor(
+                        if let Some(vp_ray) = ViewportRay::from_viewport_pixel(
+                            &cam_data,
+                            vp_rect,
                             cx as f32,
                             cy as f32,
-                            renderer.width(),
-                            renderer.height(),
-                            &cam_data,
-                        );
-                        match session.director_state.select_mode {
-                            SelectMode::Volumes => {
-                                let shared_rt = session.engine.shared_runtime();
-                                let hit = {
-                                    let rt = shared_rt.read();
-                                    pick_volume_by_ray(ray_origin, ray_dir, &rt.volumes)
-                                };
-                                session.director_state.select_volume(hit);
-                            }
-                            SelectMode::Objects => {
-                                let picked = renderer.pick_entity_at(px, py);
-                                session.director_state.select_entity(picked);
-                            }
-                            SelectMode::Smart => {
-                                let picked = renderer.pick_entity_at(px, py);
-                                let shared_rt = session.engine.shared_runtime();
-                                let vol_hit = {
-                                    let rt = shared_rt.read();
-                                    let is_floor = picked.is_some_and(|raw_id| {
-                                        rt.world.get_semantic_meta(EntityId(raw_id)).is_some_and(
-                                            |m| {
-                                                m.role.eq_ignore_ascii_case("floor")
-                                                    || m.slot_id == "slot://env/arena_floor"
-                                            },
-                                        )
-                                    });
-                                    if picked.is_none() || is_floor {
-                                        pick_volume_by_ray(ray_origin, ray_dir, &rt.volumes)
-                                    } else {
-                                        None
+                        ) {
+                            // Tier 1 (< 0.01 ms CPU): Analytical Ray-vs-Gizmo Handle
+                            if session.director_state.transform_mode.is_active() {
+                                if let Some(sel_raw) = session.director_state.selected_entity {
+                                    let shared_rt = session.engine.shared_runtime();
+                                    let tf_opt = shared_rt
+                                        .read()
+                                        .world
+                                        .get_local_transform(EntityId::upgrade_legacy_v1_raw(
+                                            sel_raw,
+                                        ))
+                                        .copied();
+                                    if let Some(tf) = tf_opt {
+                                        let (y, p, r) = tf.rotation.to_euler(glam::EulerRot::YXZ);
+                                        if let Some(gspec) = build_gizmo_draw_spec(
+                                            cam_data.position,
+                                            tf.position.to_array(),
+                                            [y.to_degrees(), p.to_degrees(), r.to_degrees()],
+                                            session.director_state.transform_mode,
+                                            session.director_state.transform_space,
+                                            GizmoAxisId::None,
+                                        ) {
+                                            let hit_axis = ray_pick_gizmo(vp_ray, &gspec);
+                                            if hit_axis != GizmoAxisId::None {
+                                                session.director_state.active_gizmo_axis = hit_axis;
+                                                session.director_state.gizmo_drag_accum_delta_px =
+                                                    [0.0, 0.0];
+                                                session.director_state.gizmo_drag_pivot_initial =
+                                                    Some(TransformRecord {
+                                                        position: tf.position.to_array(),
+                                                        rotation_ypr_deg: [
+                                                            y.to_degrees(),
+                                                            p.to_degrees(),
+                                                            r.to_degrees(),
+                                                        ],
+                                                        scale: tf.scale.to_array(),
+                                                    });
+                                                let mut target_ids =
+                                                    session.director_state.multi_selection.clone();
+                                                if !target_ids.contains(&sel_raw) {
+                                                    target_ids.push(sel_raw);
+                                                }
+                                                target_ids.dedup();
+                                                let rt = shared_rt.read();
+                                                let mut batch = Vec::with_capacity(target_ids.len());
+                                                for raw_id in target_ids {
+                                                    let eid =
+                                                        EntityId::upgrade_legacy_v1_raw(raw_id);
+                                                    if let Some(etf) =
+                                                        rt.world.get_local_transform(eid).copied()
+                                                    {
+                                                        let (ey, ep, er) = etf
+                                                            .rotation
+                                                            .to_euler(glam::EulerRot::YXZ);
+                                                        batch.push((
+                                                            eid.raw(),
+                                                            TransformRecord {
+                                                                position: etf.position.to_array(),
+                                                                rotation_ypr_deg: [
+                                                                    ey.to_degrees(),
+                                                                    ep.to_degrees(),
+                                                                    er.to_degrees(),
+                                                                ],
+                                                                scale: etf.scale.to_array(),
+                                                            },
+                                                        ));
+                                                    }
+                                                }
+                                                session.director_state.gizmo_drag_initial = batch;
+                                                return;
+                                            }
+                                        }
                                     }
-                                };
-                                if let Some(vol_id) = vol_hit {
-                                    session.director_state.select_volume(Some(vol_id));
-                                } else {
-                                    session.director_state.select_entity(picked);
+                                }
+                            }
+
+                            // Tier 2 (< 0.05 ms CPU) & Tier 3 (< 0.15 ms cropped 8x8 R32Uint GPU pick)
+                            let px = cx.max(0.0) as u32;
+                            let py = cy.max(0.0) as u32;
+                            let picked = renderer.pick_entity_at(px, py);
+
+                            match session.director_state.select_mode {
+                                SelectMode::Volumes => {
+                                    let shared_rt = session.engine.shared_runtime();
+                                    let hit = ray_pick_oriented_volume(
+                                        vp_ray,
+                                        &shared_rt.read().volumes,
+                                    )
+                                    .map(|(id, _)| id);
+                                    session.director_state.select_volume(hit);
+                                }
+                                SelectMode::Objects => {
+                                    if let (true, Some(id)) = (shift_held, picked) {
+                                        session.director_state.toggle_multi_select_entity(id);
+                                    } else {
+                                        session.director_state.select_entity(picked);
+                                    }
+                                }
+                                SelectMode::Smart => {
+                                    let shared_rt = session.engine.shared_runtime();
+                                    let vol_hit = {
+                                        let rt = shared_rt.read();
+                                        let is_floor = picked.is_some_and(|raw_id| {
+                                            rt.world
+                                                .get_semantic_meta(
+                                                    EntityId::upgrade_legacy_v1_raw(raw_id),
+                                                )
+                                                .is_some_and(|m| {
+                                                    m.role.eq_ignore_ascii_case("floor")
+                                                        || m.slot_id == "slot://env/arena_floor"
+                                                })
+                                        });
+                                        if picked.is_none() || is_floor {
+                                            ray_pick_oriented_volume(vp_ray, &rt.volumes)
+                                                .map(|(id, _)| id)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(vol_id) = vol_hit {
+                                        session.director_state.select_volume(Some(vol_id));
+                                    } else if let (true, Some(id)) = (shift_held, picked) {
+                                        session.director_state.toggle_multi_select_entity(id);
+                                    } else {
+                                        session.director_state.select_entity(picked);
+                                    }
                                 }
                             }
                         }
@@ -2090,12 +2069,139 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some((prev_x, prev_y)) = self.cursor_pos {
+                    let dx = (position.x - prev_x) as f32;
+                    let dy = (position.y - prev_y) as f32;
                     if self.right_mouse_down {
-                        let dx = (position.x - prev_x) as f32;
-                        let dy = (position.y - prev_y) as f32;
                         let designer = self.is_designer_mode();
                         if let Some(session) = self.screen.active_mut() {
                             session.camera.apply_mouse_delta(dx, dy, designer);
+                        }
+                    } else {
+                        #[cfg(all(feature = "director", feature = "bus"))]
+                        if self.left_mouse_down && self.is_designer_mode() {
+                            if let AppScreen::Active(ref mut session) = self.screen {
+                                let axis = session.director_state.active_gizmo_axis;
+                                let tmode = session.director_state.transform_mode;
+                                if axis != GizmoAxisId::None && tmode.is_active() {
+                                    if let Some(sel_raw) = session.director_state.selected_entity {
+                                        let cam = session.camera.designer_camera();
+                                        let vp_rect = session
+                                            .director_state
+                                            .main_viewport_rect
+                                            .unwrap_or(ViewportRect {
+                                                x: 0,
+                                                y: 0,
+                                                width: 1280,
+                                                height: 720,
+                                            });
+                                        let shared_rt = session.engine.shared_runtime();
+                                        let mut rt = shared_rt.write();
+
+                                        // Lazily initialize drag baseline if started outside MouseInput.
+                                        if session.director_state.gizmo_drag_pivot_initial.is_none()
+                                            || session.director_state.gizmo_drag_initial.is_empty()
+                                        {
+                                            let pivot_eid = EntityId::upgrade_legacy_v1_raw(sel_raw);
+                                            if let Some(tf) =
+                                                rt.world.get_local_transform(pivot_eid).copied()
+                                            {
+                                                let (y, p, r) =
+                                                    tf.rotation.to_euler(glam::EulerRot::YXZ);
+                                                let rec = TransformRecord {
+                                                    position: tf.position.to_array(),
+                                                    rotation_ypr_deg: [
+                                                        y.to_degrees(),
+                                                        p.to_degrees(),
+                                                        r.to_degrees(),
+                                                    ],
+                                                    scale: tf.scale.to_array(),
+                                                };
+                                                session.director_state.gizmo_drag_pivot_initial =
+                                                    Some(rec);
+                                                session.director_state.gizmo_drag_initial =
+                                                    vec![(pivot_eid.raw(), rec)];
+                                            }
+                                        }
+
+                                        session.director_state.gizmo_drag_accum_delta_px[0] += dx;
+                                        session.director_state.gizmo_drag_accum_delta_px[1] += dy;
+                                        let accum = glam::Vec2::from_array(
+                                            session.director_state.gizmo_drag_accum_delta_px,
+                                        );
+
+                                        if let Some(pivot_initial) =
+                                            session.director_state.gizmo_drag_pivot_initial
+                                        {
+                                            if let Some(after_records) =
+                                                apply_accumulated_gizmo_drag(
+                                                    &cam,
+                                                    vp_rect,
+                                                    pivot_initial,
+                                                    &session.director_state.gizmo_drag_initial,
+                                                    tmode,
+                                                    session.director_state.transform_space,
+                                                    axis,
+                                                    session.director_state.gizmo_snap,
+                                                    accum,
+                                                )
+                                            {
+                                                let ids: Vec<u64> = session
+                                                    .director_state
+                                                    .gizmo_drag_initial
+                                                    .iter()
+                                                    .map(|&(id, _)| id)
+                                                    .collect();
+                                                let before_records: Vec<TransformRecord> = session
+                                                    .director_state
+                                                    .gizmo_drag_initial
+                                                    .iter()
+                                                    .map(|&(_, rec)| rec)
+                                                    .collect();
+                                                session
+                                                    .director_state
+                                                    .undo_stack
+                                                    .begin_or_update_drag(
+                                                        ids.clone(),
+                                                        before_records,
+                                                        after_records.clone(),
+                                                    );
+                                                // Two-phase drag (`TDD-003` Risk #3): update in-memory ECS + hierarchy
+                                                // with 0.00 ms disk writes and 0 physics world rebuilds until mouse release!
+                                                for (&raw_id, after_rec) in
+                                                    ids.iter().zip(after_records.iter())
+                                                {
+                                                    let eid = EntityId(raw_id);
+                                                    let next_tf = LocalTransform {
+                                                        position: Vec3::from_array(
+                                                            after_rec.position,
+                                                        ),
+                                                        rotation: sag_bus::euler_deg_to_quat(
+                                                            after_rec.rotation_ypr_deg,
+                                                        ),
+                                                        scale: Vec3::from_array(after_rec.scale),
+                                                    };
+                                                    let _ =
+                                                        rt.world.set_local_transform(eid, next_tf);
+                                                    if session
+                                                        .director_state
+                                                        .auto_lock_on_manual_edit
+                                                    {
+                                                        let _ = rt
+                                                            .world
+                                                            .set_flag(eid, FLAG_HUMAN_LOCKED);
+                                                        let _ = rt.world.set_flags_u16(
+                                                            eid,
+                                                            FLAG16_TRANSFORM_LOCKED,
+                                                        );
+                                                    }
+                                                }
+                                                rt.world.sync_hierarchy();
+                                                rt.world_rev = rt.world_rev.saturating_add(1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2115,6 +2221,7 @@ impl ApplicationHandler for WindowedApp {
 /// Unprojects a window-space cursor coordinate `(cx, cy)` (top-left origin) into a world-space
 /// ray `(origin, unit_dir)` matching `CameraUniformData::view_proj`.
 #[cfg(all(feature = "director", feature = "bus"))]
+#[allow(dead_code)]
 pub(crate) fn ray_from_cursor(
     cx: f32,
     cy: f32,
@@ -2151,75 +2258,9 @@ pub(crate) fn ray_from_cursor(
     (origin, dir)
 }
 
-#[cfg(all(feature = "director", feature = "bus"))]
-fn ray_intersect_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
-    let mut tmin = f32::NEG_INFINITY;
-    let mut tmax = f32::INFINITY;
-
-    let orig_arr = origin.to_array();
-    let dir_arr = dir.to_array();
-    let min_arr = min.to_array();
-    let max_arr = max.to_array();
-
-    for i in 0..3 {
-        if dir_arr[i].abs() < 1e-7 {
-            if orig_arr[i] < min_arr[i] || orig_arr[i] > max_arr[i] {
-                return None;
-            }
-        } else {
-            let inv_d = 1.0 / dir_arr[i];
-            let mut t1 = (min_arr[i] - orig_arr[i]) * inv_d;
-            let mut t2 = (max_arr[i] - orig_arr[i]) * inv_d;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-
-    if tmax < 0.0 {
-        return None;
-    }
-    Some(if tmin >= 0.0 { tmin } else { tmax })
-}
-
-#[cfg(all(feature = "director", feature = "bus"))]
-fn ray_intersect_volume_shape(origin: Vec3, dir: Vec3, shape: &VolumeShape) -> Option<f32> {
-    match shape {
-        VolumeShape::OrientedBox {
-            center,
-            half_extents,
-            yaw_deg,
-        } => {
-            let rel = origin - Vec3::from_array(*center);
-            let rad = (-yaw_deg).to_radians();
-            let (sin, cos) = rad.sin_cos();
-            let local_origin = Vec3::new(
-                rel.x * cos - rel.z * sin,
-                rel.y,
-                rel.x * sin + rel.z * cos,
-            );
-            let local_dir = Vec3::new(
-                dir.x * cos - dir.z * sin,
-                dir.y,
-                dir.x * sin + dir.z * cos,
-            );
-            let he = Vec3::from_array(*half_extents).abs();
-            ray_intersect_aabb(local_origin, local_dir, -he, he)
-        }
-        VolumeShape::Cylinder { .. } | VolumeShape::SplinePrism { .. } => {
-            let (min, max) = shape.aabb();
-            ray_intersect_aabb(origin, dir, min, max)
-        }
-    }
-}
-
 /// Raycasts against all [`InformativeVolume`]s and returns the canonical ID of the nearest hit.
 #[cfg(all(feature = "director", feature = "bus"))]
+#[allow(dead_code)]
 pub(crate) fn pick_volume_by_ray(
     origin: Vec3,
     dir: Vec3,
@@ -2228,20 +2269,14 @@ pub(crate) fn pick_volume_by_ray(
     if dir.length_squared() < 1e-8 {
         return None;
     }
-    let unit_dir = dir.normalize();
-    let mut best: Option<(f32, &str)> = None;
-    for (id, vol) in volumes {
-        if let Some(t) = ray_intersect_volume_shape(origin, unit_dir, &vol.shape) {
-            let is_closer = match best {
-                Some((best_t, _)) => t < best_t,
-                None => true,
-            };
-            if is_closer {
-                best = Some((t, id.as_str()));
-            }
-        }
-    }
-    best.map(|(_, id)| id.to_string())
+    ray_pick_oriented_volume(
+        ViewportRay {
+            origin,
+            dir: dir.normalize(),
+        },
+        volumes,
+    )
+    .map(|(id, _)| id)
 }
 
 /// Runs the native windowed Sagittarius application loop.
@@ -2268,19 +2303,13 @@ mod tests {
     #[test]
     fn camera_mouse_wheel_clamps_play_distance_and_fly_speed() {
         let mut cam = CameraController::default();
-
-        // Zoom in hard -> clamps to 3.0m
         cam.zoom_play_distance(100.0);
         assert!((cam.play_distance - 3.0).abs() < 1e-4);
 
-        // Zoom out hard -> clamps to 22.0m
         cam.zoom_play_distance(-100.0);
         assert!((cam.play_distance - 22.0).abs() < 1e-4);
 
-        // Increase fly speed hard -> clamps to 45.0 m/s
         assert!((cam.adjust_fly_speed(100.0) - 45.0).abs() < 1e-4);
-
-        // Decrease fly speed hard -> clamps to 4.0 m/s
         assert!((cam.adjust_fly_speed(-100.0) - 4.0).abs() < 1e-4);
     }
 
@@ -2294,7 +2323,6 @@ mod tests {
             mode: CameraMode::default(),
         };
 
-        // Screen center ray points directly along -Z from (0, 2, 20).
         let (origin, dir) = ray_from_cursor(640.0, 360.0, 1280, 720, &cam);
         assert!((origin - cam.position).length() < 1e-4);
         assert!((dir - Vec3::NEG_Z).length() < 1e-4);
@@ -2338,8 +2366,50 @@ mod tests {
             Some("vol/near_room")
         );
 
-        // Aim far off to the right -> misses both boxes.
         let (off_origin, off_dir) = ray_from_cursor(1260.0, 360.0, 1280, 720, &cam);
         assert_eq!(pick_volume_by_ray(off_origin, off_dir, &volumes), None);
+    }
+
+    #[test]
+    fn engine_cow_pie_launch_and_stop_leaves_editor_authored_untouched() {
+        let sample = project_scaffold::locate_bundled_sample().expect("bundled sample");
+        let mut engine = EngineRunner::load(&sample, false).expect("load sample");
+        let hash_before = engine.state_hash();
+        let tick_before = engine.tick();
+        let count_before = engine.entity_count();
+
+        // Paused ViewportBrowse ingest must NOT advance tick or mutate state hash
+        engine.ingest_only_editor();
+        assert_eq!(engine.tick(), tick_before);
+        assert_eq!(engine.state_hash(), hash_before);
+
+        // Launch CoW PIE -> step 30 ticks with player movement -> Stop PIE
+        let pie_cfg = sag_world::PieLaunchConfig::default();
+        let report = engine.launch_pie(&pie_cfg).expect("launch_pie");
+        assert!(engine.is_pie_active());
+        assert!(!report.instances_spawned.is_empty());
+
+        for _ in 0..30 {
+            let _ = engine.step_fixed(
+                &InputFrame {
+                    move_dir: Vec3::new(0.0, 0.0, -1.0),
+                    jump_pressed: true,
+                    dash_pressed: false,
+                    fire_pressed: false,
+                },
+                1.0 / 60.0,
+                false,
+            );
+        }
+
+        engine.stop_pie();
+        assert!(!engine.is_pie_active());
+        assert_eq!(engine.tick(), tick_before);
+        assert_eq!(engine.entity_count(), count_before);
+        assert_eq!(
+            engine.state_hash(),
+            hash_before,
+            "EditorAuthored world must be bit-identical after CoW PIE stop!"
+        );
     }
 }

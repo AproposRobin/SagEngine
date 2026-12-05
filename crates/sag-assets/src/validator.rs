@@ -4,8 +4,10 @@ use std::path::Path;
 use glam::{Mat3, Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::cooker::CookedTexture;
 use crate::error::AssetError;
 use crate::mesh::{MeshData, ProxyVertex};
+use crate::object_bundle::{AutoFitMode, SocketTransform};
 use crate::slots::{Aabb, AssetSlot, AssetSource, PivotKind};
 
 /// Severity classification for contract validation diagnostics.
@@ -47,6 +49,7 @@ pub fn load_glb_override(
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut sockets = BTreeMap::new();
+    let mut socket_transforms = BTreeMap::new();
 
     for scene in document.scenes() {
         for node in scene.nodes() {
@@ -58,6 +61,7 @@ pub fn load_glb_override(
                 &mut vertices,
                 &mut indices,
                 &mut sockets,
+                &mut socket_transforms,
             );
         }
     }
@@ -81,15 +85,17 @@ pub fn load_glb_override(
     }
 
     let bounds = Aabb::from_points(vertices.iter().map(|v| v.position));
-    Ok(MeshData {
+    Ok(MeshData::with_socket_transforms(
         vertices,
         indices,
         bounds,
         sockets,
-        source: AssetSource::HumanOverride(path.to_path_buf()),
-    })
+        socket_transforms,
+        AssetSource::HumanOverride(path.to_path_buf()),
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit_gltf_node(
     node: &gltf::Node<'_>,
     parent_xf: Mat4,
@@ -98,13 +104,15 @@ fn visit_gltf_node(
     vertices: &mut Vec<ProxyVertex>,
     indices: &mut Vec<u32>,
     sockets: &mut BTreeMap<String, [f32; 3]>,
+    socket_transforms: &mut BTreeMap<String, SocketTransform>,
 ) {
     let local_xf = Mat4::from_cols_array_2d(&node.transform().matrix());
     let world_xf = parent_xf * local_xf;
 
     if let Some(name) = node.name() {
-        let world_pos = world_xf.transform_point3(Vec3::ZERO).to_array();
-        sockets.insert(name.to_string(), world_pos);
+        let sxf = SocketTransform::from_matrix(world_xf);
+        sockets.insert(name.to_string(), sxf.translation.to_array());
+        socket_transforms.insert(name.to_string(), sxf);
     }
 
     if let Some(mesh) = node.mesh() {
@@ -127,6 +135,7 @@ fn visit_gltf_node(
             vertices,
             indices,
             sockets,
+            socket_transforms,
         );
     }
 }
@@ -445,8 +454,79 @@ pub fn auto_fit_mesh_to_slot(slot: &AssetSlot, mesh: &mut MeshData) {
         let s = Vec3::from(*pos);
         *pos = (target_anchor + (s - mesh_anchor) * scale).to_array();
     }
+    for sxf in mesh.socket_transforms.values_mut() {
+        sxf.translation = target_anchor + (sxf.translation - mesh_anchor) * scale;
+    }
 
     mesh.recompute_bounds();
+}
+
+/// Aspect-preserving uniform Auto-Fit (`TDD-005` §3 & `OQ-15` default!).
+///
+/// Scales `mesh` uniformly by `min_axis(slot_ext / mesh_ext)` so characters and props
+/// never squash non-uniformly when aspect ratios differ from the greybox proxy.
+pub fn auto_fit_mesh_uniform(slot: &AssetSlot, mesh: &mut MeshData) {
+    if mesh.vertices.is_empty() {
+        return;
+    }
+    mesh.recompute_bounds();
+    let mesh_ext = Vec3::from(mesh.bounds.extents());
+    let slot_ext = Vec3::from(slot.bounds_local.extents());
+
+    let mut uniform_factor = f32::MAX;
+    for i in 0..3 {
+        if mesh_ext[i].abs() > 1e-6 && slot_ext[i].abs() > 1e-6 {
+            uniform_factor = uniform_factor.min(slot_ext[i] / mesh_ext[i]);
+        }
+    }
+    if !uniform_factor.is_finite() || uniform_factor == f32::MAX || uniform_factor <= 0.0 {
+        uniform_factor = 1.0;
+    }
+    let scale = Vec3::splat(uniform_factor);
+    let mesh_anchor = Vec3::from(pivot_anchor(&mesh.bounds, slot.pivot));
+    let target_anchor = Vec3::from(pivot_anchor(&slot.bounds_local, slot.pivot));
+
+    for v in &mut mesh.vertices {
+        let p = Vec3::from(v.position);
+        v.position = (target_anchor + (p - mesh_anchor) * scale).to_array();
+    }
+    for pos in mesh.sockets.values_mut() {
+        let s = Vec3::from(*pos);
+        *pos = (target_anchor + (s - mesh_anchor) * scale).to_array();
+    }
+    for sxf in mesh.socket_transforms.values_mut() {
+        sxf.translation = target_anchor + (sxf.translation - mesh_anchor) * scale;
+    }
+    mesh.recompute_bounds();
+}
+
+/// Applies Auto-Fit according to `mode` (`UniformPreserveAspect` vs `StretchExactBox`).
+pub fn auto_fit_mesh_with_mode(slot: &AssetSlot, mesh: &mut MeshData, mode: AutoFitMode) {
+    match mode {
+        AutoFitMode::UniformPreserveAspect => auto_fit_mesh_uniform(slot, mesh),
+        AutoFitMode::StretchExactBox => auto_fit_mesh_to_slot(slot, mesh),
+    }
+}
+
+/// Appends texture resolution budget checks (`max_tex_dim`) onto a [`ValidationReport`].
+pub fn validate_textures_for_slot(
+    max_tex_dim: u32,
+    textures: &BTreeMap<String, CookedTexture>,
+    report: &mut ValidationReport,
+) {
+    for (tex_name, tex) in textures {
+        if tex.exceeds_budget(max_tex_dim) {
+            report.valid = false;
+            report.issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                code: "TEX_DIM_BUDGET_EXCEEDED".to_string(),
+                message: format!(
+                    "texture '{tex_name}' ({}x{}) exceeds max_tex_dim budget {max_tex_dim}",
+                    tex.width, tex.height
+                ),
+            });
+        }
+    }
 }
 
 fn pivot_anchor(bounds: &Aabb, pivot: PivotKind) -> [f32; 3] {

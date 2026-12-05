@@ -94,8 +94,8 @@ pub fn default_projects_parent_dir() -> PathBuf {
 }
 
 /// Resolves the per-user recent projects registry path:
-/// `%APPDATA%\SagittariusEngine\recent.json` on Windows, falling back to
-/// `$HOME/.config/sagittarius/recent.json`.
+/// `%APPDATA%\SagittariusEngine\recent_projects.json` on Windows, falling back to
+/// `$HOME/.config/sagittarius/recent_projects.json` (with transparent fallback read of legacy `recent.json`).
 #[cfg(feature = "director")]
 fn recent_projects_file() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -103,7 +103,7 @@ fn recent_projects_file() -> Option<PathBuf> {
             return Some(
                 PathBuf::from(appdata)
                     .join("SagittariusEngine")
-                    .join("recent.json"),
+                    .join("recent_projects.json"),
             );
         }
     }
@@ -113,7 +113,7 @@ fn recent_projects_file() -> Option<PathBuf> {
                 PathBuf::from(home)
                     .join(".config")
                     .join("sagittarius")
-                    .join("recent.json"),
+                    .join("recent_projects.json"),
             );
         }
     }
@@ -126,8 +126,15 @@ pub fn load_recent_projects() -> Vec<RecentProject> {
     let Some(path) = recent_projects_file() else {
         return Vec::new();
     };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => {
+            let legacy = path.with_file_name("recent.json");
+            let Ok(s) = fs::read_to_string(legacy) else {
+                return Vec::new();
+            };
+            s
+        }
     };
     let mut entries: Vec<RecentProject> = serde_json::from_str(&raw).unwrap_or_default();
     entries.retain(|entry| entry.path.join("project.sag.ron").is_file());
@@ -239,9 +246,12 @@ pub fn scaffold_new_project(
         )));
     }
 
-    // Create canonical project directory tree.
+    // Create canonical v2.0 project directory tree.
     fs::create_dir_all(project_root.join("volumes").join("starter_zone"))?;
     fs::create_dir_all(project_root.join("configs"))?;
+    fs::create_dir_all(project_root.join("objects").join("player_avatar").join("overrides"))?;
+    fs::create_dir_all(project_root.join("objects").join("arena_floor"))?;
+    fs::create_dir_all(project_root.join("objects").join("entry_pad"))?;
     fs::create_dir_all(project_root.join("assets").join("overrides"))?;
     fs::create_dir_all(project_root.join("blueprints"))?;
     fs::create_dir_all(project_root.join("world").join("levels"))?;
@@ -251,7 +261,7 @@ pub fn scaffold_new_project(
     let manifest_ron = format!(
         r#"(
     name: "{escaped_name}",
-    engine_version: "0.1.0",
+    engine_version: "2.0.0",
     start_level: "world/levels/main.ron",
     enabled_plugins: [],
     target_mode: "3d-first",
@@ -311,10 +321,41 @@ pub fn scaffold_new_project(
             .join(".gitkeep"),
         "",
     )?;
+    fs::write(
+        project_root
+            .join("objects")
+            .join("player_avatar")
+            .join("archetype.ron"),
+        STARTER_PLAYER_ARCHETYPE_RON,
+    )?;
+    fs::write(
+        project_root
+            .join("objects")
+            .join("player_avatar")
+            .join("overrides")
+            .join(".gitkeep"),
+        "",
+    )?;
+    fs::write(
+        project_root
+            .join("objects")
+            .join("arena_floor")
+            .join("archetype.ron"),
+        STARTER_FLOOR_ARCHETYPE_RON,
+    )?;
+    fs::write(
+        project_root
+            .join("objects")
+            .join("entry_pad")
+            .join("archetype.ron"),
+        STARTER_ENTRY_PAD_ARCHETYPE_RON,
+    )?;
 
     let level_ron = match template {
         ProjectTemplate::Arena3D => ARENA_3D_LEVEL_RON,
-        ProjectTemplate::EmptySandbox3D => EMPTY_SANDBOX_3D_LEVEL_RON,
+        ProjectTemplate::EmptySandbox3D | ProjectTemplate::OpenWorldTerrain3D => {
+            EMPTY_SANDBOX_3D_LEVEL_RON
+        }
     };
     fs::write(
         project_root.join("world").join("levels").join("main.ron"),
@@ -324,6 +365,10 @@ pub fn scaffold_new_project(
     fs::write(
         project_root.join(".sag").join("AGENT_QUICKSTART.md"),
         AGENT_QUICKSTART_MD,
+    )?;
+    fs::write(
+        project_root.join(".sag").join("board.jsonl"),
+        STARTER_BOARD_JSONL,
     )?;
 
     Ok(normalize_display_path(
@@ -605,9 +650,72 @@ const STARTER_SLOTS_RON: &str = r#"AssetSlotManifest(
 "#;
 
 #[cfg(feature = "director")]
+const STARTER_PLAYER_ARCHETYPE_RON: &str = r#"ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "player_avatar",
+    display_name: "Player Avatar",
+    semantic_role: Character,
+    config_refs: ["movement", "dash"],
+    bounds_local: Aabb(min: (-0.4, 0.0, -0.4), max: (0.4, 1.8, 0.4)),
+    pivot: BottomCenter,
+    collider: Capsule(radius: 0.4, half_height: 0.5),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Capsule(segments: 16)),
+    ),
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://char/player_avatar"),
+)
+"#;
+
+#[cfg(feature = "director")]
+const STARTER_FLOOR_ARCHETYPE_RON: &str = r#"ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "arena_floor",
+    display_name: "Arena Floor",
+    semantic_role: Environment,
+    bounds_local: Aabb(min: (-2.0, -0.5, -2.0), max: (2.0, 0.0, 2.0)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (2.0, 0.25, 2.0)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: ChamferedBox(bevel: 0.02, grid_scale_m: 1.0)),
+    ),
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://env/arena_floor"),
+)
+"#;
+
+#[cfg(feature = "director")]
+const STARTER_ENTRY_PAD_ARCHETYPE_RON: &str = r#"ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "entry_pad",
+    display_name: "Entry Pad",
+    semantic_role: Spawn,
+    bounds_local: Aabb(min: (-1.25, 0.0, -1.25), max: (1.25, 0.12, 1.25)),
+    pivot: BottomCenter,
+    collider: Cylinder(radius: 1.25, half_height: 0.06),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Cylinder(segments: 24)),
+    ),
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://spawn/entry_pad"),
+)
+"#;
+
+#[cfg(feature = "director")]
+const STARTER_BOARD_JSONL: &str = "{\"seq\":1,\"timestamp_utc\":1700000000,\"author\":\"EngineSystem\",\"payload\":{\"LevelBlockoutPrompt\":{\"level_id\":\"world/levels/main.ron\",\"prompt_markdown\":\"# Starter Zone\\nBuild out level geometry inside `vol/starter_zone`.\",\"target_game_mode\":\"arena_standard\",\"volume_ids\":[\"vol/starter_zone\"],\"ref_images\":[]}}}\n";
+
+#[cfg(feature = "director")]
 const ARENA_3D_LEVEL_RON: &str = r#"LevelManifest(
-  format_version: 1,
+  format_version: 2,
   tick: 0,
+  game_mode: Some(GameModeRules(
+    mode_id: "arena_standard",
+    default_pawn_archetype: "player_avatar",
+    player_count_min: 1,
+    player_count_max: 4,
+    respawn_delay_sec: 2.5,
+    allow_spectator_fallback: true,
+  )),
   entities: [
     EntityRecord(
       id: EntityId(1),
@@ -791,6 +899,14 @@ const ARENA_3D_LEVEL_RON: &str = r#"LevelManifest(
         volume_id: Some("vol/starter_zone"),
         blueprint_id: None,
       )),
+      player_start: Some(PlayerStart(
+        clearance_radius: 0.42,
+        clearance_height: 1.8,
+        spawn_yaw_rad: 3.1415927,
+        player_index: 0,
+        team_id: 0,
+        flags: 0,
+      )),
       tags: ["spawn"],
     ),
     EntityRecord(
@@ -862,8 +978,16 @@ const ARENA_3D_LEVEL_RON: &str = r#"LevelManifest(
 
 #[cfg(feature = "director")]
 const EMPTY_SANDBOX_3D_LEVEL_RON: &str = r#"LevelManifest(
-  format_version: 1,
+  format_version: 2,
   tick: 0,
+  game_mode: Some(GameModeRules(
+    mode_id: "sandbox_standard",
+    default_pawn_archetype: "player_avatar",
+    player_count_min: 1,
+    player_count_max: 4,
+    respawn_delay_sec: 2.0,
+    allow_spectator_fallback: true,
+  )),
   entities: [
     EntityRecord(
       id: EntityId(1),
@@ -899,6 +1023,14 @@ const EMPTY_SANDBOX_3D_LEVEL_RON: &str = r#"LevelManifest(
         slot_id: "slot://spawn/entry_pad",
         volume_id: Some("vol/starter_zone"),
         blueprint_id: None,
+      )),
+      player_start: Some(PlayerStart(
+        clearance_radius: 0.42,
+        clearance_height: 1.8,
+        spawn_yaw_rad: 3.1415927,
+        player_index: 0,
+        team_id: 0,
+        flags: 0,
       )),
       tags: ["spawn"],
     ),
@@ -949,19 +1081,23 @@ const EMPTY_SANDBOX_3D_LEVEL_RON: &str = r#"LevelManifest(
 "#;
 
 #[cfg(feature = "director")]
-const AGENT_QUICKSTART_MD: &str = r#"# Sagittarius Engine — Agent Quickstart
+const AGENT_QUICKSTART_MD: &str = r#"# Sagittarius Engine v2.0 — External CLI Agent Quickstart
 
-Operate this project through `sag` CLI commands or the built-in local LLM Reviser dispatcher in Bridge Designer mode (`Tab`). Never overwrite `HumanLocked` entities or `human_tuned: true` config fields unless resolving an authorized Reviser ticket.
+Operate this project from any external CLI coding agent (Claude Code, Codex CLI, Gemini CLI, Cursor, OpenCode) via the `sag` binary and append-only `.sag/board.jsonl` Message Board. Never overwrite `TransformLock` / `InstanceLock` / `HumanLocked` entities or `human_tuned: true` config fields unless resolving an authorized Reviser ticket.
 
-## Core CLI Loop
-1. `sag discover` — inspect project volumes, plugins, and open Revisers.
-2. `sag reviser list --open` — list human notes pinned in the 3D viewport.
-3. `sag world query --volume vol/starter_zone --budget 1500tok` — fetch token-budgeted scene state.
-4. `sag probe reachability` / `sag probe clipping` — verify level geometry before committing.
-5. `sag world tx --file <patch.ron> --verify 120` — commit atomically with headless verification.
+## Core CLI Loop (v2.0 Open-for-Connect Protocol)
+1. `sag connect --agent <agent_id> [--token <session_token>]` — attach to a live Open-for-Connect Studio session (`90s` renewable lease).
+2. `sag discover` — inspect active `GameMode`, `objects/*` archetypes, volumes, plugins, and open Revisers (`< 1 KB`).
+3. `sag board list --unacked` — read unacknowledged prompts/requests from `.sag/board.jsonl` (`sag board read --unacked` is also accepted).
+4. `sag archetype list` / `sag archetype inspect <slug>` — inspect Object-Owned `objects/<slug>/archetype.ron` bundles.
+5. `sag world query --volume vol/starter_zone --budget 1500tok` — fetch token-budgeted scene state (`--instance pie-standalone` inspects live PIE).
+6. `sag probe reachability` / `sag probe clipping` — verify level geometry before committing.
+7. `sag world tx --file <patch.ron> --verify 120` — commit atomically via speculative CoW verification.
+8. `sag pie verify --ticks 120` & `sag board ack 1 --note "Implemented & verified"` — verify CoW PIE and acknowledge board items.
 
 ## Conventions
-- Reference assets strictly via `slot://...` (`assets/slots.ron`).
+- Author reusable objects in `objects/<slug>/archetype.ron` (`ObjectArchetypeManifest` v2).
+- All Euler rotations use intrinsic **`EulerRot::YXZ` (`[yaw_deg, pitch_deg, roll_deg]`)**.
 - Bind tunable numbers via `@cfg.<field>` (`configs/*.ron`).
 - Read `volumes/<id>/volume.ron` + `brief.md` before modifying level geometry.
 "#;

@@ -1,0 +1,17 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "entry_pad",
+    display_name: "Entry Spawn Pad",
+    semantic_role: Spawn,
+    bounds_local: Aabb(min: (-1.25, 0.0, -1.25), max: (1.25, 0.12, 1.25)),
+    pivot: BottomCenter,
+    collider: Cylinder(radius: 1.25, half_height: 0.06),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Cylinder(segments: 24)),
+    ),
+    sockets: [
+        SocketDef(name: "spawn_point", translation: (0.0, 0.15, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://spawn/entry_pad"),
+)

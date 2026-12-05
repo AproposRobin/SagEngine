@@ -1,27 +1,36 @@
-//! `sag-director` — Native `wgpu 23` + `winit 0.30` + `egui 0.30` Viewport Information Bridge.
-//!
-//! Bridges human creative direction (Playtest Tuning Drawer, Informative Volumes, Object Notes /
-//! Revisers, Asset Slot Override Contract badges, Semantic Change-Ledger review/lock/revert, and
-//! CoW Timeline Scrubbing) with `sag-bus`, `sag-world`, `sag-config`, `sag-assets`, and `sag-render`.
+//! `sag-director` v2.0 — Native `wgpu 23` + `winit 0.30` + `egui 0.30` + `egui_dock 0.15`
+//! Dockable Studio Workspace, Mild Object Identity, 3D Gizmos, Dirty-Only Object Editor Preview,
+//! Engine Message Board, `1,000,000`-Entity Virtualized Scene Filter, and CoW Multi-PIE UX (`TDD-003`).
 //! Compiled out of shipping builds via feature gating in `sag-app`.
 
-pub mod connector_ui;
+pub mod dock;
+pub mod gizmo;
 pub mod launcher;
 pub mod overlay;
+pub mod scene_index;
 pub mod state;
 pub mod ui;
+pub mod undo;
 
-pub use connector_ui::{connector_pill_label, draw_connector_modal, ConnectorUiEvent};
+pub use dock::{DockTab, StudioDockWorkspace};
+pub use gizmo::{
+    apply_accumulated_gizmo_drag, build_gizmo_draw_spec, compute_drop_to_floor_position,
+    compute_gizmo_drag_rotation_deg, compute_gizmo_drag_scale, compute_gizmo_drag_translation,
+    compute_gizmo_world_scale, extract_volume_yaws, ray_pick_gizmo, ray_pick_oriented_volume,
+    GizmoSnapConfig, TransformMode, TransformSpace, ViewportRay,
+};
 pub use launcher::{
     draw_launcher_ui, LauncherAction, LauncherState, ProjectTemplate, RecentProject,
 };
 pub use overlay::{
     apply_director_theme, build_volume_overlays, compute_entity_highlight, EguiOverlayRenderer,
 };
+pub use scene_index::{EditorSceneIndex, PaletteEntry, PaletteEntryKind, VisibleSceneRow};
 pub use state::{
     volume_id_from_name, BridgeMode, DirectorAction, DirectorState, LayerVisibility, SelectMode,
 };
 pub use ui::{draw_director_ui, DirectorEntitySummary, DirectorViewSnapshot};
+pub use undo::{ActiveDragSession, EditorDelta, TransformRecord, UndoStack, MAX_UNDO_STEPS};
 
 #[cfg(test)]
 mod tests {
@@ -29,16 +38,21 @@ mod tests {
     use glam::Vec3;
     use sag_assets::{AssetRegistry, AssetSlot, AssetSlotManifest, SemanticRole};
     use sag_bus::{
-        ChangeLedgerEntry, EntityChangeKind, EntityChangeRecord, InformativeVolume,
-        ProjectRuntime, ReviewState, ReviserMessage, ReviserStatus, ReviserTarget, ReviserTicket,
-        VolumeConstraints, VolumeShape,
+        AgentWorkState, BoardAuthor, BoardMessage, ChangeLedgerEntry, EntityChangeKind,
+        EntityChangeRecord, FoldedBoardEntry, InformativeVolume, ProjectRuntime, ReviewState,
+        ReviserMessage, ReviserStatus, ReviserTarget, ReviserTicket, VolumeConstraints,
+        VolumeShape,
     };
     use sag_config::{ConfigDocument, ConfigFieldDef, ConfigStore, ConfigValue};
     use sag_render::{
-        RenderStats, HIGHLIGHT_HUMAN_LOCKED, HIGHLIGHT_NONE, HIGHLIGHT_SELECTED,
-        HIGHLIGHT_UNREVIEWED_ADDED, HIGHLIGHT_UNREVIEWED_MODIFIED,
+        CameraMode, CameraUniformData, GizmoAxisId, RenderStats, ViewportRect,
+        HIGHLIGHT_HUMAN_LOCKED, HIGHLIGHT_NONE, HIGHLIGHT_SELECTED, HIGHLIGHT_UNREVIEWED_ADDED,
+        HIGHLIGHT_UNREVIEWED_MODIFIED,
     };
-    use sag_world::{EntityId, LocalTransform, SemanticMeta, FLAG_HUMAN_LOCKED, FLAG_UNREVIEWED};
+    use sag_world::{
+        BodyKind, ColliderSpec, EntityId, LocalTransform, PhysicsBody, SemanticMeta,
+        FLAG_HUMAN_LOCKED, FLAG_UNREVIEWED,
+    };
     use std::collections::BTreeMap;
     use winit::keyboard::KeyCode;
 
@@ -119,7 +133,6 @@ mod tests {
         snap: &DirectorViewSnapshot<'_>,
         button_label: &str,
     ) -> Vec<DirectorAction> {
-        // Frame 1: lay out panels & locate target button center.
         let mut actions = Vec::new();
         for _ in 0..3 {
             let _ = ctx.run(headless_raw_input(Vec::new()), |c| {
@@ -129,7 +142,6 @@ mod tests {
         let out1 = ctx.run(headless_raw_input(Vec::new()), |c| {
             actions = draw_director_ui(c, state, snap);
         });
-        // Frame 2: stabilized layout (Windows settle after initial sizing pass).
         let out2 = ctx.run(headless_raw_input(Vec::new()), |c| {
             actions = draw_director_ui(c, state, snap);
         });
@@ -137,7 +149,6 @@ mod tests {
             .or_else(|| find_text_center(&out1.shapes, button_label))
             .unwrap_or_else(|| panic!("expected button '{button_label}' to be rendered in UI"));
 
-        // Frame 3: pointer move + primary press.
         let _ = ctx.run(
             headless_raw_input(vec![
                 egui::Event::PointerMoved(pos),
@@ -153,7 +164,6 @@ mod tests {
             },
         );
 
-        // Frame 4: primary release triggers egui button click.
         let _ = ctx.run(
             headless_raw_input(vec![
                 egui::Event::PointerMoved(pos),
@@ -174,7 +184,12 @@ mod tests {
     #[test]
     fn select_mode_and_new_state_defaults() {
         let state = DirectorState::new();
+        // v2.0 defaults to ViewportBrowse (BridgeMode::Designer) with Connect closed (`TDD-003` §1 & §3)
+        assert_eq!(state.mode, BridgeMode::Designer);
+        assert!(state.mode.is_viewport_browse());
+        assert!(!state.connect_open);
         assert_eq!(state.select_mode, SelectMode::Smart);
+        assert_eq!(state.transform_mode, TransformMode::Off);
         assert!(state.auto_lock_on_manual_edit);
         assert!(!state.show_revisers_panel);
     }
@@ -303,67 +318,281 @@ mod tests {
     }
 
     #[test]
-    fn director_state_mode_toggling_and_shortcuts() {
+    fn director_state_mode_toggling_and_rmb_gated_gizmo_shortcuts() {
         let mut state = DirectorState::new();
-        assert_eq!(state.mode, BridgeMode::Playtest);
-        assert!(!state.show_config_drawer);
-        assert!(!state.show_change_panel);
-        assert!(!state.show_volume_panel);
-        assert!(!state.show_controls_help);
-        assert_eq!(state.connector.provider, sag_bus::AiProviderKind::Ollama);
-        assert!(!state.show_chat_drawer);
-        assert!(state.chat_messages.is_empty());
-        assert!(!state.show_connector_modal);
-        assert!(state.available_models.is_empty());
-        assert!(!state.agent_busy);
-        assert!(state.agent_status_text.is_none());
-
-        // Slash toggles the chat drawer
-        assert!(state.handle_key_shortcut(KeyCode::Slash));
-        assert!(state.show_chat_drawer);
-        assert!(state.handle_key_shortcut(KeyCode::Slash));
-        assert!(!state.show_chat_drawer);
-
-        // Escape closes connector modal when open
-        state.show_connector_modal = true;
-        assert!(state.handle_key_shortcut(KeyCode::Escape));
-        assert!(!state.show_connector_modal);
-
-        // H toggles controls help in Playtest mode, Escape closes it
-        assert!(state.handle_key_shortcut(KeyCode::KeyH));
-        assert!(state.show_controls_help);
-        assert!(state.handle_key_shortcut(KeyCode::Escape));
-        assert!(!state.show_controls_help);
-
-        // Tab and F1 toggle Playtest <-> Designer
-        assert!(state.handle_key_shortcut(KeyCode::Tab));
         assert_eq!(state.mode, BridgeMode::Designer);
-        assert!(state.handle_key_shortcut(KeyCode::KeyH));
-        assert!(state.show_controls_help);
-        assert!(state.handle_key_shortcut(KeyCode::KeyH));
-        assert!(!state.show_controls_help);
-        assert!(state.handle_key_shortcut(KeyCode::F1));
-        assert_eq!(state.mode, BridgeMode::Playtest);
 
-        // F2 toggles config drawer in any mode
-        assert!(state.handle_key_shortcut(KeyCode::F2));
-        assert!(state.show_config_drawer);
+        // RMB held reserves W/E/R/Q exclusively for camera fly-mode (`TDD-003` Risk #5)!
+        assert_eq!(
+            state.handle_editor_shortcut(KeyCode::KeyW, false, false, true),
+            (false, None)
+        );
+        assert_eq!(state.transform_mode, TransformMode::Off);
+        assert!(!state.dock.has_tab(&DockTab::TransformPanel));
 
-        // C and V are ignored in Playtest mode so game controls aren't hijacked
-        assert!(!state.handle_key_shortcut(KeyCode::KeyC));
-        assert!(!state.handle_key_shortcut(KeyCode::KeyV));
+        // Unmodified W / E / R (without RMB) switches 3D Gizmo and mounts transient TransformPanel!
+        assert_eq!(
+            state.handle_editor_shortcut(KeyCode::KeyW, false, false, false),
+            (true, None)
+        );
+        assert_eq!(state.transform_mode, TransformMode::Move);
+        assert!(state.dock.has_tab(&DockTab::TransformPanel));
 
-        // In Designer mode, C and V toggle panels and Escape clears selection
-        state.toggle_mode();
-        assert!(state.handle_key_shortcut(KeyCode::KeyC));
-        assert!(state.show_change_panel);
-        assert!(state.handle_key_shortcut(KeyCode::KeyV));
-        assert!(state.show_volume_panel);
+        assert_eq!(
+            state.handle_editor_shortcut(KeyCode::KeyE, false, false, false),
+            (true, None)
+        );
+        assert_eq!(state.transform_mode, TransformMode::Rotate);
 
+        // First Esc exits TransformMode (unmounting TransformPanel) while keeping selection!
         state.select_entity(Some(42));
+        state.set_transform_mode(TransformMode::Scale);
+        assert!(state.dock.has_tab(&DockTab::TransformPanel));
+        assert!(state.handle_key_shortcut(KeyCode::Escape));
+        assert_eq!(state.transform_mode, TransformMode::Off);
+        assert!(!state.dock.has_tab(&DockTab::TransformPanel));
         assert_eq!(state.selected_entity, Some(42));
+
+        // Second Esc clears selection!
         assert!(state.handle_key_shortcut(KeyCode::Escape));
         assert_eq!(state.selected_entity, None);
+
+        // Ctrl+K opens Trigram Palette; Esc closes it
+        assert_eq!(
+            state.handle_editor_shortcut(KeyCode::KeyK, true, false, false),
+            (true, None)
+        );
+        assert!(state.show_palette);
+        assert!(state.handle_key_shortcut(KeyCode::Escape));
+        assert!(!state.show_palette);
+
+        // F5 launches CoW PIE -> Shift+F1 releases cursor -> Shift+Esc stops PIE!
+        let (handled, act) = state.handle_editor_shortcut(KeyCode::F5, false, false, false);
+        assert!(handled);
+        assert!(matches!(act, Some(DirectorAction::LaunchPie(_))));
+        assert_eq!(state.mode, BridgeMode::Playtest);
+
+        let (_, cur_act) = state.handle_editor_shortcut(KeyCode::F1, false, true, false);
+        assert_eq!(cur_act, Some(DirectorAction::ReleasePieCursor));
+
+        let (_, stop_act) = state.handle_editor_shortcut(KeyCode::Escape, false, true, false);
+        assert_eq!(stop_act, Some(DirectorAction::StopPie));
+        assert_eq!(state.mode, BridgeMode::Designer);
+    }
+
+    #[test]
+    fn dock_workspace_preserves_75_pct_main_viewport_and_mild_identity() {
+        let mut runtime = ProjectRuntime::new_empty("dock_test");
+        let eid = runtime.world.spawn();
+        runtime
+            .world
+            .set_semantic_meta(
+                eid,
+                SemanticMeta {
+                    name: "Courtyard Pillar".to_string(),
+                    role: "Cover".to_string(),
+                    slot_id: String::new(),
+                    volume_id: None,
+                    blueprint_id: None,
+                    config_refs: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        apply_director_theme(&ctx);
+        let snap = DirectorViewSnapshot::from_runtime(
+            &runtime,
+            Some(eid.raw()),
+            60.0,
+            RenderStats::default(),
+            false,
+        );
+        let mut state = DirectorState::new();
+        state.select_entity(Some(eid.raw()));
+
+        // Default layout (no sidebars open): MainViewport clear area must be >= 75% of 1280x720!
+        let out = ctx.run(headless_raw_input(Vec::new()), |c| {
+            let _ = draw_director_ui(c, &mut state, &snap);
+        });
+        let vp = state.main_viewport_rect.expect("MainViewport rect recorded");
+        let area_ratio = (vp.width as f32 * vp.height as f32) / (1280.0 * 720.0);
+        assert!(
+            area_ratio >= 0.75,
+            "expected >= 75% clear MainViewport area, got {:.1}% ({vp:?})",
+            area_ratio * 100.0
+        );
+        // Mild Object Identity in ViewportBrowse MUST NOT render transform sliders (`Uniform:`)
+        assert!(find_text_center(&out.shapes, "Uniform:").is_none());
+
+        // Entering Move (W) mounts TransformPanel cleanly while keeping right split at 0.78
+        state.set_transform_mode(TransformMode::Move);
+        let out_tf = ctx.run(headless_raw_input(Vec::new()), |c| {
+            let _ = draw_director_ui(c, &mut state, &snap);
+        });
+        assert!(find_text_center(&out_tf.shapes, "Uniform:").is_some());
+    }
+
+    #[test]
+    fn undo_stack_two_phase_drag_coalesces_and_caps_256_steps() {
+        let mut undo = UndoStack::new();
+        let t0 = TransformRecord {
+            position: [0.0, 0.0, 0.0],
+            rotation_ypr_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+
+        // Simulate 120 frames of interactive gizmo drag: 0 undo entries while held!
+        for frame in 1..=120 {
+            let cur = TransformRecord {
+                position: [frame as f32 * 0.1, 0.0, 0.0],
+                ..t0
+            };
+            undo.begin_or_update_drag(vec![7], vec![t0], vec![cur]);
+            assert_eq!(undo.undo_len(), 0);
+        }
+        let committed = undo.end_drag().expect("coalesced delta on release");
+        assert_eq!(undo.undo_len(), 1);
+        if let EditorDelta::TransformBatch { before, after, .. } = committed {
+            assert_eq!(before[0].position, [0.0, 0.0, 0.0]);
+            assert!((after[0].position[0] - 12.0).abs() < 1e-4);
+        } else {
+            panic!("expected TransformBatch");
+        }
+
+        // Ctrl+Z returns inverse (back to [0,0,0]), Ctrl+Y restores [12,0,0]
+        let inv = undo.undo().unwrap();
+        if let EditorDelta::TransformBatch { after, .. } = inv {
+            assert_eq!(after[0].position, [0.0, 0.0, 0.0]);
+        }
+        let fwd = undo.redo().unwrap();
+        if let EditorDelta::TransformBatch { after, .. } = fwd {
+            assert!((after[0].position[0] - 12.0).abs() < 1e-4);
+        }
+
+        // Push 300 deltas -> bounded to 256 (`MAX_UNDO_STEPS`)
+        for i in 0..300 {
+            undo.push(EditorDelta::ConfigTune {
+                config: "movement".to_string(),
+                field: "speed".to_string(),
+                before: ConfigValue::Float(i as f64),
+                after: ConfigValue::Float((i + 1) as f64),
+            });
+        }
+        assert_eq!(undo.undo_len(), MAX_UNDO_STEPS);
+    }
+
+    #[test]
+    fn gizmo_ray_picker_oriented_volume_yaw_and_raycast_drop_to_floor() {
+        // 1. Tier-1 analytical gizmo handle picking
+        let cam = CameraUniformData {
+            position: Vec3::new(0.0, 2.0, 8.0),
+            target: Vec3::new(0.0, 0.0, 0.0),
+            up: Vec3::Y,
+            mode: CameraMode::default(),
+        };
+        let gizmo = build_gizmo_draw_spec(
+            cam.position,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            TransformMode::Move,
+            TransformSpace::World,
+            GizmoAxisId::None,
+        )
+        .unwrap();
+        let x_tip = gizmo.origin + Vec3::X * (gizmo.world_scale * 0.7);
+        let ray_x = ViewportRay {
+            origin: cam.position,
+            dir: (x_tip - cam.position).normalize(),
+        };
+        assert_eq!(ray_pick_gizmo(ray_x, &gizmo), GizmoAxisId::X);
+
+        // 2. Tier-2 rotated `45°` `OrientedBox` picking (`yaw_deg` preserved!)
+        let mut vols = BTreeMap::new();
+        vols.insert(
+            "vol/angled".to_string(),
+            InformativeVolume {
+                id: "vol/angled".to_string(),
+                name: "Angled".to_string(),
+                shape: VolumeShape::OrientedBox {
+                    center: [0.0, 1.0, 0.0],
+                    half_extents: [4.0, 1.0, 0.5],
+                    yaw_deg: 45.0,
+                },
+                brief_path: "brief.md".to_string(),
+                ref_images: Vec::new(),
+                constraints: VolumeConstraints::default(),
+                locked: false,
+            },
+        );
+        assert_eq!(extract_volume_yaws(&vols).get("vol/angled"), Some(&45.0));
+        // Point (2.4, 1.0, -2.4) lies along the 45° rotated +X axis (outside unrotated Z=[-0.5..0.5]!)
+        let angled_pt = Vec3::new(2.4, 1.0, -2.4);
+        let ray_vol = ViewportRay {
+            origin: Vec3::new(2.4, 10.0, -2.4),
+            dir: Vec3::NEG_Y,
+        };
+        assert_eq!(
+            ray_pick_oriented_volume(ray_vol, &vols).map(|(id, _)| id),
+            Some("vol/angled".to_string()),
+            "45° rotated volume must hit at {angled_pt:?}"
+        );
+
+        // 3. Viewport-relative ray unprojection (`(cursor - rect.min)`)
+        let vp_rect = ViewportRect {
+            x: 200,
+            y: 40,
+            width: 800,
+            height: 600,
+        };
+        let center_ray = ViewportRay::from_viewport_pixel(&cam, vp_rect, 600.0, 340.0).unwrap();
+        let forward = (cam.target - cam.position).normalize();
+        assert!(center_ray.dir.dot(forward) > 0.999);
+
+        // 4. Raycast + AABB-bottom Drop to Floor onto an elevated platform (`top y = 2.0`)
+        let mut rt = ProjectRuntime::new_empty("drop_test");
+        let platform = rt.world.spawn();
+        rt.world
+            .set_local_transform(platform, LocalTransform::from_position(Vec3::new(0.0, 1.5, 0.0)))
+            .unwrap();
+        rt.world
+            .set_physics_body(
+                platform,
+                PhysicsBody {
+                    kind: BodyKind::Static,
+                    collider: ColliderSpec::Box {
+                        half_extents: Vec3::new(5.0, 0.5, 5.0),
+                    },
+                    ccd: false,
+                },
+            )
+            .unwrap();
+
+        let crate_ent = rt.world.spawn();
+        rt.world
+            .set_local_transform(crate_ent, LocalTransform::from_position(Vec3::new(0.0, 8.0, 0.0)))
+            .unwrap();
+        rt.world
+            .set_physics_body(
+                crate_ent,
+                PhysicsBody {
+                    kind: BodyKind::Static,
+                    collider: ColliderSpec::Box {
+                        half_extents: Vec3::new(0.5, 0.6, 0.5),
+                    },
+                    ccd: false,
+                },
+            )
+            .unwrap();
+        rt.physics.rebuild_from_world(&rt.world);
+
+        let dropped =
+            compute_drop_to_floor_position(&rt.world, &rt.physics, &rt.assets, crate_ent).unwrap();
+        // Platform top is 1.5 + 0.5 = 2.0; crate half-height is 0.6 -> center rests at y = 2.6!
+        assert!(
+            (dropped[1] - 2.6).abs() < 1e-3,
+            "expected crate bottom on platform top (center y=2.6), got {dropped:?}"
+        );
     }
 
     #[test]
@@ -405,7 +634,6 @@ mod tests {
             },
         ];
 
-        // 1. Selected beats everything (even across flag-bit differences via canonical matching)
         assert_eq!(
             compute_entity_highlight(
                 locked_eid.raw(),
@@ -416,8 +644,6 @@ mod tests {
             ),
             HIGHLIGHT_SELECTED
         );
-
-        // 2. UnreviewedAdded beats UnreviewedModified and HumanLocked
         assert_eq!(
             compute_entity_highlight(
                 locked_eid.raw(),
@@ -429,7 +655,6 @@ mod tests {
             HIGHLIGHT_UNREVIEWED_ADDED
         );
 
-        // 3. Once batch 1 is acknowledged, UnreviewedModified beats HumanLocked
         let mut ledger_mod_only = ledger.clone();
         ledger_mod_only[0].review_state = ReviewState::Acknowledged;
         assert_eq!(
@@ -443,7 +668,6 @@ mod tests {
             HIGHLIGHT_UNREVIEWED_MODIFIED
         );
 
-        // 4. Disabling change_glow layer falls through to HumanLocked
         let no_glow = LayerVisibility {
             change_glow: false,
             ..layers
@@ -459,7 +683,6 @@ mod tests {
             HIGHLIGHT_HUMAN_LOCKED
         );
 
-        // 5. All batches acknowledged and unlocked -> HIGHLIGHT_NONE
         let mut ledger_ack = ledger;
         for entry in &mut ledger_ack {
             entry.review_state = ReviewState::Acknowledged;
@@ -506,10 +729,8 @@ mod tests {
             },
         );
 
-        // Hidden layer produces zero overlays
         assert!(build_volume_overlays(&volumes, Some("vol/courtyard"), false).is_empty());
 
-        // Visible layer produces deterministic sorted overlays matching BTreeMap order
         let overlays = build_volume_overlays(&volumes, Some("vol/courtyard"), true);
         assert_eq!(overlays.len(), 2);
         assert_eq!(overlays[0].volume_id, "vol/courtyard");
@@ -528,7 +749,6 @@ mod tests {
         let mut runtime = ProjectRuntime::new_empty("test_project");
         runtime.configs = sample_config_store();
 
-        // Populate an asset slot & entity
         let mut manifest = AssetSlotManifest::new();
         manifest.slots.insert(
             "slot://env/low_cover".to_string(),
@@ -606,12 +826,24 @@ mod tests {
             },
         );
 
+        let board = vec![FoldedBoardEntry {
+            seq: 1,
+            timestamp_utc: 1_700_000_000,
+            author: BoardAuthor::CliAgent("claude-code".to_string()),
+            payload: BoardMessage::AgentStatus {
+                agent_id: "claude-code".to_string(),
+                state: AgentWorkState::Thinking,
+                active_seq: None,
+                summary: "Inspecting courtyard".to_string(),
+            },
+            acked_by: Vec::new(),
+            ack_notes: Vec::new(),
+        }];
+
         let ctx = egui::Context::default();
         apply_director_theme(&ctx);
 
-        // 1. Smoke test Playtest mode + Config Drawer + Ledger toast observation
         let mut state = DirectorState::new();
-        state.show_config_drawer = true;
         state.observe_ledger_updates(&runtime.ledger);
         assert!(state.toast_message.is_some());
 
@@ -625,39 +857,43 @@ mod tests {
                 instance_count: 18,
                 gpu_mesh_count: 6,
             },
-            true,
-        );
-        let _ = ctx.run(headless_raw_input(Vec::new()), |c| {
-            let _ = draw_director_ui(c, &mut state, &snap);
-        });
+            false,
+        )
+        .with_board_entries(&board);
 
-        // 2. Designer mode: clicking "Capture Vision" emits RequestVisionCapture
-        state.mode = BridgeMode::Designer;
-        state.show_config_drawer = false;
+        // 1. Clicking "Connect: Closed" toggles Open Engine for Connect
+        let conn_actions = run_headless_click(&ctx, &mut state, &snap, "Connect: Closed");
+        assert!(conn_actions.contains(&DirectorAction::SetConnectOpen(true)));
+
+        // 2. Clicking "Capture Vision" emits RequestVisionCapture
         let vision_actions = run_headless_click(&ctx, &mut state, &snap, "Capture Vision");
-        assert!(
-            vision_actions.contains(&DirectorAction::RequestVisionCapture),
-            "expected RequestVisionCapture action, got: {vision_actions:?}"
-        );
+        assert!(vision_actions.contains(&DirectorAction::RequestVisionCapture));
 
-        // 3. Designer mode: clicking "Save Reviser" on selected entity emits CreateReviser
+        // 3. Mild Object Identity chip: "Save Reviser" & "Send to Agent Now"
         state.select_entity(Some(eid.raw()));
         state.note_draft = "Widen cover by 0.5m for dash clearance".to_string();
         let rev_actions = run_headless_click(&ctx, &mut state, &snap, "Save Reviser");
-        assert!(
-            rev_actions.iter().any(|a| matches!(
-                a,
-                DirectorAction::CreateReviser {
-                    target: ReviserTarget::Entity(id),
-                    dispatch_now: false,
-                    ..
-                } if *id == eid.raw()
-            )),
-            "expected CreateReviser action, got: {rev_actions:?}"
-        );
-        assert!(state.note_draft.is_empty());
+        assert!(rev_actions.iter().any(|a| matches!(
+            a,
+            DirectorAction::CreateReviser {
+                target: ReviserTarget::Entity(id),
+                dispatch_now: false,
+                ..
+            } if *id == eid.raw()
+        )));
 
-        // 4. Designer mode: clicking "Create / Save Volume" emits CreateVolume
+        state.note_draft = "Move cover 1m north".to_string();
+        let send_actions = run_headless_click(&ctx, &mut state, &snap, "Send to Agent Now");
+        assert!(send_actions.iter().any(|a| matches!(
+            a,
+            DirectorAction::CreateReviser {
+                target: ReviserTarget::Entity(id),
+                dispatch_now: true,
+                ..
+            } if *id == eid.raw()
+        )));
+
+        // 4. Volumes Dock: "Create / Save Volume" emits CreateVolume
         state.selected_entity = None;
         state.show_volume_panel = true;
         state.new_volume_name = "Sunken Courtyard".to_string();
@@ -668,109 +904,50 @@ mod tests {
             60.0,
             RenderStats::default(),
             false,
-        );
+        )
+        .with_board_entries(&board);
         let vol_actions =
             run_headless_click(&ctx, &mut state, &snap_no_ent, "Create / Save Volume");
-        assert!(
-            vol_actions.iter().any(|a| matches!(
-                a,
-                DirectorAction::CreateVolume(vol, brief)
-                    if vol.id == "vol/sunken_courtyard" && brief.contains("Courtyard")
-            )),
-            "expected CreateVolume action, got: {vol_actions:?}"
-        );
+        assert!(vol_actions.iter().any(|a| matches!(
+            a,
+            DirectorAction::CreateVolume(vol, brief)
+                if vol.id == "vol/sunken_courtyard" && brief.contains("Courtyard")
+        )));
 
-        // 5. Designer mode: clicking "Acknowledge" in Change-Ledger emits AcknowledgeBatch(14)
+        // 5. Change-Ledger Dock: "Acknowledge" emits AcknowledgeBatch(14)
         state.show_volume_panel = false;
         state.selected_volume = None;
         state.show_change_panel = true;
-        state.show_timeline = true;
         let ack_actions = run_headless_click(&ctx, &mut state, &snap_no_ent, "Acknowledge");
-        assert!(
-            ack_actions.contains(&DirectorAction::AcknowledgeBatch(14)),
-            "expected AcknowledgeBatch(14), got: {ack_actions:?}"
-        );
+        assert!(ack_actions.contains(&DirectorAction::AcknowledgeBatch(14)));
 
-        // 6. Revisers Panel: Run Agent on Open Reviser emits DispatchReviser wired to active connector
+        // 6. Message Board Dock: "Post Prompt to Board" emits PostBoardPrompt
         state.show_change_panel = false;
-        state.show_timeline = false;
-        state.show_revisers_panel = true;
-        state.available_models = vec![
-            "llama3.1:8b".to_string(),
-            "qwen2.5-coder:14b".to_string(),
-        ];
-        state.connector.endpoint = "http://localhost:11434".to_string();
-        state.connector.model = "qwen2.5-coder:14b".to_string();
-        state.show_chat_drawer = false;
+        state.show_board_panel = true;
+        state.board_prompt_draft = "Add sniper balcony overlooking north exit".to_string();
+        let board_actions =
+            run_headless_click(&ctx, &mut state, &snap_no_ent, "Post Prompt to Board");
+        assert!(board_actions.iter().any(|a| matches!(
+            a,
+            DirectorAction::PostBoardPrompt { prompt_markdown, .. }
+                if prompt_markdown.contains("sniper balcony")
+        )));
+        state.show_board_panel = false;
 
-        let dispatch_actions = run_headless_click(
-            &ctx,
-            &mut state,
-            &snap_no_ent,
-            "Run Agent on Open Reviser",
-        );
-        assert!(
-            dispatch_actions.contains(&DirectorAction::DispatchReviser {
-                reviser_id: "rev_0001".to_string(),
-                endpoint: "http://localhost:11434".to_string(),
-                model: "qwen2.5-coder:14b".to_string(),
-            }),
-            "expected DispatchReviser action, got: {dispatch_actions:?}"
-        );
-        state.show_revisers_panel = false;
+        // 7. Play (F5) launches PIE -> Stop PIE returns to Designer
+        let pie_actions = run_headless_click(&ctx, &mut state, &snap_no_ent, "Play (F5)");
+        assert!(pie_actions
+            .iter()
+            .any(|a| matches!(a, DirectorAction::LaunchPie(_))));
+        assert_eq!(state.mode, BridgeMode::Playtest);
 
-        // 7. Send to Agent Now on Object Direction Card emits CreateReviser with dispatch_now: true
-        state.select_entity(Some(eid.raw()));
-        state.note_draft = "Move cover 1m north".to_string();
-        let send_actions = run_headless_click(&ctx, &mut state, &snap, "Send to Agent Now");
-        assert!(
-            send_actions.iter().any(|a| matches!(
-                a,
-                DirectorAction::CreateReviser {
-                    target: ReviserTarget::Entity(id),
-                    dispatch_now: true,
-                    ..
-                } if *id == eid.raw()
-            )),
-            "expected CreateReviser(dispatch_now: true), got: {send_actions:?}"
-        );
+        let stop_actions = run_headless_click(&ctx, &mut state, &snap_no_ent, "Stop PIE");
+        assert!(stop_actions.contains(&DirectorAction::StopPie));
+        assert_eq!(state.mode, BridgeMode::Designer);
 
-        // 8. Controls Help overlay & busy spinner render cleanly (2 frames so anchored Window settles)
-        state.agent_busy = true;
-        state.agent_status_text = Some("Running local LLM...".to_string());
-        state.show_controls_help = true;
-        let _ = ctx.run(headless_raw_input(Vec::new()), |c| {
-            let _ = draw_director_ui(c, &mut state, &snap_no_ent);
-        });
-        let out_help = ctx.run(headless_raw_input(Vec::new()), |c| {
-            let _ = draw_director_ui(c, &mut state, &snap_no_ent);
-        });
-        assert!(
-            find_text_center(&out_help.shapes, "Viewport Controls (H)").is_some(),
-            "expected Controls Help window title to render"
-        );
-        assert!(
-            find_text_center(&out_help.shapes, "Agent working... (Running local LLM...)").is_some(),
-            "expected spinning Agent working badge to render"
-        );
-
-        // 9. Clicking "Controls (H)" in Playtest corner badge toggles Controls Help
-        state.mode = BridgeMode::Playtest;
-        state.show_controls_help = false;
-        let _ = run_headless_click(&ctx, &mut state, &snap_no_ent, "Controls (H)");
-        assert!(
-            state.show_controls_help,
-            "expected Playtest Controls (H) button to open Controls Help overlay"
-        );
-
-        // 10. Clicking "Projects" in Designer top bar emits ReturnToLauncher
-        state.mode = BridgeMode::Designer;
-        state.show_controls_help = false;
+        // 8. Projects button emits ReturnToLauncher
         let proj_actions = run_headless_click(&ctx, &mut state, &snap_no_ent, "Projects");
-        assert!(
-            proj_actions.contains(&DirectorAction::ReturnToLauncher),
-            "expected ReturnToLauncher action, got: {proj_actions:?}"
-        );
+        assert!(proj_actions.contains(&DirectorAction::ReturnToLauncher));
     }
 
     fn run_headless_launcher_click(
@@ -840,7 +1017,7 @@ mod tests {
             "C:/Projects",
         );
         state.new_name = "neon_citadel".to_string();
-        state.new_template = ProjectTemplate::EmptySandbox3D;
+        state.new_template = ProjectTemplate::OpenWorldTerrain3D;
         state.error_banner = Some("Sample warning".to_string());
 
         assert_eq!(
@@ -860,7 +1037,7 @@ mod tests {
             Some(LauncherAction::CreateProject {
                 name: "neon_citadel".to_string(),
                 parent_dir: std::path::PathBuf::from("C:/Projects"),
-                template: ProjectTemplate::EmptySandbox3D,
+                template: ProjectTemplate::OpenWorldTerrain3D,
             })
         );
         assert_eq!(
@@ -868,124 +1045,6 @@ mod tests {
             None
         );
         assert!(state.error_banner.is_none());
-
-        // Clicking the header AI Connector pill opens the shared connector modal
-        let pill = connector_pill_label(&state.connector);
-        let _ = run_headless_launcher_click(&ctx, &mut state, &pill);
-        assert!(state.show_connector_modal);
-
-        // Clicking Test Connection / Refresh Models / Save inside the launcher modal emits LauncherActions
-        assert!(matches!(
-            run_headless_launcher_click(&ctx, &mut state, "Refresh Models"),
-            Some(LauncherAction::DiscoverConnectorModels(_))
-        ));
-        assert!(matches!(
-            run_headless_launcher_click(&ctx, &mut state, "Test Connection"),
-            Some(LauncherAction::TestConnector(_))
-        ));
-        assert!(matches!(
-            run_headless_launcher_click(&ctx, &mut state, "Save"),
-            Some(LauncherAction::SaveConnectorConfig(_))
-        ));
-        assert!(!state.show_connector_modal);
-    }
-
-    #[test]
-    fn headless_byoai_connector_modal_and_chat_drawer() {
-        let mut runtime = ProjectRuntime::new_empty("chat_test");
-        let eid = runtime.world.spawn();
-        runtime
-            .world
-            .set_semantic_meta(
-                eid,
-                SemanticMeta {
-                    name: "Bunker Wall".to_string(),
-                    role: "Cover".to_string(),
-                    slot_id: String::new(),
-                    volume_id: None,
-                    blueprint_id: None,
-                    config_refs: Vec::new(),
-                },
-            )
-            .unwrap();
-
-        let snap = DirectorViewSnapshot::from_runtime(
-            &runtime,
-            Some(eid.raw()),
-            60.0,
-            RenderStats::default(),
-            false,
-        );
-        let ctx = egui::Context::default();
-        apply_director_theme(&ctx);
-
-        let mut state = DirectorState::new();
-        state.mode = BridgeMode::Designer;
-        state.camera_look_target = Some([3.0, 0.0, -5.0]);
-        state.daemon_addr_display = Some("127.0.0.1:41234".to_string());
-
-        let summary = ui::chat_context_summary(&state, &snap);
-        assert!(summary.contains("Bunker Wall [Cover]"));
-        assert!(summary.contains("(3.0, 0.0, -5.0)"));
-
-        // 1. Clicking "AI Chat (/)" in Designer top bar opens the Chat Drawer
-        let _ = run_headless_click(&ctx, &mut state, &snap, "AI Chat (/)");
-        assert!(state.show_chat_drawer);
-
-        // 2. Empty-state quick-action chip emits SendEngineChat
-        let chip_actions =
-            run_headless_click(&ctx, &mut state, &snap, "Audit level reachability");
-        assert!(chip_actions.contains(&DirectorAction::SendEngineChat {
-            text: "Audit level reachability".to_string(),
-        }));
-
-        // 3. Typing draft + clicking Send emits SendEngineChat and clears draft
-        state.chat_draft = "Add two pillars near the courtyard".to_string();
-        let send_actions = run_headless_click(&ctx, &mut state, &snap, "Send");
-        assert!(send_actions.contains(&DirectorAction::SendEngineChat {
-            text: "Add two pillars near the courtyard".to_string(),
-        }));
-        assert!(state.chat_draft.is_empty());
-
-        // 4. Agent message with batch_id renders inline Acknowledge / Revert actions
-        state.chat_messages.push(sag_bus::EngineChatMessage {
-            id: 1,
-            role: sag_bus::ChatRole::Agent,
-            text: "Placed 2 pillars.".to_string(),
-            context_tag: Some("Selected: Bunker Wall".to_string()),
-            batch_id: Some(7),
-            affected_count: 2,
-            verified_ticks: 60,
-            timestamp_utc: 1_700_000_000,
-        });
-        let ack_actions = run_headless_click(&ctx, &mut state, &snap, "Acknowledge");
-        assert!(ack_actions.contains(&DirectorAction::AcknowledgeBatch(7)));
-        let rev_actions = run_headless_click(&ctx, &mut state, &snap, "Revert");
-        assert!(rev_actions.contains(&DirectorAction::RevertBatch(7)));
-
-        // 5. Clear button emits ClearEngineChat
-        let clear_actions = run_headless_click(&ctx, &mut state, &snap, "Clear");
-        assert!(clear_actions.contains(&DirectorAction::ClearEngineChat));
-
-        // 6. Clicking "AI: <Provider>" in Designer top bar opens Connector Modal & emits Save/Test/Discover
-        state.show_chat_drawer = false;
-        let ai_btn = format!("AI: {}", state.connector.provider.label());
-        let _ = run_headless_click(&ctx, &mut state, &snap, &ai_btn);
-        assert!(state.show_connector_modal);
-        let test_actions = run_headless_click(&ctx, &mut state, &snap, "Test Connection");
-        assert!(test_actions
-            .iter()
-            .any(|a| matches!(a, DirectorAction::TestConnector(_))));
-        let save_actions = run_headless_click(&ctx, &mut state, &snap, "Save");
-        assert!(save_actions
-            .iter()
-            .any(|a| matches!(a, DirectorAction::SaveConnectorConfig(_))));
-        assert!(!state.show_connector_modal);
-
-        // 7. ExternalAgent snippet embeds active daemon address
-        let snippet = connector_ui::external_agent_snippet(state.daemon_addr_display.as_deref());
-        assert!(snippet.contains("127.0.0.1:41234"));
-        assert!(snippet.contains("sag --project . state"));
     }
 
     #[test]
@@ -1005,7 +1064,11 @@ mod tests {
         // Companion `rev_0001.ron` (`Entity(15)`) and `ledger.jsonl` (`entity_id: 15`) must upgrade to `gen == 1`!
         let rev = rt.revisers.get("rev_0001").expect("rev_0001 loaded");
         assert_eq!(rev.target, ReviserTarget::Entity(exit_gate.raw()));
-        let batch_2 = rt.ledger.iter().find(|e| e.batch_id == 2).expect("batch 2 loaded");
+        let batch_2 = rt
+            .ledger
+            .iter()
+            .find(|e| e.batch_id == 2)
+            .expect("batch 2 loaded");
         assert_eq!(batch_2.affected_entities[0].entity_id, exit_gate.raw());
 
         // Highlight glow must detect `UnreviewedModified` on `ExitGate`
@@ -1031,11 +1094,324 @@ mod tests {
         let first_id = q["entities"][0]["id"].as_u64().unwrap();
         assert_eq!(first_id, exit_gate.raw());
 
-        // `acknowledge_batch(2)` clears `FLAG_UNREVIEWED` on `ExitGate` (detach `project_root` so sample files on disk stay untouched!)
+        // `acknowledge_batch(2)` clears `FLAG_UNREVIEWED` on `ExitGate`
         rt.project_root = std::path::PathBuf::new();
         let _ = rt.world.set_flag(exit_gate, FLAG_UNREVIEWED).unwrap();
         assert!(rt.world.is_unreviewed(exit_gate));
         rt.acknowledge_batch(2).expect("acknowledge batch 2");
         assert!(!rt.world.is_unreviewed(exit_gate));
+    }
+
+    #[test]
+    #[ignore = "Quantitative Phase 2C release benchmark: 1,000,000-entity sag-director UI <= 0.40 ms & Ctrl+K < 0.50 ms"]
+    fn bench_1m_entities_director_ui_under_400us() {
+        let mut rt = ProjectRuntime::new_empty("bench_1m_director");
+        for i in 0..1_000_000_usize {
+            let e = rt.world.spawn();
+            let _ = rt.world.set_local_transform(
+                e,
+                LocalTransform::from_position(Vec3::new((i % 1000) as f32, 0.0, (i / 1000) as f32)),
+            );
+            if i < 64 {
+                let _ = rt.world.set_semantic_meta(
+                    e,
+                    SemanticMeta {
+                        name: format!("Landmark_{i}"),
+                        role: "Structure".to_string(),
+                        slot_id: "slot://env/courtyard_pillar".to_string(),
+                        volume_id: None,
+                        blueprint_id: None,
+                        config_refs: Vec::new(),
+                    },
+                );
+            }
+        }
+        assert_eq!(rt.world.entity_count(), 1_000_000);
+
+        let mut scene_index = EditorSceneIndex::new();
+        scene_index.sync_if_needed(&rt);
+
+        // 1. Measure Ctrl+K trigram search latency (< 0.50 ms)
+        let t_pal = std::time::Instant::now();
+        for _ in 0..100 {
+            let hits = scene_index.search_palette("landmark_42", 16);
+            std::hint::black_box(hits);
+        }
+        let avg_palette_ms = t_pal.elapsed().as_secs_f64() * 1000.0 / 100.0;
+
+        // 2. Measure full draw_director_ui (with SceneFilter Pro Dock open via virtualized show_rows!)
+        let ctx = egui::Context::default();
+        apply_director_theme(&ctx);
+        let mut state = DirectorState::new();
+        state.dock.open_or_focus_tab(DockTab::SceneFilter);
+
+        // Warm up layout cache (2 frames)
+        for _ in 0..2 {
+            scene_index.sync_if_needed(&rt);
+            let snap = DirectorViewSnapshot::from_runtime_indexed(
+                &rt,
+                &scene_index,
+                &[],
+                None,
+                120.0,
+                RenderStats::default(),
+            );
+            let _ = ctx.run(headless_raw_input(Vec::new()), |c| {
+                let _ = draw_director_ui(c, &mut state, &snap);
+            });
+        }
+
+        let frames = 50_u32;
+        let t_ui = std::time::Instant::now();
+        for _ in 0..frames {
+            scene_index.sync_if_needed(&rt);
+            let snap = DirectorViewSnapshot::from_runtime_indexed(
+                &rt,
+                &scene_index,
+                &[],
+                None,
+                120.0,
+                RenderStats::default(),
+            );
+            let _ = ctx.run(headless_raw_input(Vec::new()), |c| {
+                let acts = draw_director_ui(c, &mut state, &snap);
+                std::hint::black_box(acts);
+            });
+        }
+        let avg_ui_ms = t_ui.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "[BENCH] 1,000,000-entity sag-director UI: avg_ui={avg_ui_ms:.4} ms (gate <= 0.40 ms), ctrl_k_trigram={avg_palette_ms:.4} ms (gate < 0.50 ms)"
+        );
+
+        assert!(
+            avg_palette_ms < 0.50,
+            "Ctrl+K trigram search exceeded 0.50 ms: {avg_palette_ms:.4} ms"
+        );
+        assert!(
+            avg_ui_ms <= 0.40,
+            "1M-entity sag-director UI frame exceeded 0.40 ms: {avg_ui_ms:.4} ms"
+        );
+    }
+
+    #[test]
+    fn clamp_floating_windows_recovers_offscreen_monitor_docks_and_rotate_scale_gizmos_work() {
+        let mut ws = StudioDockWorkspace::new_default();
+        let surf = ws.dock_state.add_window(vec![DockTab::RevisersPanel]);
+        ws.dock_state
+            .get_window_state_mut(surf)
+            .unwrap()
+            .set_position(egui::pos2(5000.0, 3000.0))
+            .set_size(egui::vec2(400.0, 300.0));
+
+        // Render one frame on a huge virtual desktop so `screen_rect` is recorded at (5000, 3000),
+        // then simulate unplugging the secondary monitor (1920x1080 primary work area)!
+        let ctx = egui::Context::default();
+        let mut big_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(6000.0, 4000.0),
+            )),
+            ..Default::default()
+        };
+        let mut state = DirectorState::new();
+        state.dock = ws;
+        state.sync_flags_from_dock();
+        let rt = ProjectRuntime::new_empty("test_proj");
+        let mut idx = EditorSceneIndex::new();
+        idx.sync_if_needed(&rt);
+        let snap = DirectorViewSnapshot::from_runtime_indexed(
+            &rt,
+            &idx,
+            &[],
+            None,
+            60.0,
+            RenderStats::default(),
+        );
+        let _ = ctx.run(big_input.clone(), |c| {
+            let _ = draw_director_ui(c, &mut state, &snap);
+        });
+        big_input.events.clear();
+
+        let primary = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        state.dock.clamp_floating_windows(primary);
+        let mut small_input = egui::RawInput {
+            screen_rect: Some(primary),
+            ..Default::default()
+        };
+        let _ = ctx.run(small_input.clone(), |c| {
+            let _ = draw_director_ui(c, &mut state, &snap);
+        });
+        small_input.events.clear();
+
+        let clamped_rect = state
+            .dock
+            .dock_state
+            .get_window_state(surf)
+            .unwrap()
+            .rect();
+        assert!(
+            clamped_rect.max.x <= 1920.5 && clamped_rect.max.y <= 1080.5,
+            "off-screen floating window must clamp inside primary work area, got {clamped_rect:?}"
+        );
+
+        // Verify 3D Rotate (E) and Scale (R) gizmo drag helpers update YPR degrees and scale cleanly!
+        let cam = CameraUniformData {
+            position: Vec3::new(0.0, 4.0, 10.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            mode: CameraMode::default(),
+        };
+        let vp = ViewportRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let rot_spec = build_gizmo_draw_spec(
+            cam.position,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            TransformMode::Rotate,
+            TransformSpace::World,
+            GizmoAxisId::Y,
+        )
+        .unwrap();
+        let next_rot = compute_gizmo_drag_rotation_deg(
+            &rot_spec,
+            [0.0, 0.0, 0.0],
+            glam::Vec2::new(40.0, 0.0),
+            GizmoSnapConfig::default(),
+        );
+        assert!(
+            next_rot[0].abs() > 5.0,
+            "dragging Y rotate ring must yaw entity, got {next_rot:?}"
+        );
+
+        let scale_spec = build_gizmo_draw_spec(
+            cam.position,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            TransformMode::Scale,
+            TransformSpace::World,
+            GizmoAxisId::X,
+        )
+        .unwrap();
+        let next_scale = compute_gizmo_drag_scale(
+            &cam,
+            vp,
+            &scale_spec,
+            Vec3::ONE,
+            glam::Vec2::new(60.0, 0.0),
+            GizmoSnapConfig::default(),
+        );
+        assert!(
+            next_scale.x > 1.05 && (next_scale.y - 1.0).abs() < 1e-4,
+            "dragging X scale handle must scale X without distorting Y, got {next_scale:?}"
+        );
+    }
+
+    #[test]
+    fn accumulated_gizmo_drag_steps_smoothly_under_subpixel_snapping_and_tab_f1_launch_cow_pie() {
+        let cam = CameraUniformData {
+            position: Vec3::new(0.0, 4.0, 12.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            mode: CameraMode::default(),
+        };
+        let vp = ViewportRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let snap = GizmoSnapConfig {
+            enabled: true,
+            translate_snap_m: 0.25,
+            rotate_snap_deg: 15.0,
+            scale_snap: 0.10,
+        };
+
+        let pivot_init = TransformRecord {
+            position: [0.0, 1.0, 0.0],
+            rotation_ypr_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+        let peer_init = TransformRecord {
+            position: [3.2, 1.0, -1.5],
+            rotation_ypr_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+        let batch = vec![(101_u64, pivot_init), (202_u64, peer_init)];
+
+        // Simulate 40 high-frequency 1.5 px CursorMoved events under 0.25m grid snap:
+        // must step smoothly across snap thresholds instead of rounding each 1.5 px delta to 0,
+        // and must preserve the exact (3.2, 0.0, -1.5) multi-selection group offset!
+        let mut accum_px = glam::Vec2::ZERO;
+        let mut final_move = Vec::new();
+        for _ in 0..40 {
+            accum_px.x += 1.5;
+            final_move = apply_accumulated_gizmo_drag(
+                &cam,
+                vp,
+                pivot_init,
+                &batch,
+                TransformMode::Move,
+                TransformSpace::World,
+                GizmoAxisId::X,
+                snap,
+                accum_px,
+            )
+            .expect("accumulated move drag");
+        }
+        assert!(
+            final_move[0].position[0] >= 0.75,
+            "sub-pixel accumulated drag with 0.25m snap must advance smoothly, got {:?}",
+            final_move[0].position
+        );
+        let offset_x = final_move[1].position[0] - final_move[0].position[0];
+        let offset_z = final_move[1].position[2] - final_move[0].position[2];
+        assert!(
+            (offset_x - 3.2).abs() < 1e-4 && (offset_z - (-1.5)).abs() < 1e-4,
+            "multi-selection gizmo drag must preserve relative group offsets, got dx={offset_x}, dz={offset_z}"
+        );
+
+        // Sub-pixel rotation accumulation across 15 deg snap threshold:
+        let final_rot = apply_accumulated_gizmo_drag(
+            &cam,
+            vp,
+            pivot_init,
+            &batch,
+            TransformMode::Rotate,
+            TransformSpace::World,
+            GizmoAxisId::Y,
+            snap,
+            glam::Vec2::new(40.0, 0.0), // 40 * 0.45 = 18 deg -> snaps cleanly to 15 deg!
+        )
+        .expect("accumulated rotate drag");
+        assert!(
+            (final_rot[0].rotation_ypr_deg[0].abs() - 15.0).abs() < 1e-3,
+            "expected 15 deg snapped yaw, got {:?}",
+            final_rot[0].rotation_ypr_deg
+        );
+
+        // Verify Tab and F1 shortcuts emit LaunchPie/StopPie and exit TransformMode (`TDD-003` §2)!
+        let mut state = DirectorState::new();
+        state.transform_mode = TransformMode::Move;
+        state.active_gizmo_axis = GizmoAxisId::X;
+
+        let (handled_tab, act_tab) =
+            state.handle_editor_shortcut(winit::keyboard::KeyCode::Tab, false, false, false);
+        assert!(handled_tab);
+        assert_eq!(state.transform_mode, TransformMode::Off);
+        assert_eq!(state.active_gizmo_axis, GizmoAxisId::None);
+        assert!(
+            matches!(act_tab, Some(DirectorAction::LaunchPie(_))),
+            "Tab from Designer must launch isolated CoW PIE rather than ticking EditorAuthored directly, got {act_tab:?}"
+        );
+
+        let (handled_f1, act_f1) =
+            state.handle_editor_shortcut(winit::keyboard::KeyCode::F1, false, false, false);
+        assert!(handled_f1);
+        assert_eq!(act_f1, Some(DirectorAction::StopPie));
     }
 }

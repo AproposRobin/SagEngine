@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use image::{GrayImage, RgbaImage};
 use sag_assets::{AssetRegistry, AssetSource, MeshData, ProxyVertex};
 use wgpu::util::DeviceExt;
@@ -18,8 +18,10 @@ use crate::shaders::{
     WIREFRAME_WGSL,
 };
 use crate::types::{
-    entity_id_to_rgb, rgb_to_hex, RenderError, RenderFrameInput, RenderStats, SpriteInstance2D,
-    VisionCaptureRequest, VisionCaptureResult, VisionPassKind, VolumeOverlayBox, MAX_POINT_LIGHTS,
+    entity_id_to_rgb, rgb_to_hex, CameraMode, CameraUniformData, GizmoAxisId, GizmoDrawSpec,
+    GizmoModeKind, RenderError, RenderFrameInput, RenderStats, SpriteInstance2D, ViewportRect,
+    VisionCaptureRequest, VisionCaptureResult, VisionPassKind, VolumeOverlayBox, HIGHLIGHT_NONE,
+    MAX_POINT_LIGHTS,
 };
 
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -110,9 +112,23 @@ struct GpuMesh {
     wireframe_edges: Vec<[f32; 3]>,
 }
 
+#[derive(Clone)]
 struct DrawBatch {
     cache_key: (String, [u8; 32]),
     instance_range: Range<u32>,
+}
+
+struct ObjectPreviewTarget {
+    size: u32,
+    _color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    uniform_buf: wgpu::Buffer,
+    light_buf: wgpu::Buffer,
+    instance_buf: wgpu::Buffer,
+    pbr_bind_group: wgpu::BindGroup,
+    last_state_key: Option<u64>,
 }
 
 struct PreparedScene {
@@ -122,6 +138,8 @@ struct PreparedScene {
     pick_id_table: Vec<u64>,
     wire_line_count: u32,
     wire_tri_count: u32,
+    gizmo_line_count: u32,
+    gizmo_tri_count: u32,
     sprite_count: u32,
 }
 
@@ -139,8 +157,10 @@ pub struct WgpuRenderer {
     // Uniforms & bind groups
     frame_uniform_buf: wgpu::Buffer,
     point_light_buf: wgpu::Buffer,
+    pbr_bgl: wgpu::BindGroupLayout,
     pbr_bind_group: wgpu::BindGroup,
     frame_only_bind_group: wgpu::BindGroup,
+    shadow_sampler: wgpu::Sampler,
 
     // Pipelines
     pbr_pipeline: wgpu::RenderPipeline,
@@ -177,8 +197,17 @@ pub struct WgpuRenderer {
     mesh_cache: BTreeMap<(String, [u8; 32]), GpuMesh>,
     latest_slot_hash: BTreeMap<String, [u8; 32]>,
 
-    // Last rendered frame metadata
+    // Last rendered frame metadata & v2.0 Studio viewport extensions
     pick_id_table: Vec<u64>,
+    last_pick_batches: Vec<DrawBatch>,
+    viewport_rect: Option<ViewportRect>,
+    volume_yaws: BTreeMap<String, f32>,
+    gizmo_overlay: Option<GizmoDrawSpec>,
+    gizmo_line_buffer: wgpu::Buffer,
+    gizmo_line_capacity: usize,
+    gizmo_tri_buffer: wgpu::Buffer,
+    gizmo_tri_capacity: usize,
+    object_preview: Option<ObjectPreviewTarget>,
     stats: RenderStats,
 }
 
@@ -817,6 +846,20 @@ impl WgpuRenderer {
             mapped_at_creation: false,
         });
 
+        let initial_gizmo = 512usize;
+        let gizmo_line_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sag_gizmo_line_buffer"),
+            size: (initial_gizmo * std::mem::size_of::<WireframeVertex>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let gizmo_tri_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sag_gizmo_tri_buffer"),
+            size: (initial_gizmo * std::mem::size_of::<WireframeVertex>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -827,8 +870,10 @@ impl WgpuRenderer {
             height: h,
             frame_uniform_buf,
             point_light_buf,
+            pbr_bgl,
             pbr_bind_group,
             frame_only_bind_group,
+            shadow_sampler,
             pbr_pipeline,
             shadow_pipeline,
             id_pick_pipeline,
@@ -857,6 +902,15 @@ impl WgpuRenderer {
             mesh_cache: BTreeMap::new(),
             latest_slot_hash: BTreeMap::new(),
             pick_id_table: Vec::new(),
+            last_pick_batches: Vec::new(),
+            viewport_rect: None,
+            volume_yaws: BTreeMap::new(),
+            gizmo_overlay: None,
+            gizmo_line_buffer,
+            gizmo_line_capacity: initial_gizmo,
+            gizmo_tri_buffer,
+            gizmo_tri_capacity: initial_gizmo,
+            object_preview: None,
             stats: RenderStats::default(),
         })
     }
@@ -897,6 +951,261 @@ impl WgpuRenderer {
             .contains_key(&(slot_id.to_string(), content_hash))
     }
 
+    /// Configures the docked `MainViewport` physical-pixel sub-rectangle (`set_viewport` + `set_scissor_rect`, `TDD-003` §2).
+    pub fn set_viewport_rect(&mut self, rect: Option<ViewportRect>) {
+        self.viewport_rect = rect;
+    }
+
+    pub fn viewport_rect(&self) -> Option<ViewportRect> {
+        self.viewport_rect
+    }
+
+    /// Sets per-volume `yaw_deg` rotations so `OrientedBox` `InformativeVolume` wireframes rotate accurately (`TDD-003` §3).
+    pub fn set_volume_yaws(&mut self, yaws: BTreeMap<String, f32>) {
+        self.volume_yaws = yaws;
+    }
+
+    /// Configures the post-scene depth-cleared 3D Transform Gizmo overlay (`W` Move / `E` Rotate / `R` Scale).
+    pub fn set_gizmo_overlay(&mut self, gizmo: Option<GizmoDrawSpec>) {
+        self.gizmo_overlay = gizmo;
+    }
+
+    /// Returns shared references to `(device, preview_color_view)` after `render_object_preview_if_dirty`
+    /// so `egui_wgpu::Renderer` can bind the offscreen texture with zero CPU readback.
+    pub fn object_preview_device_and_view(&self) -> Option<(&wgpu::Device, &wgpu::TextureView)> {
+        self.object_preview
+            .as_ref()
+            .map(|p| (&self.device, &p.color_view))
+    }
+
+    /// Renders the isolated Studio 3-point lit `ObjectEditorPreview` target (`<= 1024x1024`, `768x768` nominal)
+    /// **strictly when dirty** (`0.00 ms` GPU cost when `orbit`/`zoom`/`mesh` are unchanged, `TDD-003` §5).
+    /// Returns `(color_texture_view, was_rendered_this_call)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_object_preview_if_dirty(
+        &mut self,
+        slot_or_archetype_id: &str,
+        orbit_yaw_rad: f32,
+        orbit_pitch_rad: f32,
+        zoom_dist: f32,
+        requested_size: u32,
+        force_dirty: bool,
+        registry: &AssetRegistry,
+    ) -> Result<(&wgpu::TextureView, bool), RenderError> {
+        let size = requested_size.clamp(64, 1024);
+        let Some(mesh) = registry.get_mesh(slot_or_archetype_id) else {
+            return Err(RenderError::Backend(format!(
+                "ObjectEditorPreview mesh '{}' not found in AssetRegistry",
+                slot_or_archetype_id
+            )));
+        };
+        let mesh_hash = mesh.content_hash();
+        let cache_key = (slot_or_archetype_id.to_string(), mesh_hash);
+        if !self.mesh_cache.contains_key(&cache_key) {
+            self.upload_mesh(slot_or_archetype_id, mesh)?;
+        }
+
+        // Compute deterministic 64-bit dirty state key.
+        let mut key_buf = Vec::with_capacity(slot_or_archetype_id.len() + 52);
+        key_buf.extend_from_slice(slot_or_archetype_id.as_bytes());
+        key_buf.extend_from_slice(&mesh_hash);
+        key_buf.extend_from_slice(&orbit_yaw_rad.to_bits().to_le_bytes());
+        key_buf.extend_from_slice(&orbit_pitch_rad.to_bits().to_le_bytes());
+        key_buf.extend_from_slice(&zoom_dist.to_bits().to_le_bytes());
+        key_buf.extend_from_slice(&size.to_le_bytes());
+        let digest = sag_kernel::hash_bytes(&key_buf);
+        let key_u64 = u64::from_le_bytes(digest[..8].try_into().unwrap());
+
+        let needs_realloc = self
+            .object_preview
+            .as_ref()
+            .is_none_or(|p| p.size != size);
+        if needs_realloc {
+            let (color_tex, color_view) = create_color_texture(
+                &self.device,
+                "sag_object_preview_color",
+                size,
+                size,
+                self.surface_format,
+            );
+            let (depth_tex, depth_view) = create_depth_texture(
+                &self.device,
+                "sag_object_preview_depth",
+                size,
+                size,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sag_preview_uniforms"),
+                size: std::mem::size_of::<FrameUniformsGpu>() as wgpu::BufferAddress,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let light_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sag_preview_lights"),
+                size: std::mem::size_of::<PointLightBufferGpu>() as wgpu::BufferAddress,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sag_preview_instance"),
+                size: std::mem::size_of::<InstanceGpu>() as wgpu::BufferAddress,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let pbr_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sag_preview_pbr_bg"),
+                layout: &self.pbr_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: light_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                    },
+                ],
+            });
+            self.object_preview = Some(ObjectPreviewTarget {
+                size,
+                _color_tex: color_tex,
+                color_view,
+                _depth_tex: depth_tex,
+                depth_view,
+                uniform_buf,
+                light_buf,
+                instance_buf,
+                pbr_bind_group,
+                last_state_key: None,
+            });
+        }
+
+        let preview = self.object_preview.as_mut().expect("allocated above");
+        if !force_dirty && preview.last_state_key == Some(key_u64) {
+            return Ok((&preview.color_view, false));
+        }
+
+        let bounds = mesh.bounds;
+        let center_y = (bounds.min[1] + bounds.max[1]) * 0.5;
+        let focus = Vec3::new(0.0, center_y, 0.0);
+        let dist = zoom_dist.clamp(0.6, 50.0);
+        let pitch = orbit_pitch_rad.clamp(-1.35, 1.35);
+        let cam_pos = focus
+            + Vec3::new(
+                dist * pitch.cos() * orbit_yaw_rad.sin(),
+                dist * pitch.sin(),
+                dist * pitch.cos() * orbit_yaw_rad.cos(),
+            );
+        let cam = CameraUniformData {
+            position: cam_pos,
+            target: focus,
+            up: Vec3::Y,
+            mode: CameraMode::Perspective3D {
+                fov_y_deg: 45.0,
+                near: 0.05,
+                far: 200.0,
+            },
+        };
+        let vp = cam.view_proj(1.0);
+        let uniforms = FrameUniformsGpu {
+            view_proj: vp.to_cols_array_2d(),
+            light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.05],
+            // Studio 3-point key directional light
+            sun_dir_intensity: [-0.52, -0.72, -0.45, 2.8],
+            sun_color_far: [1.0, 0.97, 0.92, 200.0],
+            fog_color_density: [0.09, 0.11, 0.15, 0.0],
+            grid_params: [0.5, 0.18, 0.42, 0.0],
+        };
+        self.queue
+            .write_buffer(&preview.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        // Studio fill + rim point lights
+        let mut lights = PointLightBufferGpu {
+            count_pad: [2, 0, 0, 0],
+            lights: [PointLightGpu {
+                pos_radius: [0.0; 4],
+                color_intensity: [0.0; 4],
+            }; MAX_POINT_LIGHTS],
+        };
+        lights.lights[0] = PointLightGpu {
+            pos_radius: [3.5, center_y + 2.5, 3.5, 16.0],
+            color_intensity: [0.65, 0.80, 1.0, 3.2],
+        };
+        lights.lights[1] = PointLightGpu {
+            pos_radius: [-3.5, center_y + 2.8, -3.5, 16.0],
+            color_intensity: [1.0, 0.85, 0.65, 3.8],
+        };
+        self.queue
+            .write_buffer(&preview.light_buf, 0, bytemuck::bytes_of(&lights));
+
+        let gpu_mesh = self.mesh_cache.get(&cache_key).expect("uploaded above");
+        let inst = InstanceGpu {
+            model_col0: [1.0, 0.0, 0.0, 0.0],
+            model_col1: [0.0, 1.0, 0.0, 0.0],
+            model_col2: [0.0, 0.0, 1.0, 0.0],
+            model_col3: [0.0, 0.0, 0.0, 1.0],
+            entity_pick_id: 1,
+            highlight_mode: HIGHLIGHT_NONE,
+            is_proxy: u32::from(gpu_mesh.is_proxy),
+            _pad: 0,
+        };
+        self.queue
+            .write_buffer(&preview.instance_buf, 0, bytemuck::bytes_of(&inst));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sag_object_preview_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sag_object_preview_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &preview.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.08,
+                            g: 0.10,
+                            b: 0.14,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &preview.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pbr_pipeline);
+            pass.set_bind_group(0, &preview.pbr_bind_group, &[]);
+            pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, preview.instance_buf.slice(..));
+            pass.set_index_buffer(gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        preview.last_state_key = Some(key_u64);
+        Ok((&preview.color_view, true))
+    }
+
     /// Renders a frame to the swapchain (or headless color texture) and invokes `overlay_fn` on
     /// the same command encoder and color target view before submitting and presenting.
     ///
@@ -912,7 +1221,14 @@ impl WgpuRenderer {
         F: FnOnce(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView),
     {
         self.sync_meshes_from_registry(frame, registry)?;
-        let prepared = self.prepare_scene(frame, self.width, self.height, false);
+        let (eff_w, eff_h) = self
+            .viewport_rect
+            .map(|r| {
+                let clamped = r.clamp_to_surface(self.width, self.height);
+                (clamped.width, clamped.height)
+            })
+            .unwrap_or((self.width, self.height));
+        let prepared = self.prepare_scene(frame, eff_w, eff_h, false);
 
         if self.surface.is_some() {
             let surface_tex = self.acquire_surface_texture()?;
@@ -926,11 +1242,12 @@ impl WgpuRenderer {
                     label: Some("sag_main_frame_encoder"),
                 });
 
+            // On-demand cropped `8x8` R32Uint pick replaces the unconditional per-frame full-screen pick pass!
             let draw_calls = self.encode_main_passes(
                 &mut encoder,
                 &target_view,
                 &self.depth_view,
-                Some((&self.pick_view, &self.pick_depth_view)),
+                None,
                 frame,
                 &prepared,
             );
@@ -940,6 +1257,7 @@ impl WgpuRenderer {
             self.queue.submit(std::iter::once(encoder.finish()));
             surface_tex.present();
 
+            self.last_pick_batches = prepared.batches;
             self.pick_id_table = prepared.pick_id_table;
             self.stats = RenderStats {
                 draw_calls,
@@ -964,7 +1282,7 @@ impl WgpuRenderer {
                 &mut encoder,
                 target_view,
                 &self.depth_view,
-                Some((&self.pick_view, &self.pick_depth_view)),
+                None,
                 frame,
                 &prepared,
             );
@@ -973,6 +1291,7 @@ impl WgpuRenderer {
 
             self.queue.submit(std::iter::once(encoder.finish()));
 
+            self.last_pick_batches = prepared.batches;
             self.pick_id_table = prepared.pick_id_table;
             self.stats = RenderStats {
                 draw_calls,
@@ -999,10 +1318,11 @@ impl WgpuRenderer {
             encoder,
             target_view,
             &self.depth_view,
-            Some((&self.pick_view, &self.pick_depth_view)),
+            None,
             frame,
             &prepared,
         );
+        self.last_pick_batches = prepared.batches;
         self.pick_id_table = prepared.pick_id_table;
         self.stats = RenderStats {
             draw_calls,
@@ -1240,7 +1560,8 @@ impl WgpuRenderer {
         }
 
         for vol in &frame.volumes {
-            append_volume_box(&mut wire_lines, &mut wire_tris, vol);
+            let yaw_deg = self.volume_yaws.get(&vol.volume_id).copied().unwrap_or(0.0);
+            append_volume_box(&mut wire_lines, &mut wire_tris, vol, yaw_deg);
         }
 
         if frame.show_wireframes || force_navmesh_overlay {
@@ -1289,6 +1610,49 @@ impl WgpuRenderer {
             );
         }
 
+        // Build post-scene 3D Transform Gizmo geometry (if active)
+        let mut gizmo_lines: Vec<WireframeVertex> = Vec::new();
+        let mut gizmo_tris: Vec<WireframeVertex> = Vec::new();
+        if !force_navmesh_overlay {
+            if let Some(ref gizmo) = self.gizmo_overlay {
+                append_gizmo_geometry(&mut gizmo_lines, &mut gizmo_tris, gizmo);
+            }
+        }
+        if !gizmo_lines.is_empty() {
+            if gizmo_lines.len() > self.gizmo_line_capacity {
+                let cap = gizmo_lines.len().next_power_of_two().max(512);
+                self.gizmo_line_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sag_gizmo_line_buffer"),
+                    size: (cap * std::mem::size_of::<WireframeVertex>()) as wgpu::BufferAddress,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.gizmo_line_capacity = cap;
+            }
+            self.queue.write_buffer(
+                &self.gizmo_line_buffer,
+                0,
+                bytemuck::cast_slice(&gizmo_lines),
+            );
+        }
+        if !gizmo_tris.is_empty() {
+            if gizmo_tris.len() > self.gizmo_tri_capacity {
+                let cap = gizmo_tris.len().next_power_of_two().max(512);
+                self.gizmo_tri_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sag_gizmo_tri_buffer"),
+                    size: (cap * std::mem::size_of::<WireframeVertex>()) as wgpu::BufferAddress,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.gizmo_tri_capacity = cap;
+            }
+            self.queue.write_buffer(
+                &self.gizmo_tri_buffer,
+                0,
+                bytemuck::cast_slice(&gizmo_tris),
+            );
+        }
+
         PreparedScene {
             batches,
             instance_count: gpu_instances.len() as u32,
@@ -1296,6 +1660,8 @@ impl WgpuRenderer {
             pick_id_table,
             wire_line_count: wire_lines.len() as u32,
             wire_tri_count: wire_tris.len() as u32,
+            gizmo_line_count: gizmo_lines.len() as u32,
+            gizmo_tri_count: gizmo_tris.len() as u32,
             sprite_count: sorted_sprites.len() as u32,
         }
     }
@@ -1373,6 +1739,19 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
             });
 
+            if let Some(vp_rect) = self.viewport_rect {
+                let r = vp_rect.clamp_to_surface(self.width, self.height);
+                main_pass.set_viewport(
+                    r.x as f32,
+                    r.y as f32,
+                    r.width as f32,
+                    r.height as f32,
+                    0.0,
+                    1.0,
+                );
+                main_pass.set_scissor_rect(r.x, r.y, r.width, r.height);
+            }
+
             if !prepared.batches.is_empty() {
                 main_pass.set_pipeline(&self.pbr_pipeline);
                 main_pass.set_bind_group(0, &self.pbr_bind_group, &[]);
@@ -1418,6 +1797,57 @@ impl WgpuRenderer {
                 main_pass.set_bind_group(0, &self.frame_only_bind_group, &[]);
                 main_pass.set_vertex_buffer(0, self.sprite_buffer.slice(..));
                 main_pass.draw(0..6, 0..prepared.sprite_count);
+                draw_calls += 1;
+            }
+        }
+
+        // 2b. Post-Scene Depth-Cleared 3D Transform Gizmo Pass (`TDD-003` §1–§3)
+        if prepared.gizmo_line_count > 0 || prepared.gizmo_tri_count > 0 {
+            let mut gizmo_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sag_gizmo_overlay_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(vp_rect) = self.viewport_rect {
+                let r = vp_rect.clamp_to_surface(self.width, self.height);
+                gizmo_pass.set_viewport(
+                    r.x as f32,
+                    r.y as f32,
+                    r.width as f32,
+                    r.height as f32,
+                    0.0,
+                    1.0,
+                );
+                gizmo_pass.set_scissor_rect(r.x, r.y, r.width, r.height);
+            }
+            if prepared.gizmo_tri_count > 0 {
+                gizmo_pass.set_pipeline(&self.wire_tri_pipeline);
+                gizmo_pass.set_bind_group(0, &self.frame_only_bind_group, &[]);
+                gizmo_pass.set_vertex_buffer(0, self.gizmo_tri_buffer.slice(..));
+                gizmo_pass.draw(0..prepared.gizmo_tri_count, 0..1);
+                draw_calls += 1;
+            }
+            if prepared.gizmo_line_count > 0 {
+                gizmo_pass.set_pipeline(&self.wire_line_pipeline);
+                gizmo_pass.set_bind_group(0, &self.frame_only_bind_group, &[]);
+                gizmo_pass.set_vertex_buffer(0, self.gizmo_line_buffer.slice(..));
+                gizmo_pass.draw(0..prepared.gizmo_line_count, 0..1);
                 draw_calls += 1;
             }
         }
@@ -1749,13 +2179,24 @@ impl RenderBackend for WgpuRenderer {
     }
 
     fn pick_entity_at(&self, px: u32, py: u32) -> Option<u64> {
-        if px >= self.width || py >= self.height || self.pick_id_table.is_empty() {
+        if px >= self.width
+            || py >= self.height
+            || self.pick_id_table.is_empty()
+            || self.last_pick_batches.is_empty()
+        {
             return None;
         }
 
+        // Encode an on-demand cropped `8x8` scissor R32Uint pick pass around `(px, py)` (`TDD-003` §5)
+        // instead of wasting GPU rasterization on a full-resolution R32Uint pass every frame!
+        let crop_x = px.saturating_sub(4);
+        let crop_y = py.saturating_sub(4);
+        let crop_w = 8.min(self.width - crop_x).max(1);
+        let crop_h = 8.min(self.height - crop_y).max(1);
+
         let padded_bpr = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sag_pick_1x1_staging"),
+            label: Some("sag_pick_cropped_staging"),
             size: padded_bpr as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -1764,8 +2205,54 @@ impl RenderBackend for WgpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sag_pick_1x1_encoder"),
+                label: Some("sag_pick_8x8_encoder"),
             });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sag_cropped_8x8_pick_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.pick_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.pick_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(vp_rect) = self.viewport_rect {
+                let r = vp_rect.clamp_to_surface(self.width, self.height);
+                pass.set_viewport(
+                    r.x as f32,
+                    r.y as f32,
+                    r.width as f32,
+                    r.height as f32,
+                    0.0,
+                    1.0,
+                );
+            }
+            pass.set_scissor_rect(crop_x, crop_y, crop_w, crop_h);
+            pass.set_pipeline(&self.id_pick_pipeline);
+            pass.set_bind_group(0, &self.frame_only_bind_group, &[]);
+            for batch in &self.last_pick_batches {
+                if let Some(mesh) = self.mesh_cache.get(&batch.cache_key) {
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, batch.instance_range.clone());
+                }
+            }
+        }
 
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
@@ -2331,19 +2818,26 @@ fn append_volume_box(
     lines: &mut Vec<WireframeVertex>,
     tris: &mut Vec<WireframeVertex>,
     vol: &VolumeOverlayBox,
+    yaw_deg: f32,
 ) {
     let c = vol.center;
     let h = vol.half_extents.abs();
-    let corners = [
-        [c.x - h.x, c.y - h.y, c.z - h.z], // 0
-        [c.x + h.x, c.y - h.y, c.z - h.z], // 1
-        [c.x + h.x, c.y + h.y, c.z - h.z], // 2
-        [c.x - h.x, c.y + h.y, c.z - h.z], // 3
-        [c.x - h.x, c.y - h.y, c.z + h.z], // 4
-        [c.x + h.x, c.y - h.y, c.z + h.z], // 5
-        [c.x + h.x, c.y + h.y, c.z + h.z], // 6
-        [c.x - h.x, c.y + h.y, c.z + h.z], // 7
+    let rot = if yaw_deg.abs() > 1e-4 {
+        Quat::from_rotation_y(yaw_deg.to_radians())
+    } else {
+        Quat::IDENTITY
+    };
+    let local_offsets = [
+        Vec3::new(-h.x, -h.y, -h.z), // 0
+        Vec3::new(h.x, -h.y, -h.z),  // 1
+        Vec3::new(h.x, h.y, -h.z),   // 2
+        Vec3::new(-h.x, h.y, -h.z),  // 3
+        Vec3::new(-h.x, -h.y, h.z),  // 4
+        Vec3::new(h.x, -h.y, h.z),   // 5
+        Vec3::new(h.x, h.y, h.z),    // 6
+        Vec3::new(-h.x, h.y, h.z),   // 7
     ];
+    let corners: [[f32; 3]; 8] = local_offsets.map(|off| (c + rot * off).to_array());
 
     let edge_color = if vol.selected {
         [
@@ -2441,5 +2935,116 @@ fn append_navmesh_ground_grid(lines: &mut Vec<WireframeVertex>, frame: &RenderFr
             position: [e, y, f],
             color: col,
         });
+    }
+}
+
+fn append_gizmo_geometry(
+    lines: &mut Vec<WireframeVertex>,
+    tris: &mut Vec<WireframeVertex>,
+    gizmo: &GizmoDrawSpec,
+) {
+    let o = gizmo.origin;
+    let rot = gizmo.rotation;
+    let s = gizmo.world_scale.max(0.1);
+    let gold = [1.0, 0.88, 0.22, 1.0];
+    let col_x = if matches!(gizmo.active_axis, GizmoAxisId::X | GizmoAxisId::XY | GizmoAxisId::XZ | GizmoAxisId::Uniform) {
+        gold
+    } else {
+        [0.95, 0.26, 0.26, 0.98]
+    };
+    let col_y = if matches!(gizmo.active_axis, GizmoAxisId::Y | GizmoAxisId::XY | GizmoAxisId::YZ | GizmoAxisId::Uniform) {
+        gold
+    } else {
+        [0.26, 0.90, 0.42, 0.98]
+    };
+    let col_z = if matches!(gizmo.active_axis, GizmoAxisId::Z | GizmoAxisId::XZ | GizmoAxisId::YZ | GizmoAxisId::Uniform) {
+        gold
+    } else {
+        [0.28, 0.56, 0.98, 0.98]
+    };
+
+    let ax = rot * Vec3::X;
+    let ay = rot * Vec3::Y;
+    let az = rot * Vec3::Z;
+
+    match gizmo.mode {
+        GizmoModeKind::Move => {
+            for (dir, perp1, perp2, col) in [
+                (ax, ay, az, col_x),
+                (ay, az, ax, col_y),
+                (az, ax, ay, col_z),
+            ] {
+                let tip = o + dir * s;
+                let base = o + dir * (s * 0.80);
+                let r = s * 0.06;
+                lines.push(WireframeVertex { position: o.to_array(), color: col });
+                lines.push(WireframeVertex { position: tip.to_array(), color: col });
+                let p0 = base + perp1 * r;
+                let p1 = base + perp2 * r;
+                let p2 = base - perp1 * r;
+                let p3 = base - perp2 * r;
+                for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+                    tris.push(WireframeVertex { position: tip.to_array(), color: col });
+                    tris.push(WireframeVertex { position: a.to_array(), color: col });
+                    tris.push(WireframeVertex { position: b.to_array(), color: col });
+                }
+            }
+            // Planar translation quads (XY, XZ, YZ)
+            for (u, v, axis_id, col) in [
+                (ax, ay, GizmoAxisId::XY, [0.95, 0.85, 0.25, 0.36]),
+                (ax, az, GizmoAxisId::XZ, [0.25, 0.85, 0.55, 0.36]),
+                (ay, az, GizmoAxisId::YZ, [0.35, 0.65, 0.98, 0.36]),
+            ] {
+                let c = if gizmo.active_axis == axis_id {
+                    [1.0, 0.9, 0.25, 0.72]
+                } else {
+                    col
+                };
+                let lo = s * 0.20;
+                let hi = s * 0.38;
+                let q0 = o + u * lo + v * lo;
+                let q1 = o + u * hi + v * lo;
+                let q2 = o + u * hi + v * hi;
+                let q3 = o + u * lo + v * hi;
+                for pt in [q0, q1, q2, q0, q2, q3] {
+                    tris.push(WireframeVertex { position: pt.to_array(), color: c });
+                }
+            }
+        }
+        GizmoModeKind::Rotate => {
+            const SEGS: usize = 48;
+            for (u, v, col) in [(ay, az, col_x), (az, ax, col_y), (ax, ay, col_z)] {
+                for i in 0..SEGS {
+                    let a0 = (i as f32 / SEGS as f32) * core::f32::consts::TAU;
+                    let a1 = ((i + 1) as f32 / SEGS as f32) * core::f32::consts::TAU;
+                    let p0 = o + (u * a0.cos() + v * a0.sin()) * s;
+                    let p1 = o + (u * a1.cos() + v * a1.sin()) * s;
+                    lines.push(WireframeVertex { position: p0.to_array(), color: col });
+                    lines.push(WireframeVertex { position: p1.to_array(), color: col });
+                }
+            }
+        }
+        GizmoModeKind::Scale => {
+            for (dir, perp1, perp2, col) in [
+                (ax, ay, az, col_x),
+                (ay, az, ax, col_y),
+                (az, ax, ay, col_z),
+            ] {
+                let end = o + dir * s;
+                lines.push(WireframeVertex { position: o.to_array(), color: col });
+                lines.push(WireframeVertex { position: end.to_array(), color: col });
+                let hs = s * 0.065;
+                for (u, v, n) in [(perp1, perp2, dir), (perp1, perp2, -dir)] {
+                    let fc = end + n * hs;
+                    let c0 = fc - u * hs - v * hs;
+                    let c1 = fc + u * hs - v * hs;
+                    let c2 = fc + u * hs + v * hs;
+                    let c3 = fc - u * hs + v * hs;
+                    for pt in [c0, c1, c2, c0, c2, c3] {
+                        tris.push(WireframeVertex { position: pt.to_array(), color: col });
+                    }
+                }
+            }
+        }
     }
 }

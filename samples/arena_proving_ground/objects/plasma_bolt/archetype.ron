@@ -1,0 +1,14 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "plasma_bolt",
+    display_name: "Plasma Bolt",
+    semantic_role: Hazard,
+    bounds_local: Aabb(min: (-0.15, -0.15, -0.3), max: (0.15, 0.15, 0.3)),
+    pivot: Center,
+    collider: Capsule(radius: 0.15, half_height: 0.15),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Capsule(segments: 12)),
+    ),
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://vfx/plasma_bolt"),
+)

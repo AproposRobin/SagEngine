@@ -1,0 +1,17 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "courtyard_pillar",
+    display_name: "Courtyard Pillar",
+    semantic_role: Cover,
+    bounds_local: Aabb(min: (-0.6, 0.0, -0.6), max: (0.6, 4.2, 0.6)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (0.6, 2.1, 0.6)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: ChamferedBox(bevel: 0.08, grid_scale_m: 1.0)),
+    ),
+    sockets: [
+        SocketDef(name: "top_torch", translation: (0.0, 4.2, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://env/courtyard_pillar"),
+)

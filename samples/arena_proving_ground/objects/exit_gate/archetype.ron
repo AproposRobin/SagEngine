@@ -1,0 +1,21 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "exit_gate",
+    display_name: "Exit Gate",
+    semantic_role: Interactive,
+    bounds_local: Aabb(min: (-1.8, 0.0, -0.4), max: (1.8, 3.6, 0.4)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (1.8, 1.8, 0.4)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Archway(thickness: 0.45)),
+        audio: {
+            "portal": AudioSlot(fallback_synth: PortalHum, gain_db: -4.0, max_distance_m: 28.0),
+        },
+    ),
+    sockets: [
+        SocketDef(name: "portal_center", translation: (0.0, 1.6, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+        SocketDef(name: "status_beacon", translation: (0.0, 3.65, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://interactive/exit_gate"),
+)

@@ -208,6 +208,28 @@ impl EguiOverlayRenderer {
         self.render_prepared(device, queue, encoder, target_view, width, height);
         out
     }
+
+    /// Registers or updates an offscreen `wgpu::TextureView` (such as `ObjectEditorPreview`)
+    /// directly in `egui_wgpu::Renderer` with zero CPU readback (`TDD-003` §3).
+    pub fn register_or_update_preview_texture(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        existing: Option<egui::TextureId>,
+    ) -> egui::TextureId {
+        if let Some(id) = existing {
+            self.renderer.update_egui_texture_from_wgpu_texture(
+                device,
+                view,
+                wgpu::FilterMode::Linear,
+                id,
+            );
+            id
+        } else {
+            self.renderer
+                .register_native_texture(device, view, wgpu::FilterMode::Linear)
+        }
+    }
 }
 
 /// Applies the clean, high-contrast translucent dark theme for the Viewport Information Bridge.

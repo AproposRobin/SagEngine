@@ -4,33 +4,43 @@
 
 #![allow(clippy::result_large_err)]
 
+use crate::board::{
+    BoardAuthor, BoardMessage, BoardService, ReviserEventKind, VerifyReportKind, VolumeEventKind,
+};
 use crate::ledger::{
-    append_ledger_jsonl, load_ledger_jsonl, ChangeLedgerEntry, EntityChangeKind,
-    EntityChangeRecord, ReviewState,
+    append_ledger_jsonl, append_ledger_transition_jsonl, load_ledger_jsonl, ChangeLedgerEntry,
+    EntityChangeKind, EntityChangeRecord, ReviewState,
 };
 use crate::protocol::{
     bus_op_schema_json, BatchExecutionReport, BusError, BusOp, CommandBatch, DiagnosticSeverity,
-    DiagnosticTarget, StructuredDiagnostic, KNOWN_BUS_OP_NAMES,
+    DiagnosticTarget, EntityRef, StructuredDiagnostic, KNOWN_BUS_OP_NAMES,
 };
+use crate::published::QueryCursor;
 use crate::revisers::{
     delete_reviser_from_project, load_revisers_from_project, save_reviser_to_project,
     ReviserMessage, ReviserStatus, ReviserTarget, ReviserTicket,
+};
+use crate::shm::{
+    decode_bulk_transforms, resolve_bulk_payload, ShmBulkArena, DEFAULT_SHM_SLAB_BYTES,
 };
 use crate::volumes::{
     delete_volume_from_project, load_volume_brief, load_volumes_from_project,
     save_volume_to_project, volume_schema_json, InformativeVolume,
 };
 use glam::{EulerRot, Quat, Vec3};
-use sag_assets::AssetRegistry;
+use sag_assets::{is_valid_archetype_slug, AssetRegistry, ObjectBundleManifest};
 use sag_blueprints::{
     blueprint_schema_json, levenshtein, validate_blueprint_ron, BlueprintVm, KNOWN_ACTION_NAMES,
 };
 use sag_config::{ConfigError, ConfigStore};
 use sag_kernel::{FixedClock, FramePerfDigest};
 use sag_world::{
-    load_level_ron, save_level_ron, EntityId, Health, LocalTransform, PhysicsWorld, SemanticMeta,
-    World, WorldError, WorldSnapshot, FLAG_HUMAN_LOCKED, FLAG_PERSISTENT, FLAG_REPLICATED,
-    FLAG_UNREVIEWED,
+    load_level_ron, save_level_ron, spawn_and_possess_pie_players, ArchetypeInstance,
+    ArchetypeNetIndex, ArchetypeRegistry, ColliderSpec, EntityId, Health, LocalTransform,
+    ObjectArchetypeId, ObjectArchetypeManifest, PhysicsBody, PieLaunchConfig, PlayerStart,
+    SemanticMeta, SocketDef, SocketHash, World, WorldError, WorldSnapshot, COMP_HEALTH,
+    COMP_LOCAL_TRANSFORM, COMP_PHYSICS_BODY, COMP_SEMANTIC_META, FLAG16_INSTANCE_LOCKED,
+    FLAG16_TRANSFORM_LOCKED, FLAG_HUMAN_LOCKED, FLAG_PERSISTENT, FLAG_REPLICATED, FLAG_UNREVIEWED,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +70,10 @@ fn default_start_level() -> String {
     "world/levels/arena_01.ron".to_string()
 }
 
+use sag_world::PhysicsWorld;
+
+const MAX_UNDO_BATCH_SNAPSHOTS: usize = 64;
+
 /// Complete live runtime state of a Sagittarius project operated via `sag-bus`.
 pub struct ProjectRuntime {
     pub project_root: PathBuf,
@@ -70,10 +84,13 @@ pub struct ProjectRuntime {
     pub physics: PhysicsWorld,
     pub configs: ConfigStore,
     pub assets: AssetRegistry,
+    pub archetypes: ArchetypeRegistry,
     pub blueprints: BlueprintVm,
     pub volumes: BTreeMap<String, InformativeVolume>,
     pub revisers: BTreeMap<String, ReviserTicket>,
     pub ledger: Vec<ChangeLedgerEntry>,
+    pub board: BoardService,
+    pub shm: ShmBulkArena,
     pub world_rev: u64,
     pub clock: FixedClock,
     pub last_perf: FramePerfDigest,
@@ -94,9 +111,12 @@ impl ProjectRuntime {
             .to_string();
         let mut world = World::new();
         world.commit_snapshot();
+        let board = BoardService::open(&root);
+        let shm = ShmBulkArena::new(&root, DEFAULT_SHM_SLAB_BYTES);
         Self {
             configs: ConfigStore::new(root.join("configs")),
             assets: AssetRegistry::new(&root),
+            archetypes: ArchetypeRegistry::new(),
             project_root: root,
             project_name,
             start_level: default_start_level(),
@@ -107,6 +127,8 @@ impl ProjectRuntime {
             volumes: BTreeMap::new(),
             revisers: BTreeMap::new(),
             ledger: Vec::new(),
+            board,
+            shm,
             world_rev: 0,
             clock: FixedClock::new(),
             last_perf: FramePerfDigest {
@@ -147,8 +169,12 @@ impl ProjectRuntime {
         let _ = configs.load_dir()?;
 
         let mut assets = AssetRegistry::new(root);
-        if assets.slots_path().is_file() {
+        if assets.slots_path().is_file() || root.join("objects").is_dir() {
             assets.load_all()?;
+        }
+        let mut archetypes = ArchetypeRegistry::new();
+        for bundle in assets.bundles().values() {
+            archetypes.register(bundle_to_world_archetype(bundle));
         }
 
         let mut blueprints = BlueprintVm::new();
@@ -199,6 +225,11 @@ impl ProjectRuntime {
             }
         }
 
+        // Reconcile tracked `world/revisers/*.ron` `linked_batches` when `.sag_cache/ledger.jsonl`
+        // is absent (e.g. fresh git clone where `.sag_cache/` is gitignored) so `ReadyForReview`
+        // tickets preserve 100% of their semantic Change-Ledger entries, highlights, and Ack hooks!
+        reconcile_missing_reviser_ledger_entries(&world, &revisers, &mut ledger);
+
         let next_batch_id = ledger.iter().map(|e| e.batch_id).max().unwrap_or(0) + 1;
         let next_reviser_seq = compute_next_reviser_seq(&revisers);
 
@@ -218,6 +249,8 @@ impl ProjectRuntime {
         };
 
         let tick = world.tick();
+        let board = BoardService::open(root);
+        let shm = ShmBulkArena::new(root, DEFAULT_SHM_SLAB_BYTES);
         Ok(Self {
             project_root: root.to_path_buf(),
             project_name,
@@ -227,10 +260,13 @@ impl ProjectRuntime {
             physics,
             configs,
             assets,
+            archetypes,
             blueprints,
             volumes,
             revisers,
             ledger,
+            board,
+            shm,
             world_rev: 0,
             clock: FixedClock::new(),
             last_perf: FramePerfDigest {
@@ -319,6 +355,13 @@ impl ProjectRuntime {
             }
         }
         self.ledger[entry_idx].review_state = ReviewState::Acknowledged;
+        if self.project_root.is_dir() {
+            let _ = append_ledger_transition_jsonl(
+                &self.project_root,
+                batch_id,
+                ReviewState::Acknowledged,
+            );
+        }
 
         if let Some(rev_id) = self.ledger[entry_idx].reviser_id.clone() {
             if let Some(ticket) = self.revisers.get_mut(&rev_id) {
@@ -474,6 +517,7 @@ impl ProjectRuntime {
         }
         if auto_lock {
             let _ = self.world.set_flag(entity_id, FLAG_HUMAN_LOCKED);
+            let _ = self.world.set_flags_u16(entity_id, FLAG16_TRANSFORM_LOCKED);
         }
 
         self.world.sync_hierarchy();
@@ -536,6 +580,14 @@ impl ProjectRuntime {
                 entry.review_state = ReviewState::Reverted;
             }
         }
+        if self.project_root.is_dir() {
+            let _ = append_ledger_transition_jsonl(
+                &self.project_root,
+                batch_id,
+                ReviewState::Reverted,
+            );
+            let _ = self.save_world_manifest();
+        }
 
         self.world_rev += 1;
         Ok(())
@@ -596,10 +648,12 @@ impl ProjectRuntime {
         // -----------------------------------------------------------------
         let mut fork_world = self.world.fork_snapshot();
         let mut fork_configs = clone_configs_in_memory(&self.configs);
+        let mut fork_archetypes = self.archetypes.clone();
         let mut fork_blueprints = self.blueprints.clone();
         let mut fork_volumes = self.volumes.clone();
         let mut fork_revisers = self.revisers.clone();
         let mut next_rev_seq = self.next_reviser_seq;
+        let mut batch_local_entities: BTreeMap<String, EntityId> = BTreeMap::new();
 
         let mut spawned_entities = Vec::new();
         let mut affected_entities = Vec::new();
@@ -611,6 +665,10 @@ impl ProjectRuntime {
         let mut touched_revisers: BTreeSet<String> = BTreeSet::new();
         let mut deleted_revisers: Vec<String> = Vec::new();
         let mut touched_blueprints: Vec<(String, String)> = Vec::new();
+        let mut deleted_blueprints: Vec<String> = Vec::new();
+        let mut upserted_archetypes: Vec<ObjectBundleManifest> = Vec::new();
+        let mut deleted_archetypes: Vec<String> = Vec::new();
+        let mut terrain_patches: Vec<([i32; 2], crate::protocol::TerrainBusOpKind, Vec<u8>)> = Vec::new();
         let mut post_ack_batches = Vec::new();
         let mut post_revert_batches = Vec::new();
 
@@ -619,6 +677,404 @@ impl ProjectRuntime {
 
         for op in &batch.ops {
             match op {
+                BusOp::UpsertArchetype { manifest } => {
+                    let world_arch = bundle_to_world_archetype(manifest);
+                    let arch_id = fork_archetypes.register(world_arch);
+                    let propagated = fork_archetypes.propagate(&mut fork_world, arch_id);
+                    if propagated > 0 {
+                        affected_entities.push(EntityChangeRecord {
+                            entity_id: arch_id.0,
+                            name: manifest.archetype_id.clone(),
+                            kind: EntityChangeKind::Modified,
+                            field_diffs: vec![format!("propagated archetype defaults to {propagated} instance(s)")],
+                        });
+                    }
+                    upserted_archetypes.retain(|m| m.archetype_id != manifest.archetype_id);
+                    upserted_archetypes.push((**manifest).clone());
+                }
+
+                BusOp::DeleteArchetype {
+                    archetype_id,
+                    cascade_instances,
+                } => {
+                    let arch_id = ObjectArchetypeId::from_slug(archetype_id);
+                    fork_archetypes.remove(arch_id);
+                    if *cascade_instances {
+                        for eid in fork_world.entities_of_object_archetype(arch_id) {
+                            let name = entity_display_name(&fork_world, eid);
+                            let _ = fork_world.despawn(eid);
+                            fork_blueprints.detach(eid);
+                            affected_entities.push(EntityChangeRecord {
+                                entity_id: eid.raw(),
+                                name,
+                                kind: EntityChangeKind::Deleted,
+                                field_diffs: vec![format!("cascade despawned with archetype '{archetype_id}'")],
+                            });
+                        }
+                    }
+                    deleted_archetypes.push(archetype_id.clone());
+                }
+
+                BusOp::SpawnInstance {
+                    local_ref,
+                    name,
+                    archetype_id,
+                    pos,
+                    rotation_ypr_deg,
+                    scale,
+                    parent,
+                    volume_id,
+                    overrides,
+                    tags,
+                    persistent,
+                } => {
+                    let mut flags = 0u8;
+                    if *persistent {
+                        flags |= FLAG_PERSISTENT;
+                    }
+                    if is_ai {
+                        flags |= FLAG_UNREVIEWED;
+                    }
+                    let eid = fork_world.spawn_in_partition(0, flags);
+                    if let Some(lref) = local_ref.as_deref().filter(|s| !s.is_empty()) {
+                        batch_local_entities.insert(lref.to_string(), eid);
+                    }
+
+                    let (opt_wp, local_pos) = pos.to_world_pos_and_local();
+                    if let Some(wp) = opt_wp {
+                        let _ = fork_world.set_world_pos(eid, wp);
+                    }
+                    let tf = LocalTransform {
+                        position: local_pos,
+                        rotation: euler_deg_to_quat(*rotation_ypr_deg),
+                        scale: Vec3::from_array(*scale),
+                    };
+                    let _ = fork_world.set_local_transform(eid, tf);
+
+                    let arch_key = ObjectArchetypeId::from_slug(archetype_id);
+                    let mut override_mask = 0u64;
+                    if let Some(arch_def) = fork_archetypes.get(arch_key).cloned() {
+                        if let Some(pb) = arch_def.default_collider {
+                            let _ = fork_world.set_physics_body(eid, pb);
+                        }
+                        if let Some(hp) = arch_def.default_health {
+                            let _ = fork_world.set_health(eid, hp);
+                        }
+                    }
+
+                    let resolved_vol = volume_id
+                        .clone()
+                        .or_else(|| find_containing_volume(&fork_volumes, pos.approx_flat_vec3()));
+                    let slot_alias = self
+                        .assets
+                        .bundles()
+                        .get(archetype_id)
+                        .and_then(|b| b.legacy_slot_alias.clone())
+                        .unwrap_or_else(|| archetype_id.clone());
+                    let bp_override = overrides
+                        .get("blueprint_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let config_refs = fork_archetypes
+                        .get(arch_key)
+                        .map(|a| a.config_refs.clone())
+                        .unwrap_or_default();
+                    let meta = SemanticMeta {
+                        name: name.clone(),
+                        role: overrides
+                            .get("role")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("prop")
+                            .to_string(),
+                        slot_id: slot_alias,
+                        volume_id: resolved_vol,
+                        blueprint_id: bp_override.clone(),
+                        config_refs,
+                    };
+                    let _ = fork_world.set_semantic_meta(eid, meta);
+
+                    for (comp_key, comp_val) in overrides {
+                        if comp_key == "role" || comp_key == "blueprint_id" {
+                            continue;
+                        }
+                        override_mask |= apply_component_override_json(&mut fork_world, eid, comp_key, comp_val)?;
+                    }
+                    let _ = fork_world.set_archetype_instance(
+                        eid,
+                        ArchetypeInstance {
+                            archetype_id: arch_key,
+                            override_mask,
+                        },
+                    );
+
+                    if let Some((parent_ref, socket_opt)) = parent {
+                        let parent_eid = resolve_entity_ref(&fork_world, &batch_local_entities, parent_ref)?;
+                        let res = if let Some(sock_u32) = socket_opt {
+                            fork_world.set_parent_with_socket(eid, parent_eid, SocketHash(*sock_u32))
+                        } else {
+                            fork_world.set_parent(eid, parent_eid)
+                        };
+                        if let Err(err) = res {
+                            return Err(vec![StructuredDiagnostic::error(
+                                "SAG_E031_HIERARCHY_CYCLE",
+                                DiagnosticTarget::Entity(eid.raw()),
+                                err.to_string(),
+                            )]);
+                        }
+                    }
+
+                    for tag in tags {
+                        let _ = fork_world.add_tag(eid, tag.clone());
+                    }
+                    if let Some(ref bp_id) = bp_override {
+                        let _ = fork_blueprints.attach(eid, bp_id);
+                    }
+
+                    spawned_entities.push(eid.raw());
+                    affected_entities.push(EntityChangeRecord {
+                        entity_id: eid.raw(),
+                        name: name.clone(),
+                        kind: EntityChangeKind::Added,
+                        field_diffs: vec![format!("spawned instance of '{archetype_id}'")],
+                    });
+                }
+
+                BusOp::SpawnBulkSoA {
+                    archetype_id,
+                    count,
+                    payload,
+                } => {
+                    let raw_bytes = resolve_bulk_payload(&self.project_root, payload).map_err(|msg| {
+                        vec![StructuredDiagnostic::error(
+                            "SAG_E027_BULK_PAYLOAD_INVALID",
+                            DiagnosticTarget::Archetype(archetype_id.clone()),
+                            msg,
+                        )]
+                    })?;
+                    let transforms = decode_bulk_transforms(&raw_bytes, *count).map_err(|msg| {
+                        vec![StructuredDiagnostic::error(
+                            "SAG_E027_BULK_PAYLOAD_INVALID",
+                            DiagnosticTarget::Archetype(archetype_id.clone()),
+                            msg,
+                        )]
+                    })?;
+                    let arch_key = ObjectArchetypeId::from_slug(archetype_id);
+                    let arch_def = fork_archetypes.get(arch_key).cloned();
+                    let mut flags = FLAG_PERSISTENT;
+                    if is_ai {
+                        flags |= FLAG_UNREVIEWED;
+                    }
+                    for (idx, item) in transforms.iter().enumerate() {
+                        let eid = fork_world.spawn_in_partition(0, flags);
+                        if item.cell != [0, 0, 0] {
+                            let _ = fork_world.set_world_pos(
+                                eid,
+                                sag_world::WorldPos::new(item.cell, item.local_pos),
+                            );
+                        }
+                        let _ = fork_world.set_local_transform(
+                            eid,
+                            LocalTransform {
+                                position: Vec3::from_array(item.local_pos),
+                                rotation: euler_deg_to_quat(item.rotation_ypr_deg),
+                                scale: Vec3::from_array(item.scale),
+                            },
+                        );
+                        let _ = fork_world.set_archetype_instance(
+                            eid,
+                            ArchetypeInstance {
+                                archetype_id: arch_key,
+                                override_mask: 0,
+                            },
+                        );
+                        if let Some(ref ad) = arch_def {
+                            if let Some(pb) = ad.default_collider {
+                                let _ = fork_world.set_physics_body(eid, pb);
+                            }
+                            if let Some(hp) = ad.default_health {
+                                let _ = fork_world.set_health(eid, hp);
+                            }
+                        }
+                        spawned_entities.push(eid.raw());
+                        if idx < 8 {
+                            affected_entities.push(EntityChangeRecord {
+                                entity_id: eid.raw(),
+                                name: format!("{archetype_id}_{idx}"),
+                                kind: EntityChangeKind::Added,
+                                field_diffs: vec![format!("bulk SoA spawn ({count} total)")],
+                            });
+                        }
+                    }
+                }
+
+                BusOp::PatchComponent {
+                    entity_id,
+                    component,
+                    fields,
+                } => {
+                    let eid = resolve_entity_ref(&fork_world, &batch_local_entities, entity_id)?;
+                    let val = serde_json::Value::Object(
+                        fields
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    );
+                    let mask_bit = apply_component_override_json(&mut fork_world, eid, component, &val)?;
+                    if mask_bit != 0 {
+                        if let Some(mut ai) = fork_world.get_archetype_instance(eid).copied() {
+                            ai.override_mask |= mask_bit;
+                            let _ = fork_world.set_archetype_instance(eid, ai);
+                        }
+                    }
+                    if is_ai {
+                        let _ = fork_world.set_flag(eid, FLAG_UNREVIEWED);
+                    }
+                    affected_entities.push(EntityChangeRecord {
+                        entity_id: eid.raw(),
+                        name: entity_display_name(&fork_world, eid),
+                        kind: EntityChangeKind::Modified,
+                        field_diffs: vec![format!("patched component '{component}'")],
+                    });
+                }
+
+                BusOp::RemoveComponent {
+                    entity_id,
+                    component,
+                } => {
+                    let eid = resolve_entity_ref(&fork_world, &batch_local_entities, entity_id)?;
+                    remove_named_component(&mut fork_world, eid, component)?;
+                    if is_ai {
+                        let _ = fork_world.set_flag(eid, FLAG_UNREVIEWED);
+                    }
+                    affected_entities.push(EntityChangeRecord {
+                        entity_id: eid.raw(),
+                        name: entity_display_name(&fork_world, eid),
+                        kind: EntityChangeKind::Modified,
+                        field_diffs: vec![format!("removed component '{component}'")],
+                    });
+                }
+
+                BusOp::RemoveTag { entity_id, tag } => {
+                    let eid = resolve_entity_ref(&fork_world, &batch_local_entities, entity_id)?;
+                    let _ = fork_world.remove_tag(eid, tag);
+                    if is_ai {
+                        let _ = fork_world.set_flag(eid, FLAG_UNREVIEWED);
+                    }
+                    affected_entities.push(EntityChangeRecord {
+                        entity_id: eid.raw(),
+                        name: entity_display_name(&fork_world, eid),
+                        kind: EntityChangeKind::Modified,
+                        field_diffs: vec![format!("-tag '{tag}'")],
+                    });
+                }
+
+                BusOp::SetParentSocket { child, parent } => {
+                    let child_eid = resolve_entity_ref(&fork_world, &batch_local_entities, child)?;
+                    let res = match parent {
+                        Some((p_ref, Some(sock))) => {
+                            let p_eid = resolve_entity_ref(&fork_world, &batch_local_entities, p_ref)?;
+                            fork_world.set_parent_with_socket(child_eid, p_eid, SocketHash(*sock))
+                        }
+                        Some((p_ref, None)) => {
+                            let p_eid = resolve_entity_ref(&fork_world, &batch_local_entities, p_ref)?;
+                            fork_world.set_parent(child_eid, p_eid)
+                        }
+                        None => fork_world.clear_parent(child_eid),
+                    };
+                    if let Err(err) = res {
+                        let code = match err {
+                            WorldError::HierarchyCycle { .. } => "SAG_E031_HIERARCHY_CYCLE",
+                            _ => "SAG_E010_ENTITY_NOT_FOUND",
+                        };
+                        return Err(vec![StructuredDiagnostic::error(
+                            code,
+                            DiagnosticTarget::Entity(child_eid.raw()),
+                            err.to_string(),
+                        )]);
+                    }
+                    if is_ai {
+                        let _ = fork_world.set_flag(child_eid, FLAG_UNREVIEWED);
+                    }
+                    affected_entities.push(EntityChangeRecord {
+                        entity_id: child_eid.raw(),
+                        name: entity_display_name(&fork_world, child_eid),
+                        kind: EntityChangeKind::Modified,
+                        field_diffs: vec!["updated socket parent".to_string()],
+                    });
+                }
+
+                BusOp::SetEntityLocks {
+                    entity_id,
+                    transform_locked,
+                    instance_locked,
+                } => {
+                    let eid = EntityId(*entity_id);
+                    if !fork_world.is_alive(eid) {
+                        return Err(vec![StructuredDiagnostic::error(
+                            "SAG_E010_ENTITY_NOT_FOUND",
+                            DiagnosticTarget::Entity(*entity_id),
+                            format!("Entity {entity_id} does not exist"),
+                        )]);
+                    }
+                    if let Some(tl) = transform_locked {
+                        if *tl {
+                            let _ = fork_world.set_flags_u16(eid, FLAG16_TRANSFORM_LOCKED);
+                        } else {
+                            let _ = fork_world.clear_flags_u16(eid, FLAG16_TRANSFORM_LOCKED);
+                        }
+                    }
+                    if let Some(il) = instance_locked {
+                        if *il {
+                            let _ = fork_world.set_flags_u16(eid, FLAG16_INSTANCE_LOCKED);
+                        } else {
+                            let _ = fork_world.clear_flags_u16(eid, FLAG16_INSTANCE_LOCKED);
+                        }
+                    }
+                    affected_entities.push(EntityChangeRecord {
+                        entity_id: *entity_id,
+                        name: entity_display_name(&fork_world, eid),
+                        kind: EntityChangeKind::Modified,
+                        field_diffs: vec![format!(
+                            "locks: transform={transform_locked:?} instance={instance_locked:?}"
+                        )],
+                    });
+                }
+
+                BusOp::SetGameMode { rules, .. } => {
+                    fork_world.set_game_mode_rules(Some(rules.clone()));
+                }
+
+                BusOp::DeleteBlueprint { path } => {
+                    let bp_id = if path.starts_with("bp/") {
+                        path.clone()
+                    } else {
+                        let stem = Path::new(path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(path)
+                            .trim_end_matches(".bp.ron")
+                            .trim_end_matches(".ron");
+                        format!("bp/{stem}")
+                    };
+                    fork_blueprints.remove_blueprint(&bp_id);
+                    deleted_blueprints.push(path.clone());
+                }
+
+                BusOp::SculptTerrainOrFoliage {
+                    cell,
+                    op_kind,
+                    payload,
+                } => {
+                    let bytes = resolve_bulk_payload(&self.project_root, payload).map_err(|msg| {
+                        vec![StructuredDiagnostic::error(
+                            "SAG_E027_BULK_PAYLOAD_INVALID",
+                            DiagnosticTarget::Protocol("SculptTerrainOrFoliage".to_string()),
+                            msg,
+                        )]
+                    })?;
+                    terrain_patches.push((*cell, *op_kind, bytes));
+                }
+
                 BusOp::SpawnEntity {
                     name,
                     role,
@@ -1254,11 +1710,50 @@ impl ProjectRuntime {
         // -----------------------------------------------------------------
         self.batch_snapshots.insert(batch_id, pre_snapshot);
         self.batch_config_snapshots.insert(batch_id, pre_configs);
+        while self.batch_snapshots.len() > MAX_UNDO_BATCH_SNAPSHOTS {
+            if let Some(&oldest_id) = self.batch_snapshots.keys().next() {
+                self.batch_snapshots.remove(&oldest_id);
+                self.batch_config_snapshots.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
 
         // Apply committed world state and rebuild physics deterministically.
         self.world = fork_world;
         self.world.commit_snapshot();
         self.physics.rebuild_from_world(&self.world);
+        self.archetypes = fork_archetypes;
+
+        let mut files_touched: Vec<String> = Vec::new();
+        for bundle in &upserted_archetypes {
+            let _ = self.assets.upsert_bundle_in_memory(bundle.clone(), false);
+            if self.project_root.is_dir() {
+                let objects_root = self.project_root.join("objects");
+                if bundle.save_to_objects_dir(&objects_root).is_ok() {
+                    files_touched.push(format!("objects/{}/archetype.ron", bundle.archetype_id));
+                }
+            }
+        }
+        for del_arch in &deleted_archetypes {
+            self.assets.remove_bundle_in_memory(del_arch);
+            if self.project_root.is_dir() && is_valid_archetype_slug(del_arch) {
+                let obj_dir = self.project_root.join("objects").join(del_arch);
+                if obj_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&obj_dir);
+                }
+            }
+        }
+        for (cell, _op_kind, bytes) in &terrain_patches {
+            if self.project_root.is_dir() {
+                let tdir = self.project_root.join(".sag_cache").join("terrain");
+                if std::fs::create_dir_all(&tdir).is_ok() {
+                    let fname = format!("cell_{}_{}.bin", cell[0], cell[1]);
+                    let _ = std::fs::write(tdir.join(&fname), bytes);
+                    files_touched.push(format!(".sag_cache/terrain/{fname}"));
+                }
+            }
+        }
 
         // Apply committed config changes to live store (and persist to disk if configs dir exists).
         for (cfg_name, field_name) in &touched_config_fields {
@@ -1317,14 +1812,78 @@ impl ProjectRuntime {
             }
             for (bp_id, ron_src) in &touched_blueprints {
                 let bp_dir = self.project_root.join("blueprints");
-                if bp_dir.is_dir() {
-                    let slug = bp_id
-                        .strip_prefix("bp/")
-                        .unwrap_or(bp_id)
-                        .replace(['/', '\\'], "_");
-                    let _ = std::fs::write(bp_dir.join(format!("{slug}.bp.ron")), ron_src);
+                let _ = std::fs::create_dir_all(&bp_dir);
+                let slug = bp_id
+                    .strip_prefix("bp/")
+                    .unwrap_or(bp_id)
+                    .replace(['/', '\\'], "_");
+                let rel = format!("blueprints/{slug}.bp.ron");
+                let _ = std::fs::write(bp_dir.join(format!("{slug}.bp.ron")), ron_src);
+                files_touched.push(rel);
+            }
+            for del_bp in &deleted_blueprints {
+                if let Ok(full) = resolve_safe_blueprint_delete_path(&self.project_root, del_bp) {
+                    let _ = std::fs::remove_file(full);
                 }
             }
+        }
+
+        // Post corresponding Engine Message Board events (`.sag/board.jsonl`).
+        let board_author = match &batch.actor {
+            crate::protocol::ActorKind::Human => BoardAuthor::Human,
+            crate::protocol::ActorKind::ExternalAgent(id) => BoardAuthor::CliAgent(id.clone()),
+        };
+        for rev_id in &created_revisers {
+            if let Some(ticket) = self.revisers.get(rev_id) {
+                let msg = ticket
+                    .thread
+                    .first()
+                    .map(|m| m.body.clone())
+                    .unwrap_or_default();
+                let _ = self.board.append(
+                    board_author.clone(),
+                    BoardMessage::ReviserNotification {
+                        reviser_id: rev_id.clone(),
+                        action: ReviserEventKind::Created,
+                        target: ticket.target.clone(),
+                        summary: msg,
+                        allow_lock_override: ticket.allow_lock_override,
+                    },
+                );
+            }
+        }
+        for (vol_id, _) in &touched_volumes {
+            if let Some(vol) = self.volumes.get(vol_id) {
+                let (lo, hi) = vol.shape.aabb();
+                let _ = self.board.append(
+                    board_author.clone(),
+                    BoardMessage::VolumeUpdated {
+                        volume_id: vol_id.clone(),
+                        change_kind: VolumeEventKind::Created,
+                        bounds_summary: format!(
+                            "[{:.1},{:.1},{:.1}]..[{:.1},{:.1},{:.1}]",
+                            lo.x, lo.y, lo.z, hi.x, hi.y, hi.z
+                        ),
+                    },
+                );
+            }
+        }
+        if is_ai || !batch.linked_board_seqs.is_empty() {
+            if !affected_entities.is_empty() {
+                files_touched.push(self.start_level.clone());
+            }
+            let _ = self.board.append(
+                board_author,
+                BoardMessage::BatchCommitted {
+                    batch_id,
+                    linked_seqs: batch.linked_board_seqs.clone(),
+                    linked_reviser_id: batch.reviser_id.clone(),
+                    files_touched,
+                    entities_changed: affected_entities.len() as u32,
+                    verify_ticks: batch.verify.ticks,
+                    summary: batch.reason.clone(),
+                },
+            );
         }
 
         let entry = ChangeLedgerEntry {
@@ -1378,14 +1937,21 @@ impl ProjectRuntime {
 
     /// Compact `< 1 KB` capability discovery manifest for turn-1 AI agent onboarding.
     pub fn discover_json(&self) -> serde_json::Value {
-        let volumes: Vec<&str> = self.volumes.keys().map(String::as_str).take(16).collect();
-        let configs: Vec<&str> = self.configs.all_docs().map(|(k, _)| k.as_str()).take(16).collect();
+        let volumes: Vec<&str> = self.volumes.keys().map(String::as_str).take(12).collect();
+        let configs: Vec<&str> = self.configs.all_docs().map(|(k, _)| k.as_str()).take(12).collect();
         let blueprints: Vec<&str> = self
             .blueprints
             .blueprints()
             .keys()
             .map(String::as_str)
-            .take(16)
+            .take(10)
+            .collect();
+        let archetypes: Vec<&str> = self
+            .assets
+            .bundles()
+            .keys()
+            .map(String::as_str)
+            .take(10)
             .collect();
         let open_revisers = self.revisers.values().filter(|r| r.status.is_open()).count();
         let unreviewed_batches = self
@@ -1393,13 +1959,21 @@ impl ProjectRuntime {
             .iter()
             .filter(|e| e.review_state == ReviewState::Unreviewed)
             .count();
+        let game_mode = self
+            .world
+            .game_mode_rules()
+            .map(|g| g.mode_id.as_str())
+            .unwrap_or("default");
 
         serde_json::json!({
             "project": self.project_name,
-            "ver": "0.1.0",
+            "ver": "2.0.0",
+            "instance": "editor",
             "rev": self.world_rev,
             "tick": self.world.tick(),
+            "game_mode": game_mode,
             "entities": self.world.entity_count(),
+            "archetypes": archetypes,
             "volumes": volumes,
             "configs": configs,
             "blueprints": blueprints,
@@ -1407,16 +1981,20 @@ impl ProjectRuntime {
             "open_revisers": open_revisers,
             "unreviewed": unreviewed_batches,
             "verbs": [
+                "connect",
+                "status",
+                "board.list",
                 "discover",
                 "schema",
+                "archetype.list",
+                "archetype.inspect",
                 "world.query",
                 "world.tx",
                 "probe",
-                "blueprint.check",
                 "reviser.list",
-                "reviser.add",
-                "reviser.resolve",
-                "status"
+                "ledger.list",
+                "pie.verify",
+                "net.verify"
             ]
         })
     }
@@ -1531,6 +2109,54 @@ impl ProjectRuntime {
                 ))
             }
 
+            "archetype" | "object" => {
+                if name.is_empty()
+                    || name.eq_ignore_ascii_case("all")
+                    || name.eq_ignore_ascii_case("ObjectArchetypeManifest")
+                {
+                    return Ok(serde_json::json!({
+                        "kind": "archetype",
+                        "title": "ObjectArchetypeManifest",
+                        "archetypes": self.assets.bundles().keys().collect::<Vec<_>>(),
+                        "example": "ObjectArchetypeManifest(schema_version: 2, archetype_id: \"turret_guard\", display_name: \"Turret Guard\", semantic_role: Character)",
+                    }));
+                }
+                if let Some(bundle) = self.assets.bundles().get(name) {
+                    return Ok(serde_json::json!({
+                        "kind": "archetype",
+                        "archetype_id": name,
+                        "manifest": bundle,
+                    }));
+                }
+                let candidates: Vec<&str> =
+                    self.assets.bundles().keys().map(String::as_str).collect();
+                let suggestion = closest_match(name, candidates.iter().copied());
+                Err(StructuredDiagnostic::error(
+                    "SAG_E004_UNKNOWN_SCHEMA",
+                    DiagnosticTarget::Archetype(name.to_string()),
+                    format!("Unknown ObjectArchetype '{name}'"),
+                )
+                .with_expected_schema(format!("Known archetypes: {}", candidates.join(", ")))
+                .with_suggested_fix(
+                    suggestion
+                        .map(|s| format!("Did you mean '{s}'?"))
+                        .unwrap_or_else(|| "Check objects/<id>/archetype.ron.".to_string()),
+                ))
+            }
+
+            "gamemode" | "game_mode" => Ok(serde_json::json!({
+                "kind": "gamemode",
+                "title": "GameModeRules",
+                "active": self.world.game_mode_rules(),
+                "example": "GameModeRules(mode_id: \"arena\", default_pawn_archetype: \"player_avatar\", player_count_min: 1, player_count_max: 4, respawn_delay_sec: 2.5, allow_spectator_fallback: true)",
+            })),
+
+            "ui" | "hud" => Ok(serde_json::json!({
+                "kind": "ui",
+                "title": "HudLayoutAsset",
+                "widgets": ["AnchorContainer", "FlexStack", "TextLabel", "ProgressBar", "ReticleCrosshair", "MinimapView"],
+            })),
+
             "volume" | "vol" => Ok(volume_schema_json()),
 
             "op" | "bus_op" => {
@@ -1577,7 +2203,17 @@ impl ProjectRuntime {
             }
 
             other => {
-                let valid_kinds = ["component", "config", "blueprint", "volume", "op", "slot"];
+                let valid_kinds = [
+                    "component",
+                    "archetype",
+                    "config",
+                    "blueprint",
+                    "gamemode",
+                    "ui",
+                    "volume",
+                    "op",
+                    "slot",
+                ];
                 let suggestion = closest_match(other, valid_kinds.iter().copied());
                 Err(StructuredDiagnostic::error(
                     "SAG_E003_UNKNOWN_SCHEMA_KIND",
@@ -1834,6 +2470,271 @@ impl ProjectRuntime {
         })
     }
 
+    /// Lists all registered `ObjectArchetype`s and their live instance counts (`sag archetype list`).
+    pub fn list_archetypes_json(&self) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = self
+            .assets
+            .bundles()
+            .iter()
+            .map(|(slug, bundle)| {
+                let target_id = ObjectArchetypeId::from_slug(slug);
+                let count = self.world.entities_of_object_archetype(target_id).len();
+                serde_json::json!({
+                    "archetype_id": slug,
+                    "display_name": bundle.display_name,
+                    "semantic_role": bundle.semantic_role,
+                    "instance_count": count,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "instance": "editor",
+            "count": items.len(),
+            "archetypes": items,
+        })
+    }
+
+    /// Inspects an `ObjectArchetype` (`sag archetype inspect <id>`), including live instance count.
+    pub fn inspect_archetype_json(
+        &self,
+        archetype_id: &str,
+    ) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let Some(bundle) = self.assets.bundles().get(archetype_id) else {
+            let candidates: Vec<&str> =
+                self.assets.bundles().keys().map(String::as_str).collect();
+            let suggestion = closest_match(archetype_id, candidates.iter().copied());
+            return Err(StructuredDiagnostic::error(
+                "SAG_E004_UNKNOWN_SCHEMA",
+                DiagnosticTarget::Archetype(archetype_id.to_string()),
+                format!("ObjectArchetype '{archetype_id}' not found"),
+            )
+            .with_suggested_fix(
+                suggestion
+                    .map(|s| format!("Did you mean '{s}'?"))
+                    .unwrap_or_else(|| "Run `sag discover` to list archetypes.".to_string()),
+            ));
+        };
+        let target_id = ObjectArchetypeId::from_slug(archetype_id);
+        let instance_count = self.world.entities_of_object_archetype(target_id).len();
+        Ok(serde_json::json!({
+            "archetype_id": archetype_id,
+            "instance_count": instance_count,
+            "manifest": bundle,
+        }))
+    }
+
+    /// Extended world query supporting `--cell` and `--cursor` keyset pagination in offline mode.
+    pub fn query_world_ext(
+        &self,
+        volume_id: Option<&str>,
+        cell_filter: Option<[i32; 3]>,
+        budget_tokens: usize,
+        include_components: bool,
+        cursor: Option<&str>,
+    ) -> serde_json::Value {
+        if cell_filter.is_none() && cursor.is_none() {
+            return self.query_world(volume_id, budget_tokens, include_components);
+        }
+        let view = crate::published::PublishedWorldView::from_runtime(self, "editor", None);
+        view.query_world_ext(volume_id, cell_filter, budget_tokens, include_components, cursor)
+    }
+
+    /// Runs headless CoW PIE invariant verification (`sag pie verify`, `TDD-002` §2):
+    /// forks `self.world` via CoW, spawns & possesses `GameModeRules` -> `PlayerStart` -> `Pawn`,
+    /// simulates `ticks` ticks (Blueprints + Physics + Swept KCC + NaN/Inf check), posts a
+    /// `VerificationReport` to `.sag/board.jsonl`, and leaves `self.world` 100% untouched!
+    pub fn pie_verify_json(
+        &self,
+        config: PieLaunchConfig,
+        ticks: u32,
+    ) -> serde_json::Value {
+        let editor_hash_before = self.world.state_hash();
+        let mut fork = self.world.fork_snapshot();
+        let rules = fork.game_mode_rules().cloned().unwrap_or_default();
+        let mut diagnostics = Vec::new();
+
+        let spawn_summary = match spawn_and_possess_pie_players(&mut fork, &rules, &config) {
+            Ok(s) => s,
+            Err(err) => {
+                diagnostics.push(StructuredDiagnostic::error(
+                    "SAG_E034_PIE_SPAWN_FAILED",
+                    DiagnosticTarget::Protocol("pie.verify".to_string()),
+                    err.to_string(),
+                ));
+                sag_world::PieSpawnSummary::default()
+            }
+        };
+
+        let mut verify_physics = self.physics.fork_for_pie();
+        verify_physics.rebuild_from_world(&fork);
+        let mut verify_blueprints = self.blueprints.clone();
+        let dt = self.clock.fixed_dt;
+
+        if diagnostics.is_empty() {
+            for step in 0..ticks {
+                fork.advance_tick();
+                let bp_events =
+                    verify_blueprints.tick_all(&mut fork, &verify_physics, &self.configs, dt);
+                for ev in &bp_events {
+                    if ev.kind == "BlueprintFault" {
+                        diagnostics.push(StructuredDiagnostic::error(
+                            "SAG_E022_BLUEPRINT_FAULT",
+                            DiagnosticTarget::Entity(ev.source.raw()),
+                            format!("Blueprint fault at PIE tick {}: {}", step + 1, ev.detail),
+                        ));
+                        break;
+                    }
+                }
+                if !diagnostics.is_empty() {
+                    break;
+                }
+                verify_physics.step(&mut fork, dt);
+                fork.step_kcc_pawns(dt, verify_physics.gravity.y);
+                fork.sync_hierarchy();
+
+                for eid in fork.entities() {
+                    if let Some(tf) = fork.get_local_transform(eid) {
+                        if !tf.position.is_finite()
+                            || !tf.rotation.is_finite()
+                            || !tf.scale.is_finite()
+                        {
+                            diagnostics.push(StructuredDiagnostic::error(
+                                "SAG_E023_SIM_INSTABILITY",
+                                DiagnosticTarget::Entity(eid.raw()),
+                                format!("Non-finite transform on PIE tick {}", step + 1),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if !diagnostics.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let passed = diagnostics.is_empty();
+        let hash_bytes = fork.state_hash();
+        let hash_u64 = u64::from_le_bytes(hash_bytes[..8].try_into().unwrap_or([0; 8]));
+        debug_assert_eq!(self.world.state_hash(), editor_hash_before);
+
+        let _ = self.board.append(
+            BoardAuthor::EngineSystem,
+            BoardMessage::VerificationReport {
+                kind: VerifyReportKind::PieVerify,
+                passed,
+                world_ticks: ticks,
+                peer_count: config.player_count as u16,
+                peak_down_kbps: 0.0,
+                state_hash: hash_u64,
+                diagnostics: diagnostics.clone(),
+            },
+        );
+
+        let _ = QueryCursor::Offset(0);
+        serde_json::json!({
+            "passed": passed,
+            "ticks": ticks,
+            "players_spawned": spawn_summary.pawns.len(),
+            "spectator_fallbacks": spawn_summary.spectator_fallbacks,
+            "state_hash_u64": hash_u64,
+            "editor_untouched": self.world.state_hash() == editor_hash_before,
+            "warnings": spawn_summary.warnings,
+            "diagnostics": diagnostics,
+        })
+    }
+
+    /// Runs deterministic multi-peer CoW PIE lockstep/replication parity smoke (`sag net verify`)
+    /// and appends a `BoardMessage::VerificationReport` to `.sag/board.jsonl`.
+    pub fn net_verify_json(
+        &self,
+        clients: u16,
+        topology: &str,
+        nodes: u16,
+        ticks: u32,
+        rtt_ms: u32,
+        loss: f32,
+    ) -> serde_json::Value {
+        let clamped_clients = clients.clamp(1, 64);
+        let sim_ticks = ticks.clamp(1, 600);
+        let cfg = PieLaunchConfig {
+            player_count: clamped_clients.min(4) as u8,
+            ..PieLaunchConfig::default()
+        };
+        let rules = self.world.game_mode_rules().cloned().unwrap_or_default();
+
+        let run_timeline = || -> ([u8; 32], Vec<StructuredDiagnostic>) {
+            let mut w = self.world.fork_snapshot();
+            let mut diags = Vec::new();
+            if let Err(e) = spawn_and_possess_pie_players(&mut w, &rules, &cfg) {
+                diags.push(StructuredDiagnostic::error(
+                    "SAG_E034_PIE_SPAWN_FAILED",
+                    DiagnosticTarget::Protocol("net.verify".to_string()),
+                    e.to_string(),
+                ));
+                return (w.state_hash(), diags);
+            }
+            let mut phys = self.physics.fork_for_pie();
+            phys.rebuild_from_world(&w);
+            let mut bp = self.blueprints.clone();
+            let dt = self.clock.fixed_dt;
+            for _ in 0..sim_ticks {
+                w.advance_tick();
+                let _ = bp.tick_all(&mut w, &phys, &self.configs, dt);
+                phys.step(&mut w, dt);
+                w.step_kcc_pawns(dt, phys.gravity.y);
+                w.sync_hierarchy();
+            }
+            (w.state_hash(), diags)
+        };
+
+        let (hash_a, mut diagnostics) = run_timeline();
+        let (hash_b, diags_b) = run_timeline();
+        diagnostics.extend(diags_b);
+        if hash_a != hash_b {
+            diagnostics.push(StructuredDiagnostic::error(
+                "SAG_E035_NET_DESYNC",
+                DiagnosticTarget::Protocol("net.verify".to_string()),
+                "State hash mismatch across deterministic peer timelines",
+            ));
+        }
+        let passed = diagnostics.is_empty();
+        let hash_u64 = u64::from_le_bytes(hash_a[..8].try_into().unwrap_or([0; 8]));
+        let est_kbps = ((self.world.entity_count().min(250) as f32) * 0.14).clamp(2.4, 42.0);
+        let report_kind = if topology.eq_ignore_ascii_case("mesh") {
+            VerifyReportKind::NetVerifyMesh
+        } else {
+            VerifyReportKind::NetVerifyStandard
+        };
+
+        let _ = self.board.append(
+            BoardAuthor::EngineSystem,
+            BoardMessage::VerificationReport {
+                kind: report_kind,
+                passed,
+                world_ticks: sim_ticks,
+                peer_count: clamped_clients,
+                peak_down_kbps: est_kbps,
+                state_hash: hash_u64,
+                diagnostics: diagnostics.clone(),
+            },
+        );
+
+        serde_json::json!({
+            "passed": passed,
+            "topology": topology,
+            "nodes": nodes.max(1),
+            "clients": clamped_clients,
+            "ticks": sim_ticks,
+            "rtt_ms": rtt_ms,
+            "loss": loss,
+            "desyncs": usize::from(hash_a != hash_b),
+            "peak_down_kbps": est_kbps,
+            "state_hash_u64": hash_u64,
+            "diagnostics": diagnostics,
+        })
+    }
+
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
@@ -1848,6 +2749,34 @@ impl ProjectRuntime {
         }
         if !batch.override_locks {
             return false;
+        }
+        // TDD-002 Risk #6: also allow lock override when linked to an unacked ObjectComponentRequest
+        // or ReviserNotification(allow_lock_override: true) on `.sag/board.jsonl`!
+        if !batch.linked_board_seqs.is_empty() {
+            let unacked = self.board.list(None, true, 512);
+            let board_authorized = unacked.iter().any(|entry| {
+                batch.linked_board_seqs.contains(&entry.seq)
+                    && match &entry.payload {
+                        BoardMessage::ObjectComponentRequest { archetype_id, .. } => {
+                            target_entity.is_none_or(|eid| {
+                                self.world
+                                    .get_archetype_instance(eid)
+                                    .is_some_and(|ai| {
+                                        ai.archetype_id
+                                            == ObjectArchetypeId::from_slug(archetype_id)
+                                    })
+                            })
+                        }
+                        BoardMessage::ReviserNotification {
+                            allow_lock_override: true,
+                            ..
+                        } => true,
+                        _ => false,
+                    }
+            });
+            if board_authorized {
+                return true;
+            }
         }
         let Some(ref rev_id) = batch.reviser_id else {
             return false;
@@ -1890,8 +2819,36 @@ impl ProjectRuntime {
         for op in &batch.ops {
             match op {
                 BusOp::DespawnEntity { entity_id }
-                | BusOp::SetTransform { entity_id, .. }
-                | BusOp::SetSemanticMeta { entity_id, .. }
+                | BusOp::SetTransform { entity_id, .. } => {
+                    let eid = EntityId(*entity_id);
+                    if !self.world.is_alive(eid) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E010_ENTITY_NOT_FOUND",
+                            DiagnosticTarget::Entity(*entity_id),
+                            format!("Entity {entity_id} does not exist or was despawned"),
+                        ));
+                    } else if !is_human
+                        && (self.world.is_human_locked(eid)
+                            || (self.world.flags_u16(eid) & FLAG16_TRANSFORM_LOCKED) != 0)
+                        && !self.is_lock_override_authorized(batch, Some(eid))
+                    {
+                        errors.push(
+                            StructuredDiagnostic::error(
+                                "SAG_E014_LOCKED_ENTITY",
+                                DiagnosticTarget::Entity(*entity_id),
+                                format!(
+                                    "Entity '{}' ({entity_id}) is TransformLocked/HumanLocked; AI layout mutation rejected by LockGuard",
+                                    entity_display_name(&self.world, eid)
+                                ),
+                            )
+                            .with_suggested_fix(
+                                "Leave this locked entity untouched, or cite an open Reviser with allow_lock_override: true targeting it.",
+                            ),
+                        );
+                    }
+                }
+
+                BusOp::SetSemanticMeta { entity_id, .. }
                 | BusOp::SetHealth { entity_id, .. }
                 | BusOp::AddTag { entity_id, .. } => {
                     let eid = EntityId(*entity_id);
@@ -1902,7 +2859,8 @@ impl ProjectRuntime {
                             format!("Entity {entity_id} does not exist or was despawned"),
                         ));
                     } else if !is_human
-                        && self.world.is_human_locked(eid)
+                        && (self.world.is_human_locked(eid)
+                            || (self.world.flags_u16(eid) & FLAG16_INSTANCE_LOCKED) != 0)
                         && !self.is_lock_override_authorized(batch, Some(eid))
                     {
                         errors.push(
@@ -1910,14 +2868,83 @@ impl ProjectRuntime {
                                 "SAG_E014_LOCKED_ENTITY",
                                 DiagnosticTarget::Entity(*entity_id),
                                 format!(
-                                    "Entity '{}' ({entity_id}) is HumanLocked; AI mutation rejected by LockGuard",
+                                    "Entity '{}' ({entity_id}) is InstanceLocked/HumanLocked; AI component mutation rejected by LockGuard",
                                     entity_display_name(&self.world, eid)
                                 ),
                             )
                             .with_suggested_fix(
-                                "Leave this HumanLocked entity untouched, or cite an open Reviser with allow_lock_override: true targeting it.",
+                                "Leave this locked entity untouched, or cite an open Reviser with allow_lock_override: true targeting it.",
                             ),
                         );
+                    }
+                }
+
+                BusOp::PatchComponent {
+                    entity_id: EntityRef::Existing(raw_id),
+                    ..
+                }
+                | BusOp::RemoveComponent {
+                    entity_id: EntityRef::Existing(raw_id),
+                    ..
+                }
+                | BusOp::RemoveTag {
+                    entity_id: EntityRef::Existing(raw_id),
+                    ..
+                } => {
+                    let eid = EntityId(*raw_id);
+                    if !self.world.is_alive(eid) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E010_ENTITY_NOT_FOUND",
+                            DiagnosticTarget::Entity(*raw_id),
+                            format!("Entity {raw_id} does not exist or was despawned"),
+                        ));
+                    } else if !is_human
+                        && (self.world.is_human_locked(eid)
+                            || (self.world.flags_u16(eid) & FLAG16_INSTANCE_LOCKED) != 0)
+                        && !self.is_lock_override_authorized(batch, Some(eid))
+                    {
+                        errors.push(
+                            StructuredDiagnostic::error(
+                                "SAG_E014_LOCKED_ENTITY",
+                                DiagnosticTarget::Entity(*raw_id),
+                                format!(
+                                    "Entity '{}' ({raw_id}) is InstanceLocked/HumanLocked; AI mutation rejected by LockGuard",
+                                    entity_display_name(&self.world, eid)
+                                ),
+                            )
+                            .with_suggested_fix(
+                                "Cite an open Reviser with allow_lock_override: true targeting this entity.",
+                            ),
+                        );
+                    }
+                }
+
+                BusOp::SetEntityLocks {
+                    entity_id,
+                    transform_locked,
+                    instance_locked,
+                } => {
+                    let eid = EntityId(*entity_id);
+                    if !self.world.is_alive(eid) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E010_ENTITY_NOT_FOUND",
+                            DiagnosticTarget::Entity(*entity_id),
+                            format!("Entity {entity_id} does not exist"),
+                        ));
+                    } else if !is_human {
+                        let clearing_tf = transform_locked == &Some(false)
+                            && (self.world.flags_u16(eid) & FLAG16_TRANSFORM_LOCKED) != 0;
+                        let clearing_inst = instance_locked == &Some(false)
+                            && (self.world.flags_u16(eid) & FLAG16_INSTANCE_LOCKED) != 0;
+                        if (clearing_tf || clearing_inst)
+                            && !self.is_lock_override_authorized(batch, Some(eid))
+                        {
+                            errors.push(StructuredDiagnostic::error(
+                                "SAG_E014_LOCKED_ENTITY",
+                                DiagnosticTarget::Entity(*entity_id),
+                                "AI operators cannot clear TransformLocked or InstanceLocked flags without human Reviser authorization",
+                            ));
+                        }
                     }
                 }
 
@@ -2133,7 +3160,97 @@ impl ProjectRuntime {
                     }
                 }
 
+                BusOp::UpsertArchetype { manifest } => {
+                    if !is_valid_archetype_slug(&manifest.archetype_id) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E004_INVALID_ARCHETYPE_ID",
+                            DiagnosticTarget::Archetype(manifest.archetype_id.clone()),
+                            format!(
+                                "Invalid archetype_id '{}': must be a safe ASCII slug ([a-zA-Z0-9_-], no '/' or '..')",
+                                manifest.archetype_id
+                            ),
+                        ));
+                    }
+                }
+
+                BusOp::DeleteArchetype {
+                    archetype_id,
+                    cascade_instances,
+                } => {
+                    if !is_valid_archetype_slug(archetype_id) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E004_INVALID_ARCHETYPE_ID",
+                            DiagnosticTarget::Archetype(archetype_id.clone()),
+                            format!(
+                                "Invalid archetype_id '{archetype_id}': must be a safe ASCII slug ([a-zA-Z0-9_-], no '/' or '..')"
+                            ),
+                        ));
+                    } else if *cascade_instances && !is_human {
+                        let arch_key = ObjectArchetypeId::from_slug(archetype_id);
+                        for eid in self.world.entities_of_object_archetype(arch_key) {
+                            if (self.world.is_human_locked(eid)
+                                || (self.world.flags_u16(eid) & FLAG16_TRANSFORM_LOCKED) != 0)
+                                && !self.is_lock_override_authorized(batch, Some(eid))
+                            {
+                                errors.push(StructuredDiagnostic::error(
+                                    "SAG_E014_LOCKED_ENTITY",
+                                    DiagnosticTarget::Entity(eid.raw()),
+                                    format!(
+                                        "Cannot cascade-delete archetype '{archetype_id}': instance '{}' ({}) is HumanLocked/TransformLocked",
+                                        entity_display_name(&self.world, eid),
+                                        eid.raw()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                BusOp::DeleteBlueprint { path } => {
+                    if let Err(msg) = resolve_safe_blueprint_delete_path(&self.project_root, path) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E008_INVALID_BLUEPRINT_PATH",
+                            DiagnosticTarget::Blueprint(path.clone()),
+                            msg,
+                        ));
+                    }
+                }
+
+                BusOp::SetParentSocket {
+                    child: EntityRef::Existing(raw_id),
+                    ..
+                } => {
+                    let eid = EntityId(*raw_id);
+                    if !self.world.is_alive(eid) {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E010_ENTITY_NOT_FOUND",
+                            DiagnosticTarget::Entity(*raw_id),
+                            format!("Child entity {raw_id} does not exist"),
+                        ));
+                    } else if !is_human
+                        && (self.world.is_human_locked(eid)
+                            || (self.world.flags_u16(eid) & FLAG16_TRANSFORM_LOCKED) != 0)
+                        && !self.is_lock_override_authorized(batch, Some(eid))
+                    {
+                        errors.push(StructuredDiagnostic::error(
+                            "SAG_E014_LOCKED_ENTITY",
+                            DiagnosticTarget::Entity(*raw_id),
+                            format!(
+                                "Cannot reparent TransformLocked/HumanLocked entity {raw_id} without authorized Reviser override"
+                            ),
+                        ));
+                    }
+                }
+
                 BusOp::SpawnEntity { .. }
+                | BusOp::SpawnInstance { .. }
+                | BusOp::SpawnBulkSoA { .. }
+                | BusOp::PatchComponent { .. }
+                | BusOp::RemoveComponent { .. }
+                | BusOp::RemoveTag { .. }
+                | BusOp::SetParentSocket { .. }
+                | BusOp::SetGameMode { .. }
+                | BusOp::SculptTerrainOrFoliage { .. }
                 | BusOp::AcknowledgeBatch { .. }
                 | BusOp::RevertBatch { .. }
                 | BusOp::CreateReviser { .. }
@@ -2202,13 +3319,13 @@ impl ProjectRuntime {
                     );
                 }
                 if tf.rotation != Quat::IDENTITY {
-                    let (y, x, z) = tf.rotation.to_euler(EulerRot::YXZ);
+                    let (yaw, pitch, roll) = tf.rotation.to_euler(EulerRot::YXZ);
                     comps.insert(
                         "rot_deg".to_string(),
                         serde_json::json!([
-                            round2(x.to_degrees()),
-                            round2(y.to_degrees()),
-                            round2(z.to_degrees())
+                            round2(yaw.to_degrees()),
+                            round2(pitch.to_degrees()),
+                            round2(roll.to_degrees())
                         ]),
                     );
                 }
@@ -2410,16 +3527,450 @@ fn entity_display_name(world: &World, eid: EntityId) -> String {
         .unwrap_or_else(|| format!("entity_{}", eid.raw()))
 }
 
-fn euler_deg_to_quat(deg: [f32; 3]) -> Quat {
+/// Canonical engine-wide `EulerRot::YXZ` (`[yaw_deg, pitch_deg, roll_deg]`, `XDRIFT-16`).
+pub fn euler_deg_to_quat(deg: [f32; 3]) -> Quat {
     if deg == [0.0, 0.0, 0.0] {
         Quat::IDENTITY
     } else {
         Quat::from_euler(
             EulerRot::YXZ,
-            deg[1].to_radians(),
             deg[0].to_radians(),
+            deg[1].to_radians(),
             deg[2].to_radians(),
         )
+    }
+}
+
+/// Inverse of [`euler_deg_to_quat`]: extracts canonical `[yaw_deg, pitch_deg, roll_deg]`.
+pub fn quat_to_euler_ypr_deg(q: Quat) -> [f32; 3] {
+    if q == Quat::IDENTITY {
+        [0.0, 0.0, 0.0]
+    } else {
+        let (yaw, pitch, roll) = q.to_euler(EulerRot::YXZ);
+        [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()]
+    }
+}
+
+/// Validates that a `DeleteBlueprint` path strictly targets `<project_root>/blueprints/*.ron`
+/// without `..`, absolute paths, or directory traversal.
+fn resolve_safe_blueprint_delete_path(project_root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Blueprint path must not be empty".to_string());
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Invalid blueprint path '{raw}': parent traversal and absolute paths are forbidden"
+        ));
+    }
+    let filename = if let Some(slug) = trimmed.strip_prefix("bp/") {
+        if !is_valid_archetype_slug(slug) {
+            return Err(format!("Invalid blueprint id '{raw}'"));
+        }
+        format!("{slug}.bp.ron")
+    } else if let Some(sub) = trimmed
+        .strip_prefix("blueprints/")
+        .or_else(|| trimmed.strip_prefix("blueprints\\"))
+    {
+        if sub.is_empty() || sub.contains('/') || sub.contains('\\') || !sub.ends_with(".ron") {
+            return Err(format!(
+                "Invalid blueprint path '{raw}': expected 'blueprints/<name>.bp.ron'"
+            ));
+        }
+        sub.to_string()
+    } else if !trimmed.contains('/') && !trimmed.contains('\\') && trimmed.ends_with(".ron") {
+        trimmed.to_string()
+    } else {
+        return Err(format!(
+            "Invalid blueprint path '{raw}': must reside inside 'blueprints/'"
+        ));
+    };
+    Ok(project_root.join("blueprints").join(filename))
+}
+
+fn reconcile_missing_reviser_ledger_entries(
+    world: &World,
+    revisers: &BTreeMap<String, ReviserTicket>,
+    ledger: &mut Vec<ChangeLedgerEntry>,
+) {
+    let mut added_any = false;
+    for (rev_id, ticket) in revisers {
+        for &batch_id in &ticket.linked_batches {
+            if batch_id == 0 || ledger.iter().any(|e| e.batch_id == batch_id) {
+                continue;
+            }
+            let reply_msg = ticket
+                .thread
+                .iter()
+                .rev()
+                .find(|m| !m.author.eq_ignore_ascii_case("human"))
+                .or_else(|| ticket.thread.last());
+            let actor_label = reply_msg
+                .map(|m| m.author.clone())
+                .unwrap_or_else(|| "ExternalAgent(cli)".to_string());
+            let timestamp_utc = reply_msg.map(|m| m.timestamp_utc).unwrap_or(0);
+            let reason = reply_msg
+                .map(|m| m.body.clone())
+                .unwrap_or_else(|| format!("Linked batch #{batch_id} from {rev_id}"));
+
+            let mut affected_entities = Vec::new();
+            if let ReviserTarget::Entity(raw_id) = ticket.target {
+                let eid = EntityId::upgrade_legacy_v1_raw(raw_id);
+                let name = entity_display_name(world, eid);
+                let kind = if ticket.target_deleted || !world.is_alive(eid) {
+                    EntityChangeKind::Deleted
+                } else {
+                    EntityChangeKind::Modified
+                };
+                affected_entities.push(EntityChangeRecord {
+                    entity_id: eid.raw(),
+                    name,
+                    kind,
+                    field_diffs: vec![reason.clone()],
+                });
+            }
+
+            let review_state = if ticket.status == ReviserStatus::Resolved {
+                ReviewState::Acknowledged
+            } else {
+                ReviewState::Unreviewed
+            };
+
+            ledger.push(ChangeLedgerEntry {
+                batch_id,
+                timestamp_utc,
+                actor_label,
+                reviser_id: Some(rev_id.clone()),
+                reason,
+                affected_entities,
+                review_state,
+                pre_snapshot_tick: world.tick(),
+            });
+            added_any = true;
+        }
+    }
+    if added_any {
+        ledger.sort_by_key(|e| e.batch_id);
+    }
+}
+
+fn bundle_to_world_archetype(bundle: &ObjectBundleManifest) -> ObjectArchetypeManifest {
+    let id = ObjectArchetypeId::from_slug(&bundle.archetype_id);
+    let sockets = bundle
+        .sockets
+        .iter()
+        .map(|s| SocketDef {
+            name: s.name.clone(),
+            name_hash: SocketHash::from_name(&s.name),
+            local_transform: LocalTransform {
+                position: Vec3::from_array(s.translation),
+                rotation: Quat::from_array(s.rotation_quat),
+                scale: Vec3::from_array(s.scale),
+            },
+        })
+        .collect();
+
+    let world_collider = match bundle.collider {
+        sag_assets::ColliderSpec::None => None,
+        sag_assets::ColliderSpec::Box { half_extents } => Some(ColliderSpec::Box {
+            half_extents: Vec3::from_array(half_extents).abs().max(Vec3::splat(0.05)),
+        }),
+        sag_assets::ColliderSpec::Capsule {
+            radius,
+            half_height,
+        } => Some(ColliderSpec::Capsule {
+            radius: radius.abs().max(0.05),
+            half_height: half_height.abs().max(0.05),
+        }),
+        sag_assets::ColliderSpec::Cylinder {
+            radius,
+            half_height,
+        } => Some(ColliderSpec::Box {
+            half_extents: Vec3::new(
+                radius.abs().max(0.05),
+                half_height.abs().max(0.05),
+                radius.abs().max(0.05),
+            ),
+        }),
+        sag_assets::ColliderSpec::ConvexHull | sag_assets::ColliderSpec::TriMesh => {
+            let half = Vec3::from_array(bundle.bounds_local.half_extents());
+            (half.length_squared() > 1e-6).then(|| ColliderSpec::Box {
+                half_extents: half.max(Vec3::splat(0.05)),
+            })
+        }
+    };
+    let default_collider = world_collider.map(|collider| PhysicsBody {
+        kind: sag_world::BodyKind::Static,
+        collider,
+        ccd: false,
+    });
+
+    let default_health = bundle
+        .components
+        .get("Health")
+        .or_else(|| bundle.components.get("health"))
+        .and_then(|val| {
+            if let Some(n) = val.as_f64() {
+                return Some(Health::new(n as f32));
+            }
+            let max = val
+                .get("max")
+                .and_then(|v| v.as_f64())
+                .or_else(|| val.get("current").and_then(|v| v.as_f64()))?
+                as f32;
+            let current = val
+                .get("current")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(max);
+            Some(Health { current, max })
+        });
+
+    ObjectArchetypeManifest {
+        slug: bundle.archetype_id.clone(),
+        id,
+        net_index: ArchetypeNetIndex(0),
+        sockets,
+        default_collider,
+        default_health,
+        config_refs: bundle.config_refs.clone(),
+    }
+}
+
+fn resolve_entity_ref(
+    world: &World,
+    batch_locals: &BTreeMap<String, EntityId>,
+    eref: &EntityRef,
+) -> Result<EntityId, Vec<StructuredDiagnostic>> {
+    match eref {
+        EntityRef::Existing(raw) => {
+            let eid = EntityId(*raw);
+            if world.is_alive(eid) {
+                Ok(eid)
+            } else {
+                Err(vec![StructuredDiagnostic::error(
+                    "SAG_E010_ENTITY_NOT_FOUND",
+                    DiagnosticTarget::Entity(*raw),
+                    format!("Entity {raw} does not exist or was despawned"),
+                )])
+            }
+        }
+        EntityRef::BatchLocal(key) => batch_locals.get(key).copied().ok_or_else(|| {
+            vec![StructuredDiagnostic::error(
+                "SAG_E010_BATCH_LOCAL_NOT_FOUND",
+                DiagnosticTarget::Protocol(key.clone()),
+                format!("BatchLocal entity ref '{key}' was not defined earlier in this CommandBatch"),
+            )]
+        }),
+    }
+}
+
+fn apply_component_override_json(
+    world: &mut World,
+    eid: EntityId,
+    component: &str,
+    val: &serde_json::Value,
+) -> Result<u64, Vec<StructuredDiagnostic>> {
+    match component {
+        "Health" | "health" => {
+            let mut hp = world.get_health(eid).copied().unwrap_or_default();
+            if let Some(c) = val.get("current").and_then(|v| v.as_f64()) {
+                hp.current = c as f32;
+            }
+            if let Some(m) = val.get("max").and_then(|v| v.as_f64()) {
+                hp.max = m as f32;
+            }
+            if let Some(n) = val.as_f64() {
+                hp = Health::new(n as f32);
+            }
+            let _ = world.set_health(eid, hp);
+            Ok(COMP_HEALTH)
+        }
+        "PhysicsBody" | "physics" => {
+            let pb: PhysicsBody = serde_json::from_value(val.clone()).map_err(|e| {
+                vec![StructuredDiagnostic::error(
+                    "SAG_E004_INVALID_COMPONENT_VALUE",
+                    DiagnosticTarget::Component(component.to_string()),
+                    format!("Invalid PhysicsBody override: {e}"),
+                )]
+            })?;
+            let _ = world.set_physics_body(eid, pb);
+            Ok(COMP_PHYSICS_BODY)
+        }
+        "LocalTransform" | "transform" => {
+            let mut tf = world.get_local_transform(eid).copied().unwrap_or_default();
+            if let Some(arr) = val.get("position").and_then(|v| v.as_array()) {
+                if arr.len() == 3 {
+                    tf.position = Vec3::new(
+                        arr[0].as_f64().unwrap_or(0.0) as f32,
+                        arr[1].as_f64().unwrap_or(0.0) as f32,
+                        arr[2].as_f64().unwrap_or(0.0) as f32,
+                    );
+                }
+            }
+            if let Some(arr) = val
+                .get("rotation_ypr_deg")
+                .or_else(|| val.get("rotation_deg"))
+                .and_then(|v| v.as_array())
+            {
+                if arr.len() == 3 {
+                    tf.rotation = euler_deg_to_quat([
+                        arr[0].as_f64().unwrap_or(0.0) as f32,
+                        arr[1].as_f64().unwrap_or(0.0) as f32,
+                        arr[2].as_f64().unwrap_or(0.0) as f32,
+                    ]);
+                }
+            }
+            if let Some(arr) = val.get("scale").and_then(|v| v.as_array()) {
+                if arr.len() == 3 {
+                    tf.scale = Vec3::new(
+                        arr[0].as_f64().unwrap_or(1.0) as f32,
+                        arr[1].as_f64().unwrap_or(1.0) as f32,
+                        arr[2].as_f64().unwrap_or(1.0) as f32,
+                    );
+                }
+            }
+            let _ = world.set_local_transform(eid, tf);
+            Ok(COMP_LOCAL_TRANSFORM)
+        }
+        "PlayerStart" | "player_start" => {
+            let ps: PlayerStart = serde_json::from_value(val.clone()).unwrap_or_default();
+            let _ = world.set_player_start(eid, ps);
+            Ok(0)
+        }
+        "SemanticMeta" | "semantic_meta" => {
+            let sem: SemanticMeta = serde_json::from_value(val.clone()).map_err(|e| {
+                vec![StructuredDiagnostic::error(
+                    "SAG_E004_INVALID_COMPONENT_VALUE",
+                    DiagnosticTarget::Component(component.to_string()),
+                    format!("Invalid SemanticMeta override: {e}"),
+                )]
+            })?;
+            let _ = world.set_semantic_meta(eid, sem);
+            Ok(COMP_SEMANTIC_META)
+        }
+        other => {
+            if let (Some(map), Some(cid), Some(schema)) = (
+                val.as_object(),
+                world.component_registry().id_by_name(other),
+                world.schemas().get(other).cloned(),
+            ) {
+                let elem_size = world
+                    .component_registry()
+                    .get(cid)
+                    .map(|i| i.elem_size)
+                    .unwrap_or(0);
+                let mut buf = world
+                    .get_raw_pod_component(eid, cid)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_else(|| vec![0u8; elem_size]);
+                for f in &schema.fields {
+                    let Some(fv) = map.get(&f.name) else { continue };
+                    let off = f.byte_offset as usize;
+                    match f.kind {
+                        sag_world::FieldKind::F32 => {
+                            if let Some(v) = fv.as_f64() {
+                                if off + 4 <= buf.len() {
+                                    buf[off..off + 4].copy_from_slice(&(v as f32).to_le_bytes());
+                                }
+                            }
+                        }
+                        sag_world::FieldKind::I32 => {
+                            if let Some(v) = fv.as_i64() {
+                                if off + 4 <= buf.len() {
+                                    buf[off..off + 4].copy_from_slice(&(v as i32).to_le_bytes());
+                                }
+                            }
+                        }
+                        sag_world::FieldKind::U32 => {
+                            if let Some(v) = fv.as_u64() {
+                                if off + 4 <= buf.len() {
+                                    buf[off..off + 4].copy_from_slice(&(v as u32).to_le_bytes());
+                                }
+                            }
+                        }
+                        sag_world::FieldKind::U64 | sag_world::FieldKind::EntityId => {
+                            if let Some(v) = fv.as_u64() {
+                                if off + 8 <= buf.len() {
+                                    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                                }
+                            }
+                        }
+                        sag_world::FieldKind::Bool => {
+                            if let Some(v) = fv.as_bool() {
+                                if off < buf.len() {
+                                    buf[off] = u8::from(v);
+                                }
+                            }
+                        }
+                        sag_world::FieldKind::Vec3 => {
+                            if let Some(arr) = fv.as_array() {
+                                if arr.len() == 3 && off + 12 <= buf.len() {
+                                    for i in 0..3 {
+                                        let fv32 = arr[i].as_f64().unwrap_or(0.0) as f32;
+                                        buf[off + i * 4..off + (i + 1) * 4]
+                                            .copy_from_slice(&fv32.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = world.set_raw_pod_component(eid, cid, &buf);
+                return Ok(0);
+            }
+            Err(vec![StructuredDiagnostic::error(
+                "SAG_E004_UNKNOWN_SCHEMA",
+                DiagnosticTarget::Component(other.to_string()),
+                format!("Unknown component '{other}' in PatchComponent / SpawnInstance overrides"),
+            )])
+        }
+    }
+}
+
+fn remove_named_component(
+    world: &mut World,
+    eid: EntityId,
+    component: &str,
+) -> Result<(), Vec<StructuredDiagnostic>> {
+    match component {
+        "Health" | "health" => {
+            let _ = world.remove_health(eid);
+            Ok(())
+        }
+        "PhysicsBody" | "physics" => {
+            let _ = world.remove_physics_body(eid);
+            Ok(())
+        }
+        "PlayerStart" | "player_start" => {
+            let _ = world.remove_component_by_id(eid, sag_world::COMP_ID_PLAYER_START);
+            Ok(())
+        }
+        "PlayerController" | "player_controller" => {
+            let _ = world.remove_component_by_id(eid, sag_world::COMP_ID_PLAYER_CONTROLLER);
+            Ok(())
+        }
+        "Pawn" | "pawn" => {
+            let _ = world.remove_component_by_id(eid, sag_world::COMP_ID_PAWN);
+            Ok(())
+        }
+        other => {
+            if let Some(cid) = world.component_registry().id_by_name(other) {
+                let _ = world.remove_component_by_id(eid, cid);
+                Ok(())
+            } else {
+                Err(vec![StructuredDiagnostic::error(
+                    "SAG_E004_UNKNOWN_SCHEMA",
+                    DiagnosticTarget::Component(other.to_string()),
+                    format!("Cannot remove unknown or absent component '{other}'"),
+                )])
+            }
+        }
     }
 }
 

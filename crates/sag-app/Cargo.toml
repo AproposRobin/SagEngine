@@ -34,6 +34,7 @@ sag-world = { workspace = true }
 sag-blueprints = { workspace = true }
 sag-sdk = { workspace = true }
 sag-assets = { workspace = true }
+sag-audio = { workspace = true }
 
 glam = { workspace = true }
 serde = { workspace = true }

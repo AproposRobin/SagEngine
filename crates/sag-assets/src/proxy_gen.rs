@@ -51,14 +51,35 @@ pub fn generate_proxy_mesh(slot: &AssetSlot) -> MeshData {
         .iter()
         .map(|s| (s.name.clone(), s.local_pos))
         .collect();
+    let socket_transforms: BTreeMap<String, crate::object_bundle::SocketTransform> = slot
+        .sockets
+        .iter()
+        .map(|s| {
+            let rot = glam::Quat::from_euler(
+                glam::EulerRot::YXZ,
+                s.local_rot_deg[0].to_radians(),
+                s.local_rot_deg[1].to_radians(),
+                s.local_rot_deg[2].to_radians(),
+            );
+            (
+                s.name.clone(),
+                crate::object_bundle::SocketTransform {
+                    translation: Vec3::from(s.local_pos),
+                    rotation: rot,
+                    scale: Vec3::ONE,
+                },
+            )
+        })
+        .collect();
 
-    MeshData {
+    MeshData::with_socket_transforms(
         vertices,
         indices,
         bounds,
         sockets,
-        source: AssetSource::ProceduralProxy,
-    }
+        socket_transforms,
+        AssetSource::ProceduralProxy,
+    )
 }
 
 fn triplanar_uv(pos: Vec3, normal: Vec3, grid_scale_m: f32) -> [f32; 2] {

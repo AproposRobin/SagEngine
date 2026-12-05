@@ -1,0 +1,24 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "player_avatar",
+    display_name: "Player Avatar",
+    semantic_role: Character,
+    config_refs: ["movement", "dash"],
+    bounds_local: Aabb(min: (-0.4, 0.0, -0.4), max: (0.4, 1.8, 0.4)),
+    pivot: BottomCenter,
+    collider: Capsule(radius: 0.4, half_height: 0.5),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Capsule(segments: 16)),
+        audio: {
+            "dash": AudioSlot(fallback_synth: DashWhoosh, gain_db: -2.0, max_distance_m: 24.0),
+            "footstep": AudioSlot(fallback_synth: Footstep, gain_db: -8.0, max_distance_m: 18.0),
+        },
+    ),
+    sockets: [
+        SocketDef(name: "head", translation: (0.0, 1.65, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+        SocketDef(name: "hand_r", translation: (0.42, 1.0, -0.15), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+        SocketDef(name: "dash_trail", translation: (0.0, 0.9, 0.35), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://char/player_avatar"),
+)

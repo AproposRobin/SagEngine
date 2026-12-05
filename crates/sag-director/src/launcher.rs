@@ -1,15 +1,12 @@
-//! Full-viewport dark-studio Startup Project Launcher for `sag-director`.
+//! Full-viewport dark-studio Startup Project Launcher for `sag-director` v2.0.
 //!
 //! Rendered by `sag-app` / `Sagittarius.exe` when launched without `--project`, or whenever
-//! the user clicks `"Projects"` (`DirectorAction::ReturnToLauncher`) in Bridge Designer mode.
+//! the user clicks `"Projects"` (`DirectorAction::ReturnToLauncher`) in the Studio bar.
 
 use std::path::PathBuf;
 
 use egui::{Color32, RichText, Stroke};
-use sag_bus::AiConnectorConfig;
 use serde::{Deserialize, Serialize};
-
-use crate::connector_ui::{connector_pill_label, draw_connector_modal, ConnectorUiEvent};
 
 const COLOR_BG: Color32 = Color32::from_rgb(12, 15, 22);
 const COLOR_CARD: Color32 = Color32::from_rgb(20, 25, 36);
@@ -28,14 +25,16 @@ pub struct RecentProject {
     pub last_opened_utc: u64,
 }
 
-/// Starter template offered when scaffolding a brand-new Sagittarius project.
+/// Starter template offered when scaffolding a brand-new Sagittarius v2.0 project.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default, Serialize, Deserialize)]
 pub enum ProjectTemplate {
-    /// Playable 3D arena with movement/dash configs, cover volumes, and starter entities.
+    /// Playable 3D arena with GameModeRules, PlayerStart, ObjectArchetypes, and cover volumes.
     #[default]
     Arena3D,
-    /// Minimal 3D sandbox with ground plane, player spawn, and one starter Informative Volume.
+    /// Minimal 3D sandbox with ground plane, PlayerStart, starter volume, and Message Board.
     EmptySandbox3D,
+    /// Streaming `256m` WorldCell terrain & foliage starter for open-world / MMO blockouts.
+    OpenWorldTerrain3D,
 }
 
 impl ProjectTemplate {
@@ -45,6 +44,7 @@ impl ProjectTemplate {
         match self {
             Self::Arena3D => "3D Arena Starter",
             Self::EmptySandbox3D => "Empty 3D Sandbox",
+            Self::OpenWorldTerrain3D => "Open-World Terrain 3D",
         }
     }
 
@@ -53,10 +53,13 @@ impl ProjectTemplate {
     pub fn description(self) -> &'static str {
         match self {
             Self::Arena3D => {
-                "Playable 3D arena with movement & dash configs, cover slots, and starter zone."
+                "Playable 3D arena with GameModeRules, PlayerStart, ObjectArchetypes, and starter zone."
             }
             Self::EmptySandbox3D => {
-                "Clean 3D floor, player spawn, starter volume, and AI agent quickstart."
+                "Clean 3D floor, PlayerStart, starter volume, and Open-for-Connect CLI quickstart."
+            }
+            Self::OpenWorldTerrain3D => {
+                "256m WorldCell terrain & foliage starter with GameModeRules and MMO streaming layout."
             }
         }
     }
@@ -77,12 +80,6 @@ pub enum LauncherAction {
     },
     /// Launch the bundled `samples/arena_proving_ground` demo project.
     OpenBuiltInSample,
-    /// Persist the BYO-AI connector config.
-    SaveConnectorConfig(AiConnectorConfig),
-    /// Test the BYO-AI connector.
-    TestConnector(AiConnectorConfig),
-    /// Discover models for the connector.
-    DiscoverConnectorModels(AiConnectorConfig),
 }
 
 /// Client-side UI state for the full-viewport Startup Project Launcher.
@@ -94,12 +91,6 @@ pub struct LauncherState {
     pub new_parent_dir: String,
     pub new_template: ProjectTemplate,
     pub error_banner: Option<String>,
-    pub connector: AiConnectorConfig,
-    pub show_connector_modal: bool,
-    pub show_api_key: bool,
-    pub available_models: Vec<String>,
-    pub connector_status: Option<(bool, String)>,
-    pub connector_testing: bool,
 }
 
 impl Default for LauncherState {
@@ -111,12 +102,6 @@ impl Default for LauncherState {
             new_parent_dir: String::new(),
             new_template: ProjectTemplate::Arena3D,
             error_banner: None,
-            connector: AiConnectorConfig::default(),
-            show_connector_modal: false,
-            show_api_key: false,
-            available_models: Vec::new(),
-            connector_status: None,
-            connector_testing: false,
         }
     }
 }
@@ -136,12 +121,6 @@ impl LauncherState {
             new_parent_dir: default_parent_dir.into(),
             new_template: ProjectTemplate::Arena3D,
             error_banner: None,
-            connector: AiConnectorConfig::default(),
-            show_connector_modal: false,
-            show_api_key: false,
-            available_models: Vec::new(),
-            connector_status: None,
-            connector_testing: false,
         }
     }
 }
@@ -177,7 +156,7 @@ pub fn draw_launcher_ui(ctx: &egui::Context, state: &mut LauncherState) -> Optio
                                 );
                                 ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new("v0.1  |  AI-First 3D Studio")
+                                    RichText::new("v2.0  |  AI-First 3D & MMO Studio")
                                         .monospace()
                                         .color(COLOR_CYAN)
                                         .size(12.5),
@@ -185,28 +164,18 @@ pub fn draw_launcher_ui(ctx: &egui::Context, state: &mut LauncherState) -> Optio
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let label = connector_pill_label(&state.connector);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(label)
-                                                        .strong()
-                                                        .color(COLOR_INDIGO)
-                                                        .size(12.5),
-                                                )
-                                                .rounding(12.0),
-                                            )
-                                            .on_hover_text("Configure AI Connector")
-                                            .clicked()
-                                        {
-                                            state.show_connector_modal = true;
-                                        }
+                                        ui.label(
+                                            RichText::new("Open-for-Connect CLI Bus (.sag/board.jsonl)")
+                                                .monospace()
+                                                .color(COLOR_INDIGO)
+                                                .size(11.5),
+                                        );
                                     },
                                 );
                             });
                             ui.label(
                                 RichText::new(
-                                    "Viewport Information Bridge, Deterministic 3D Sandbox & Local AI Control Plane",
+                                    "Dockable Viewport Information Bridge, CoW Multi-PIE & External AI Agent Control Plane",
                                 )
                                 .color(COLOR_MUTED)
                                 .size(13.0),
@@ -246,38 +215,13 @@ pub fn draw_launcher_ui(ctx: &egui::Context, state: &mut LauncherState) -> Optio
 
                             // Two-column studio layout: Recent & Quick Launch | + New Game Project
                             ui.columns(2, |cols| {
-                                // Left column: Quick actions + Recent Projects
                                 draw_quick_actions_and_recent(&mut cols[0], state, &mut action);
-
-                                // Right column: + New Game Project form
                                 draw_new_project_card(&mut cols[1], state, &mut action);
                             });
                         });
                     });
                 });
         });
-
-    let ev = draw_connector_modal(
-        ctx,
-        &mut state.connector,
-        &mut state.show_connector_modal,
-        &mut state.show_api_key,
-        &state.available_models,
-        state.connector_status.as_ref(),
-        state.connector_testing,
-        None,
-    );
-    match ev {
-        Some(ConnectorUiEvent::Save(c)) => {
-            state.show_connector_modal = false;
-            action = Some(LauncherAction::SaveConnectorConfig(c));
-        }
-        Some(ConnectorUiEvent::Test(c)) => action = Some(LauncherAction::TestConnector(c)),
-        Some(ConnectorUiEvent::Discover(c)) => {
-            action = Some(LauncherAction::DiscoverConnectorModels(c))
-        }
-        None => {}
-    }
 
     action
 }
@@ -287,7 +231,6 @@ fn draw_quick_actions_and_recent(
     state: &LauncherState,
     action: &mut Option<LauncherAction>,
 ) {
-    // Quick Launch card
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
@@ -343,7 +286,6 @@ fn draw_quick_actions_and_recent(
 
     ui.add_space(14.0);
 
-    // Recent Projects card
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -437,7 +379,7 @@ fn draw_new_project_card(
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Scaffold a complete Sagittarius project with RON configs, Informative Volumes, Asset Slots, and Agent Quickstart.",
+                "Scaffold a complete Sagittarius v2.0 project with ObjectArchetypes, GameModeRules, Informative Volumes, and Agent Message Board.",
             )
             .color(COLOR_MUTED)
             .size(12.0),
@@ -462,7 +404,11 @@ fn draw_new_project_card(
 
         ui.label(RichText::new("Template").strong().size(12.0));
         ui.add_space(4.0);
-        for tmpl in [ProjectTemplate::Arena3D, ProjectTemplate::EmptySandbox3D] {
+        for tmpl in [
+            ProjectTemplate::Arena3D,
+            ProjectTemplate::EmptySandbox3D,
+            ProjectTemplate::OpenWorldTerrain3D,
+        ] {
             let selected = state.new_template == tmpl;
             if ui
                 .radio(selected, RichText::new(tmpl.label()).strong().size(12.5))

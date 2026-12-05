@@ -1,12 +1,16 @@
 //! Wire protocol, atomic `CommandBatch` operations, structured LLM diagnostics,
-//! and JSON-RPC 2.0 request/response envelopes for `sag-bus`.
+//! and JSON-RPC 2.0 request/response envelopes for `sag-bus` (`TDD-002` §3).
 
 use crate::ledger::EntityChangeRecord;
 use crate::revisers::{CameraPose, ReviserStatus, ReviserTarget};
+use crate::shm::BulkPayloadRef;
 use crate::volumes::InformativeVolume;
+use glam::Vec3;
+use sag_assets::ObjectBundleManifest;
 use sag_config::ConfigValue;
-use sag_world::{PhysicsBody, SemanticMeta};
+use sag_world::{GameModeRules, PhysicsBody, SemanticMeta, WorldPos};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Top-level errors returned by `sag-bus` project loading, IPC, and client calls.
@@ -51,7 +55,6 @@ pub enum BusError {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ActorKind {
     ExternalAgent(String),
-    Dispatcher(String),
     Human,
 }
 
@@ -72,7 +75,6 @@ impl ActorKind {
     pub fn label(&self) -> String {
         match self {
             Self::ExternalAgent(name) => format!("ExternalAgent({name})"),
-            Self::Dispatcher(model) => format!("Dispatcher({model})"),
             Self::Human => "Human".to_string(),
         }
     }
@@ -92,6 +94,60 @@ pub struct VerifySpec {
     pub max_tick_ms: Option<f32>,
 }
 
+/// Entity reference inside a [`CommandBatch`] resolving either a pre-existing `EntityId`
+/// or a `BatchLocal` handle spawned earlier in the same atomic batch (`TDD-002` §3).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum EntityRef {
+    Existing(u64),
+    BatchLocal(String),
+}
+
+/// `256m` cell-relative or flat world-origin `[f32; 3]` position specifier (`TDD-002` §3).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorldPosSpec {
+    Flat([f32; 3]),
+    CellRelative { cell: [i32; 3], local: [f32; 3] },
+}
+
+impl Default for WorldPosSpec {
+    fn default() -> Self {
+        Self::Flat([0.0, 0.0, 0.0])
+    }
+}
+
+impl WorldPosSpec {
+    pub fn to_world_pos_and_local(self) -> (Option<WorldPos>, Vec3) {
+        match self {
+            Self::Flat(p) => (None, Vec3::from_array(p)),
+            Self::CellRelative { cell, local } => {
+                let wp = WorldPos::new(cell, local);
+                (Some(wp), Vec3::from_array(wp.local))
+            }
+        }
+    }
+
+    pub fn approx_flat_vec3(self) -> Vec3 {
+        match self {
+            Self::Flat(p) => Vec3::from_array(p),
+            Self::CellRelative { cell, local } => {
+                let f = WorldPos::new(cell, local).to_f64();
+                Vec3::new(f[0] as f32, f[1] as f32, f[2] as f32)
+            }
+        }
+    }
+}
+
+/// Terrain or procedural foliage edit operation kind for [`BusOp::SculptTerrainOrFoliage`] (`TDD-002` §3 / `TDD-007`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TerrainBusOpKind {
+    RaiseLower,
+    Flatten,
+    Smooth,
+    PaintSplatLayer,
+    PaintFoliageDensity,
+}
+
 fn default_scale() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
@@ -100,9 +156,51 @@ fn default_true() -> bool {
     true
 }
 
-/// Atomic mutation operation inside a [`CommandBatch`].
+/// Atomic mutation operation inside a [`CommandBatch`] (`TDD-002` §3).
+///
+/// All Euler rotations use intrinsic **`EulerRot::YXZ` (`[yaw_deg, pitch_deg, roll_deg]`)**.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BusOp {
+    /// v2.0: Create or update `objects/<archetype_id>/archetype.ron` and propagate non-overridden defaults.
+    UpsertArchetype {
+        manifest: Box<ObjectBundleManifest>,
+    },
+    /// v2.0: Delete an `ObjectArchetype` and optionally cascade-despawn instances.
+    DeleteArchetype {
+        archetype_id: String,
+        #[serde(default)]
+        cascade_instances: bool,
+    },
+    /// v2.0: Spawn an instance of an `ObjectArchetype` with optional `BatchLocal` prefab hierarchy ref.
+    SpawnInstance {
+        #[serde(default)]
+        local_ref: Option<String>,
+        name: String,
+        archetype_id: String,
+        #[serde(default)]
+        pos: WorldPosSpec,
+        #[serde(default)]
+        rotation_ypr_deg: [f32; 3],
+        #[serde(default = "default_scale")]
+        scale: [f32; 3],
+        #[serde(default)]
+        parent: Option<(EntityRef, Option<u32>)>,
+        #[serde(default)]
+        volume_id: Option<String>,
+        #[serde(default)]
+        overrides: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default = "default_true")]
+        persistent: bool,
+    },
+    /// v2.0: Bulk-spawn up to `50,000+` instances via `memmap2` shared-memory or inline `Pod` slice (`0` JSON float parsing).
+    SpawnBulkSoA {
+        archetype_id: String,
+        count: u32,
+        payload: BulkPayloadRef,
+    },
+    /// Legacy/direct entity spawn (`slot_id` or `archetype_id`).
     SpawnEntity {
         name: String,
         #[serde(default)]
@@ -110,7 +208,7 @@ pub enum BusOp {
         #[serde(default)]
         slot_id: String,
         position: [f32; 3],
-        #[serde(default)]
+        #[serde(default, alias = "rotation_ypr_deg")]
         rotation_deg: [f32; 3],
         #[serde(default = "default_scale")]
         scale: [f32; 3],
@@ -133,10 +231,21 @@ pub enum BusOp {
     SetTransform {
         entity_id: u64,
         position: [f32; 3],
-        #[serde(default)]
+        #[serde(default, alias = "rotation_ypr_deg")]
         rotation_deg: Option<[f32; 3]>,
         #[serde(default)]
         scale: Option<[f32; 3]>,
+    },
+    /// v2.0: Patch built-in or dynamic `#[repr(C)] Pod` component fields and record per-instance override bitmask.
+    PatchComponent {
+        entity_id: EntityRef,
+        component: String,
+        fields: BTreeMap<String, serde_json::Value>,
+    },
+    /// v2.0: Remove a component from an entity.
+    RemoveComponent {
+        entity_id: EntityRef,
+        component: String,
     },
     SetSemanticMeta {
         entity_id: u64,
@@ -152,9 +261,37 @@ pub enum BusOp {
         entity_id: u64,
         tag: String,
     },
+    /// v2.0: Remove a sparse tag from an entity (`Existing` or `BatchLocal`).
+    RemoveTag {
+        entity_id: EntityRef,
+        tag: String,
+    },
     SetParent {
         child_id: u64,
         parent_id: Option<u64>,
+    },
+    /// v2.0: Set parent-child hierarchy with optional `SocketHash` attachment and `EntityRef` support.
+    SetParentSocket {
+        child: EntityRef,
+        parent: Option<(EntityRef, Option<u32>)>,
+    },
+    /// v2.0: Independently toggle `FLAG16_TRANSFORM_LOCKED` vs `FLAG16_INSTANCE_LOCKED` (`TDD-002` §3 & §7).
+    SetEntityLocks {
+        entity_id: u64,
+        #[serde(default)]
+        transform_locked: Option<bool>,
+        #[serde(default)]
+        instance_locked: Option<bool>,
+    },
+    SetHumanLock {
+        entity_id: u64,
+        locked: bool,
+    },
+    /// v2.0: Configure level `GameModeRules` (`default_pawn_archetype`, `max_players`, respawn rules).
+    SetGameMode {
+        #[serde(default)]
+        level_id: Option<String>,
+        rules: GameModeRules,
     },
     SetConfig {
         config: String,
@@ -164,9 +301,9 @@ pub enum BusOp {
     UpsertBlueprint {
         ron_source: String,
     },
-    SetHumanLock {
-        entity_id: u64,
-        locked: bool,
+    /// v2.0: Remove a blueprint asset from memory and `blueprints/<slug>.bp.ron`.
+    DeleteBlueprint {
+        path: String,
     },
     AcknowledgeBatch {
         batch_id: u64,
@@ -201,20 +338,37 @@ pub enum BusOp {
     DeleteReviser {
         reviser_id: String,
     },
+    /// v2.0: Terrain heightfield / splat / foliage scatter brush patch (`TDD-002` §3 / `TDD-007`).
+    SculptTerrainOrFoliage {
+        cell: [i32; 2],
+        op_kind: TerrainBusOpKind,
+        payload: BulkPayloadRef,
+    },
 }
 
 /// Canonical list of all supported [`BusOp`] variant names for progressive discovery and typo hints.
 pub const KNOWN_BUS_OP_NAMES: &[&str] = &[
+    "UpsertArchetype",
+    "DeleteArchetype",
+    "SpawnInstance",
+    "SpawnBulkSoA",
     "SpawnEntity",
     "DespawnEntity",
     "SetTransform",
+    "PatchComponent",
+    "RemoveComponent",
     "SetSemanticMeta",
     "SetHealth",
     "AddTag",
+    "RemoveTag",
     "SetParent",
+    "SetParentSocket",
+    "SetEntityLocks",
+    "SetHumanLock",
+    "SetGameMode",
     "SetConfig",
     "UpsertBlueprint",
-    "SetHumanLock",
+    "DeleteBlueprint",
     "AcknowledgeBatch",
     "RevertBatch",
     "UpsertVolume",
@@ -222,6 +376,7 @@ pub const KNOWN_BUS_OP_NAMES: &[&str] = &[
     "CreateReviser",
     "UpdateReviserStatus",
     "DeleteReviser",
+    "SculptTerrainOrFoliage",
 ];
 
 /// Atomic transaction submitted to `sag-bus` for lock enforcement, CoW verification, and commit.
@@ -237,6 +392,9 @@ pub struct CommandBatch {
     pub actor: ActorKind,
     #[serde(default)]
     pub reviser_id: Option<String>,
+    /// Sequence numbers on `.sag/board.jsonl` addressed by this batch (`TDD-002` §3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_board_seqs: Vec<u64>,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
@@ -258,6 +416,7 @@ pub enum DiagnosticSeverity {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DiagnosticTarget {
     Entity(u64),
+    Archetype(String),
     Component(String),
     Config(String),
     Blueprint(String),
@@ -322,13 +481,22 @@ pub struct BatchExecutionReport {
     pub warnings: Vec<StructuredDiagnostic>,
 }
 
-/// JSON-RPC 2.0 request envelope over the local `sag-bus` IPC transport.
+/// JSON-RPC 2.0 request envelope over the local `sag-bus` IPC transport (`TDD-002` §2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BusRequest {
     #[serde(default = "jsonrpc_version")]
     pub jsonrpc: String,
     pub id: serde_json::Value,
     pub method: String,
+    /// Per-session bearer token from `.sag_cache/daemon.json` (`TDD-002` §1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    /// Optional target `WorldInstance` (`"editor"`, `"pie-standalone"`, `"pie-server"`, `"pie-client-0..3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Optional CLI agent identifier used to renew its `90s` session lease automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub params: serde_json::Value,
 }
@@ -343,8 +511,26 @@ impl BusRequest {
             jsonrpc: jsonrpc_version(),
             id: id.into(),
             method: method.into(),
+            auth: None,
+            instance: None,
+            agent_id: None,
             params,
         }
+    }
+
+    pub fn with_auth(mut self, token: Option<String>) -> Self {
+        self.auth = token;
+        self
+    }
+
+    pub fn with_instance(mut self, instance: Option<String>) -> Self {
+        self.instance = instance;
+        self
+    }
+
+    pub fn with_agent(mut self, agent_id: Option<String>) -> Self {
+        self.agent_id = agent_id;
+        self
     }
 }
 
@@ -396,13 +582,45 @@ fn jsonrpc_version() -> String {
 /// Returns a compact JSON schema + minimal example for a named [`BusOp`] variant.
 pub fn bus_op_schema_json(name: &str) -> Option<serde_json::Value> {
     let (fields, example) = match name {
+        "UpsertArchetype" => (
+            serde_json::json!({ "manifest": "ObjectArchetypeManifest" }),
+            r#"UpsertArchetype(manifest: ObjectArchetypeManifest(schema_version: 2, archetype_id: "turret_guard", display_name: "Turret Guard", semantic_role: Character))"#,
+        ),
+        "DeleteArchetype" => (
+            serde_json::json!({ "archetype_id": "String", "cascade_instances": "bool" }),
+            r#"DeleteArchetype(archetype_id: "turret_guard", cascade_instances: false)"#,
+        ),
+        "SpawnInstance" => (
+            serde_json::json!({
+                "local_ref": "Option<String>",
+                "name": "String",
+                "archetype_id": "String",
+                "pos": "[f32; 3] | { cell: [i32; 3], local: [f32; 3] }",
+                "rotation_ypr_deg": "[f32; 3] (EulerRot::YXZ [yaw, pitch, roll] deg)",
+                "scale": "[f32; 3]",
+                "parent": "Option<(EntityRef, Option<u32>)>",
+                "volume_id": "Option<String>",
+                "overrides": "BTreeMap<String, Value>",
+                "tags": "Vec<String>",
+                "persistent": "bool"
+            }),
+            r#"SpawnInstance(local_ref: Some("t1"), name: "NorthTurret", archetype_id: "turret_guard", pos: (0.0, 0.0, -14.0), rotation_ypr_deg: (180.0, 0.0, 0.0))"#,
+        ),
+        "SpawnBulkSoA" => (
+            serde_json::json!({
+                "archetype_id": "String",
+                "count": "u32",
+                "payload": "InlineBytes(Vec<u8>) | SharedMem { shm_name, offset, byte_len, blake3 }"
+            }),
+            r#"SpawnBulkSoA(archetype_id: "courtyard_pillar", count: 50000, payload: SharedMem(shm_name: ".sag_cache/shm/bus_1.shm", offset: 0, byte_len: 2400000, blake3: [0; 32]))"#,
+        ),
         "SpawnEntity" => (
             serde_json::json!({
                 "name": "String",
                 "role": "String (optional)",
                 "slot_id": "String (e.g. 'slot://env/pillar')",
                 "position": "[f32; 3]",
-                "rotation_deg": "[f32; 3] (optional)",
+                "rotation_deg": "[f32; 3] (EulerRot::YXZ [yaw, pitch, roll])",
                 "scale": "[f32; 3] (optional, default [1,1,1])",
                 "volume_id": "Option<String>",
                 "blueprint_id": "Option<String>",
@@ -421,10 +639,22 @@ pub fn bus_op_schema_json(name: &str) -> Option<serde_json::Value> {
             serde_json::json!({
                 "entity_id": "u64",
                 "position": "[f32; 3]",
-                "rotation_deg": "Option<[f32; 3]>",
+                "rotation_deg": "Option<[f32; 3]> ([yaw, pitch, roll] deg)",
                 "scale": "Option<[f32; 3]>"
             }),
             r#"SetTransform(entity_id: 4294967296, position: (4.0, 0.0, -12.0))"#,
+        ),
+        "PatchComponent" => (
+            serde_json::json!({
+                "entity_id": "Existing(u64) | BatchLocal(String)",
+                "component": "String",
+                "fields": "BTreeMap<String, Value>"
+            }),
+            r#"PatchComponent(entity_id: Existing(4294967296), component: "Health", fields: { "current": 150.0, "max": 150.0 })"#,
+        ),
+        "RemoveComponent" => (
+            serde_json::json!({ "entity_id": "EntityRef", "component": "String" }),
+            r#"RemoveComponent(entity_id: Existing(4294967296), component: "Health")"#,
         ),
         "SetSemanticMeta" => (
             serde_json::json!({ "entity_id": "u64", "meta": "SemanticMeta" }),
@@ -438,21 +668,45 @@ pub fn bus_op_schema_json(name: &str) -> Option<serde_json::Value> {
             serde_json::json!({ "entity_id": "u64", "tag": "String" }),
             r#"AddTag(entity_id: 4294967296, tag: "Player")"#,
         ),
+        "RemoveTag" => (
+            serde_json::json!({ "entity_id": "EntityRef", "tag": "String" }),
+            r#"RemoveTag(entity_id: Existing(4294967296), tag: "Player")"#,
+        ),
         "SetParent" => (
             serde_json::json!({ "child_id": "u64", "parent_id": "Option<u64>" }),
             r#"SetParent(child_id: 4294967297, parent_id: Some(4294967296))"#,
+        ),
+        "SetParentSocket" => (
+            serde_json::json!({ "child": "EntityRef", "parent": "Option<(EntityRef, Option<u32>)>" }),
+            r#"SetParentSocket(child: BatchLocal("gun"), parent: Some((BatchLocal("turret"), None)))"#,
+        ),
+        "SetEntityLocks" => (
+            serde_json::json!({
+                "entity_id": "u64",
+                "transform_locked": "Option<bool>",
+                "instance_locked": "Option<bool>"
+            }),
+            r#"SetEntityLocks(entity_id: 4294967296, transform_locked: Some(true), instance_locked: Some(false))"#,
+        ),
+        "SetHumanLock" => (
+            serde_json::json!({ "entity_id": "u64", "locked": "bool" }),
+            r#"SetHumanLock(entity_id: 4294967296, locked: true)"#,
+        ),
+        "SetGameMode" => (
+            serde_json::json!({ "level_id": "Option<String>", "rules": "GameModeRules" }),
+            r#"SetGameMode(level_id: None, rules: GameModeRules(mode_id: "arena", default_pawn_archetype: "player_avatar", player_count_min: 1, player_count_max: 4, respawn_delay_sec: 2.5, allow_spectator_fallback: true))"#,
         ),
         "SetConfig" => (
             serde_json::json!({ "config": "String", "field": "String", "value": "ConfigValue" }),
             r#"SetConfig(config: "movement", field: "move_speed", value: Float(8.5))"#,
         ),
         "UpsertBlueprint" => (
-            serde_json::json!({ "ron_source": "String (valid Blueprint RON)" }),
-            r#"UpsertBlueprint(ron_source: "Blueprint(id: \"bp/idle\", schema_version: 1, state_machine: StateMachine(initial: \"Idle\", states: { \"Idle\": State() }))")"#,
+            serde_json::json!({ "ron_source": "String (valid BlueprintDoc v2 RON)" }),
+            r#"UpsertBlueprint(ron_source: "BlueprintDoc(id: \"bp/idle\", schema_version: 2, target_archetype: \"turret_guard\", state_machine: StateMachineDef(initial: \"Idle\", states: { \"Idle\": StateDef() }))")"#,
         ),
-        "SetHumanLock" => (
-            serde_json::json!({ "entity_id": "u64", "locked": "bool" }),
-            r#"SetHumanLock(entity_id: 4294967296, locked: true)"#,
+        "DeleteBlueprint" => (
+            serde_json::json!({ "path": "String" }),
+            r#"DeleteBlueprint(path: "blueprints/turret_guard.bp.ron")"#,
         ),
         "AcknowledgeBatch" => (
             serde_json::json!({ "batch_id": "u64" }),
@@ -472,7 +726,7 @@ pub fn bus_op_schema_json(name: &str) -> Option<serde_json::Value> {
         ),
         "CreateReviser" => (
             serde_json::json!({
-                "target": "Entity(u64) | Volume(String) | WorldPoint([f32;3]) | AssetSlot(String)",
+                "target": "Entity(u64) | Archetype { archetype_id, slot } | Volume(String) | WorldPoint([f32;3])",
                 "message": "String",
                 "author": "Option<String>",
                 "allow_lock_override": "bool",
@@ -487,6 +741,14 @@ pub fn bus_op_schema_json(name: &str) -> Option<serde_json::Value> {
         "DeleteReviser" => (
             serde_json::json!({ "reviser_id": "String" }),
             r#"DeleteReviser(reviser_id: "rev_0001")"#,
+        ),
+        "SculptTerrainOrFoliage" => (
+            serde_json::json!({
+                "cell": "[i32; 2]",
+                "op_kind": "RaiseLower | Flatten | Smooth | PaintSplatLayer | PaintFoliageDensity",
+                "payload": "BulkPayloadRef"
+            }),
+            r#"SculptTerrainOrFoliage(cell: (0, 0), op_kind: Flatten, payload: InlineBytes([]))"#,
         ),
         "all" => {
             return Some(serde_json::json!({

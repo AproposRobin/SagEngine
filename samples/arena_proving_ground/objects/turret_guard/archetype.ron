@@ -1,0 +1,23 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "turret_guard",
+    display_name: "Turret Guard",
+    semantic_role: Character,
+    config_refs: ["turret"],
+    bounds_local: Aabb(min: (-0.6, 0.0, -0.6), max: (0.6, 2.0, 0.6)),
+    pivot: BottomCenter,
+    collider: Cylinder(radius: 0.6, half_height: 1.0),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: Cylinder(segments: 16)),
+        audio: {
+            "fire": AudioSlot(fallback_synth: LaserZap, gain_db: -1.5, max_distance_m: 36.0),
+        },
+    ),
+    sockets: [
+        SocketDef(name: "muzzle", translation: (0.0, 1.45, -0.65), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+        SocketDef(name: "sensor_eye", translation: (0.0, 1.65, -0.45), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+        SocketDef(name: "base", translation: (0.0, 0.0, 0.0), rotation_quat: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ],
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://char/turret_guard"),
+)

@@ -1,10 +1,11 @@
 use crate::cell::WorldPos;
 use crate::components::{
-    DashState, GlobalTransform, Health, LocalTransform, PhysicsBody, PlayerControlled,
-    SemanticMeta, Velocity,
+    ArchetypeInstance, DashState, GlobalTransform, Health, LocalTransform, PhysicsBody,
+    PlayerControlled, SemanticMeta, Velocity,
 };
 use crate::entity::{EntityId, SocketHash};
 use crate::error::{WorldError, WorldResult};
+use crate::gameplay::{GameModeRules, Pawn, PlayerController, PlayerStart};
 use crate::sparse::Relation;
 use crate::world::World;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Deterministic serialized representation of one entity inside a RON level manifest.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct EntityRecord {
     pub id: EntityId,
     #[serde(default)]
@@ -65,8 +66,117 @@ impl Default for LevelManifest {
     }
 }
 
+/// Extended v2.0 RON wire schema supporting `GameModeRules`, `ArchetypeInstance`, `PlayerStart`,
+/// `PlayerController`, and `Pawn` while preserving 100% compatibility with v1 `LevelManifest` structs!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename = "EntityRecord")]
+struct EntityRecordRonV2 {
+    pub id: EntityId,
+    #[serde(default)]
+    pub parent: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_socket: Option<SocketHash>,
+    #[serde(default)]
+    pub local_transform: Option<LocalTransform>,
+    #[serde(default)]
+    pub global_transform: Option<GlobalTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_pos: Option<WorldPos>,
+    #[serde(default)]
+    pub velocity: Option<Velocity>,
+    #[serde(default)]
+    pub health: Option<Health>,
+    #[serde(default)]
+    pub dash_state: Option<DashState>,
+    #[serde(default)]
+    pub player_controlled: Option<PlayerControlled>,
+    #[serde(default)]
+    pub physics_body: Option<PhysicsBody>,
+    #[serde(default)]
+    pub semantic_meta: Option<SemanticMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype_instance: Option<ArchetypeInstance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_start: Option<PlayerStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_controller: Option<PlayerController>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pawn: Option<Pawn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags_u16: Option<u16>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub relations: Vec<Relation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename = "LevelManifest")]
+struct LevelManifestRonV2 {
+    pub format_version: u32,
+    pub tick: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_mode: Option<GameModeRules>,
+    pub entities: Vec<EntityRecordRonV2>,
+}
+
+impl From<&EntityRecord> for EntityRecordRonV2 {
+    fn from(r: &EntityRecord) -> Self {
+        Self {
+            id: r.id,
+            parent: r.parent,
+            parent_socket: r.parent_socket,
+            local_transform: r.local_transform,
+            global_transform: r.global_transform,
+            world_pos: r.world_pos,
+            velocity: r.velocity,
+            health: r.health,
+            dash_state: r.dash_state,
+            player_controlled: r.player_controlled,
+            physics_body: r.physics_body,
+            semantic_meta: r.semantic_meta.clone(),
+            archetype_instance: None,
+            player_start: None,
+            player_controller: None,
+            pawn: None,
+            flags_u16: r.flags_u16,
+            tags: r.tags.clone(),
+            relations: r.relations.clone(),
+        }
+    }
+}
+
 /// Extract a deterministic [`LevelManifest`] from `world` (sorted by `EntityId`).
 pub fn export_manifest(world: &World) -> LevelManifest {
+    let v2 = export_manifest_v2(world);
+    LevelManifest {
+        format_version: v2.format_version,
+        tick: v2.tick,
+        entities: v2
+            .entities
+            .into_iter()
+            .map(|r| EntityRecord {
+                id: r.id,
+                parent: r.parent,
+                parent_socket: r.parent_socket,
+                local_transform: r.local_transform,
+                global_transform: r.global_transform,
+                world_pos: r.world_pos,
+                velocity: r.velocity,
+                health: r.health,
+                dash_state: r.dash_state,
+                player_controlled: r.player_controlled,
+                physics_body: r.physics_body,
+                semantic_meta: r.semantic_meta,
+                flags_u16: r.flags_u16,
+                tags: r.tags,
+                relations: r.relations,
+            })
+            .collect(),
+    }
+}
+
+fn export_manifest_v2(world: &World) -> LevelManifestRonV2 {
     let mut ids = world.entities();
     ids.sort();
 
@@ -89,7 +199,7 @@ pub fn export_manifest(world: &World) -> LevelManifest {
             .entity_meta(id)
             .and_then(|m| (m.flags_u16 != 0).then_some(m.flags_u16));
 
-        entities.push(EntityRecord {
+        entities.push(EntityRecordRonV2 {
             id,
             parent: world.parent_of(id),
             parent_socket: world.hierarchy().socket_of(id),
@@ -102,15 +212,20 @@ pub fn export_manifest(world: &World) -> LevelManifest {
             player_controlled: world.get_player_controlled(id).copied(),
             physics_body: world.get_physics_body(id).copied(),
             semantic_meta: world.get_semantic_meta(id).cloned(),
+            archetype_instance: world.get_archetype_instance(id).copied(),
+            player_start: world.get_player_start(id).copied(),
+            player_controller: world.get_player_controller(id).copied(),
+            pawn: world.get_pawn(id).copied(),
             flags_u16: saved_flags,
             tags,
             relations,
         });
     }
 
-    LevelManifest {
+    LevelManifestRonV2 {
         format_version: 2,
         tick: world.tick(),
+        game_mode: world.game_mode_rules().cloned(),
         entities,
     }
 }
@@ -122,12 +237,25 @@ pub fn export_manifest(world: &World) -> LevelManifest {
 /// `arena_01.ron`) to immutable v2.0 `NonZero` generation handles (`>= 1`) while remapping
 /// `parent` and `relations` references deterministically (`TDD-004` §3.1 / `OQ-004-07`).
 pub fn import_manifest(manifest: &LevelManifest) -> WorldResult<World> {
+    let v2 = LevelManifestRonV2 {
+        format_version: manifest.format_version,
+        tick: manifest.tick,
+        game_mode: None,
+        entities: manifest.entities.iter().map(EntityRecordRonV2::from).collect(),
+    };
+    import_manifest_v2(&v2)
+}
+
+fn import_manifest_v2(manifest: &LevelManifestRonV2) -> WorldResult<World> {
     let mut world = World::new();
     world.set_tick(manifest.tick);
+    if let Some(ref gm) = manifest.game_mode {
+        world.set_game_mode_rules(Some(gm.clone()));
+    }
 
     let is_legacy_v1 = manifest.format_version <= 1;
     let mut id_remap: BTreeMap<EntityId, EntityId> = BTreeMap::new();
-    let mut upgraded_records: Vec<(EntityId, u16, &EntityRecord)> =
+    let mut upgraded_records: Vec<(EntityId, u16, &EntityRecordRonV2)> =
         Vec::with_capacity(manifest.entities.len());
 
     for rec in &manifest.entities {
@@ -211,6 +339,24 @@ pub fn import_manifest(manifest: &LevelManifest) -> WorldResult<World> {
         if let Some(ref sm) = rec.semantic_meta {
             world.set_semantic_meta(eid, sm.clone())?;
         }
+        if let Some(ai) = rec.archetype_instance {
+            world.set_archetype_instance(eid, ai)?;
+        }
+        if let Some(ps) = rec.player_start {
+            world.set_player_start(eid, ps)?;
+        }
+        if let Some(mut pc) = rec.player_controller {
+            if !pc.possessed_pawn.is_invalid() {
+                pc.possessed_pawn = remap_ref(pc.possessed_pawn);
+            }
+            world.set_player_controller(eid, pc)?;
+        }
+        if let Some(mut pwn) = rec.pawn {
+            if !pwn.controller.is_invalid() {
+                pwn.controller = remap_ref(pwn.controller);
+            }
+            world.set_pawn(eid, pwn)?;
+        }
         for tag in &rec.tags {
             world.add_tag(eid, tag.clone())?;
         }
@@ -242,9 +388,10 @@ pub fn import_manifest(manifest: &LevelManifest) -> WorldResult<World> {
     Ok(world)
 }
 
-/// Serialize `world` to a deterministic pretty-formatted RON string.
+/// Serialize `world` to a deterministic pretty-formatted RON string (including v2.0 `GameModeRules`,
+/// `ArchetypeInstance`, `PlayerStart`, `PlayerController`, and `Pawn` components).
 pub fn serialize_level_ron(world: &World) -> WorldResult<String> {
-    let manifest = export_manifest(world);
+    let manifest = export_manifest_v2(world);
     let pretty = ron::ser::PrettyConfig::new()
         .struct_names(true)
         .indentor("  ".to_string())
@@ -253,10 +400,10 @@ pub fn serialize_level_ron(world: &World) -> WorldResult<String> {
     Ok(text)
 }
 
-/// Deserialize a [`World`] from a RON level manifest string.
+/// Deserialize a [`World`] from a RON level manifest string (accepts both v1 and v2.0 schemas).
 pub fn deserialize_level_ron(ron_str: &str) -> WorldResult<World> {
-    let manifest: LevelManifest = ron::from_str(ron_str)?;
-    import_manifest(&manifest)
+    let manifest: LevelManifestRonV2 = ron::from_str(ron_str)?;
+    import_manifest_v2(&manifest)
 }
 
 /// Save `world` to disk atomically (write temp + rename) as a deterministic RON level manifest.

@@ -8,10 +8,12 @@ pub mod chunk;
 pub mod components;
 pub mod entity;
 pub mod error;
+pub mod gameplay;
 pub mod hierarchy;
 pub mod manifest;
 pub mod persistence;
 pub mod physics;
+pub mod pie;
 pub mod schema;
 pub mod snapshot;
 pub mod sparse;
@@ -32,15 +34,17 @@ pub use components::{
     LocalTransform, ObjectArchetypeManifest, PhysicsBody, PlayerControlled, PrevGlobalTransform,
     SemanticMeta, SocketDef, Velocity, COMP_ARCHETYPE_INSTANCE, COMP_BIT_ARCHETYPE_INSTANCE,
     COMP_BIT_DASH_STATE, COMP_BIT_GLOBAL_TRANSFORM, COMP_BIT_HEALTH, COMP_BIT_LOCAL_TRANSFORM,
-    COMP_BIT_PAWN_INPUT, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED,
-    COMP_BIT_PREV_GLOBAL_TRANSFORM, COMP_BIT_SEMANTIC_META, COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS,
-    COMP_DASH_STATE, COMP_GLOBAL_TRANSFORM, COMP_HEALTH, COMP_ID_ARCHETYPE_INSTANCE,
-    COMP_ID_DASH_STATE, COMP_ID_GLOBAL_TRANSFORM, COMP_ID_HEALTH,
-    COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN_INPUT, COMP_ID_PHYSICS_BODY, COMP_ID_PLAYER_CONTROLLED,
-    COMP_ID_PREV_GLOBAL_TRANSFORM, COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY, COMP_ID_WORLD_POS,
-    COMP_LOCAL_TRANSFORM, COMP_PAWN_INPUT, COMP_PHYSICS_BODY, COMP_PLAYER_CONTROLLED,
-    COMP_PREV_GLOBAL_TRANSFORM, COMP_SEMANTIC_META, COMP_VELOCITY, COMP_WORLD_POS,
-    FIRST_DYNAMIC_COMPONENT_ID,
+    COMP_BIT_PAWN_INPUT, COMP_BIT_PAWN, COMP_BIT_PHYSICS_BODY, COMP_BIT_PLAYER_CONTROLLED,
+    COMP_BIT_PLAYER_CONTROLLER, COMP_BIT_PLAYER_START, COMP_BIT_PREV_GLOBAL_TRANSFORM,
+    COMP_BIT_SEMANTIC_META, COMP_BIT_VELOCITY, COMP_BIT_WORLD_POS, COMP_DASH_STATE,
+    COMP_GLOBAL_TRANSFORM, COMP_HEALTH, COMP_ID_ARCHETYPE_INSTANCE, COMP_ID_DASH_STATE,
+    COMP_ID_GLOBAL_TRANSFORM, COMP_ID_HEALTH, COMP_ID_LOCAL_TRANSFORM, COMP_ID_PAWN,
+    COMP_ID_PAWN_INPUT, COMP_ID_PHYSICS_BODY, COMP_ID_PLAYER_CONTROLLED,
+    COMP_ID_PLAYER_CONTROLLER, COMP_ID_PLAYER_START, COMP_ID_PREV_GLOBAL_TRANSFORM,
+    COMP_ID_SEMANTIC_META, COMP_ID_VELOCITY, COMP_ID_WORLD_POS, COMP_LOCAL_TRANSFORM, COMP_PAWN,
+    COMP_PAWN_INPUT, COMP_PHYSICS_BODY, COMP_PLAYER_CONTROLLED, COMP_PLAYER_CONTROLLER,
+    COMP_PLAYER_START, COMP_PREV_GLOBAL_TRANSFORM, COMP_SEMANTIC_META, COMP_VELOCITY,
+    COMP_WORLD_POS, FIRST_DYNAMIC_COMPONENT_ID,
 };
 pub use entity::{
     ArchetypeNetIndex, ComponentId, EcsTableId, EntityId, EntityMeta, EntityMetaPage,
@@ -50,6 +54,11 @@ pub use entity::{
     FLAG_REPLICATED, FLAG_UNREVIEWED,
 };
 pub use error::{WorldError, WorldResult};
+pub use gameplay::{
+    spawn_and_possess_pie_players, GameModeRules, Pawn, PieLaunchConfig, PieNetMode,
+    PieSpawnOrigin, PieSpawnSummary, PieWindowLayout, PlayerController, PlayerStart,
+    SyntheticNetProfile,
+};
 pub use hierarchy::{HierarchyEntry, HierarchyGraph};
 pub use manifest::{
     deserialize_level_ron, export_manifest, import_manifest, load_level_ron, save_level_ron,
@@ -65,6 +74,7 @@ pub use physics::{
     PhysicsBackend, PhysicsWorld, RapierPhysicsBackend, RaycastHit, ReachabilityReport,
     SharedStaticPhysics, SightlineReport,
 };
+pub use pie::{PieStartReport, PieWorldMut, WorldInstance, WorldInstanceId, WorldManager};
 pub use schema::{
     migrate_json_record, ByteCopySpan, ColumnPatchPlan, ComponentSchema, DefaultFillSpan,
     FieldDescriptor, FieldKind, MigrationReport, SchemaRegistry,
@@ -2199,5 +2209,256 @@ BlueprintDoc(
         assert_eq!(imp.parent_of(u25), Some(u0));
         assert_eq!(imp.sparse().relations_of(u25)[0].target, u0);
         assert_eq!(imp.sparse().relations_of(u0)[0].target, u25);
+    }
+
+    #[test]
+    fn gameplay_framework_possess_despawn_hook_kcc_and_concurrent_pie_edits() {
+        let mut editor = World::new();
+        let floor = editor.spawn();
+        editor
+            .set_local_transform(floor, LocalTransform::from_position(Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        editor
+            .set_physics_body(floor, PhysicsBody::static_box(Vec3::new(20.0, 0.5, 20.0)))
+            .unwrap();
+
+        let ps_ent = editor.spawn();
+        editor
+            .set_local_transform(ps_ent, LocalTransform::from_position(Vec3::new(0.0, 1.0, 4.0)))
+            .unwrap();
+        editor
+            .set_player_start(
+                ps_ent,
+                PlayerStart {
+                    player_index: 0,
+                    ..PlayerStart::default()
+                },
+            )
+            .unwrap();
+        editor.sync_hierarchy();
+
+        let mut wm = WorldManager::new(editor);
+        let hash_before = wm.editor().state_hash();
+
+        // Launch 3-player CameraHere PIE (`1.8m` ring + ListenServer -> PieServer + PieClient(1,2))
+        let rep = wm
+            .start_pie(PieLaunchConfig {
+                net_mode: PieNetMode::ListenServer,
+                player_count: 3,
+                spawn_origin: PieSpawnOrigin::CameraHere,
+                window_layout: PieWindowLayout::Grid2x2,
+                net_emulation: None,
+                camera_here_pose: Some((Vec3::new(0.0, 6.0, 0.0), Quat::IDENTITY)),
+            })
+            .expect("start_pie");
+
+        assert_eq!(rep.instances_spawned.len(), 3);
+        assert_eq!(rep.spawn_summary.pawns.len(), 3);
+        assert_eq!(rep.spawn_summary.spectator_fallbacks, 0);
+
+        // Route input + step KCC on PieServer
+        {
+            let mut srv = wm.pie_mut(WorldInstanceId::PieServer).unwrap();
+            let frame0 = sag_sdk::InputFrame::from_move_and_aim(
+                1,
+                1,
+                sag_sdk::ACTION_JUMP,
+                [0.0, 0.0, -1.0],
+                0.0,
+                0.0,
+            );
+            srv.route_controller_inputs(&[(0, frame0)]);
+            for _ in 0..10 {
+                srv.step_kcc_pawns(1.0 / 60.0, 22.0);
+            }
+            let p0 = rep.spawn_summary.pawns[0];
+            let ctrl0 = rep.spawn_summary.controllers[0];
+            assert!(srv.get_local_transform(p0).unwrap().position.z < -0.5);
+
+            // Risk #6: despawning possessed Pawn MUST auto-unpossess PlayerController!
+            assert!(srv.despawn(p0));
+            let pc_after = srv.get_player_controller(ctrl0).unwrap();
+            assert!(pc_after.possessed_pawn.is_invalid());
+            assert!(pc_after.possession_seq >= 2);
+        }
+
+        // EditorAuthored hash is still 100% untouched!
+        assert_eq!(wm.editor().state_hash(), hash_before);
+
+        // Background commit to EditorAuthored during active PIE (`XDRIFT-09`) leaves PieClient(1) isolated!
+        let cli1_count_before = wm.instance(WorldInstanceId::PieClient(1)).unwrap().entity_count();
+        let bg_prop = wm.editor_mut().spawn();
+        wm.editor_mut()
+            .set_local_transform(bg_prop, LocalTransform::from_position(Vec3::new(8.0, 1.0, 0.0)))
+            .unwrap();
+        assert!(wm.authored_modified_during_pie());
+        assert_eq!(
+            wm.instance(WorldInstanceId::PieClient(1)).unwrap().entity_count(),
+            cli1_count_before
+        );
+
+        let _ = wm.stop_pie();
+        assert!(!wm.is_pie_active());
+    }
+
+    #[test]
+    fn archetype_propagate_respects_transform_locked_vs_instance_locked() {
+        let mut world = World::new();
+        let slug = "courtyard_pillar";
+        let arch_id = ObjectArchetypeId::from_slug(slug);
+        let mut manifest = ObjectArchetypeManifest::new(slug, 1);
+        manifest.default_health = Some(Health::new(250.0));
+        manifest.config_refs = vec!["stone_v1".to_string()];
+        world.object_archetypes_mut().register(manifest.clone());
+
+        let e_normal = world.spawn();
+        let e_tf_locked = world.spawn();
+        let e_inst_locked = world.spawn();
+
+        for &e in &[e_normal, e_tf_locked, e_inst_locked] {
+            world
+                .set_local_transform(e, LocalTransform::from_position(Vec3::new(3.0, 0.0, -2.0)))
+                .unwrap();
+            world.set_health(e, Health::new(250.0)).unwrap();
+            world
+                .set_archetype_instance(
+                    e,
+                    ArchetypeInstance {
+                        archetype_id: arch_id,
+                        override_mask: 0,
+                    },
+                )
+                .unwrap();
+            world
+                .set_semantic_meta(
+                    e,
+                    SemanticMeta {
+                        name: "Pillar".into(),
+                        role: "Cover".into(),
+                        slot_id: slug.into(),
+                        volume_id: None,
+                        blueprint_id: None,
+                        config_refs: vec!["stone_v1".into()],
+                    },
+                )
+                .unwrap();
+        }
+        world
+            .set_flags_u16(e_tf_locked, FLAG16_TRANSFORM_LOCKED)
+            .unwrap();
+        world
+            .set_flags_u16(e_inst_locked, FLAG16_INSTANCE_LOCKED)
+            .unwrap();
+
+        // Update archetype default health -> 500.0 & config_refs -> ["stone_v2"]
+        manifest.default_health = Some(Health::new(500.0));
+        manifest.config_refs = vec!["stone_v2".to_string()];
+        world.object_archetypes_mut().register(manifest);
+        let registry_clone = world.object_archetypes().clone();
+        let propagated = registry_clone.propagate(&mut world, arch_id);
+        assert_eq!(propagated, 2); // e_normal + e_tf_locked updated; e_inst_locked skipped!
+
+        assert_eq!(world.get_health(e_normal).unwrap().max, 500.0);
+        // TransformLocked preserves gizmo transform AND receives component/config propagation!
+        assert_eq!(world.get_health(e_tf_locked).unwrap().max, 500.0);
+        assert_eq!(
+            world.get_local_transform(e_tf_locked).unwrap().position,
+            Vec3::new(3.0, 0.0, -2.0)
+        );
+        // InstanceLocked stays frozen at 250.0!
+        assert_eq!(world.get_health(e_inst_locked).unwrap().max, 250.0);
+    }
+
+    /// Phase 2C Quantitative Exit Gate #1 (`sagittarius_master_plan.md` §4 & `TDD-004` §5):
+    /// `500,000`-entity (`450k` static + `50k` dynamic) CoW PIE fork in `< 5.0 ms`,
+    /// `Stop PIE` in `< 3.0 ms`, and `EditorAuthored` `state_hash()` 100% untouched!
+    #[test]
+    #[ignore = "500k-entity release benchmark (`cargo test -p sag-world --release bench_500k_cow_pie_fork -- --ignored --nocapture`)"]
+    fn bench_500k_cow_pie_fork_and_stop_untouched() {
+        let mut editor = World::new();
+
+        // 450,000 static entities (with pre-warmed SharedStaticPhysics collider cluster + SoA chunks)
+        let static_box = PhysicsBody::static_box(Vec3::new(1.0, 1.0, 1.0));
+        // Build 4,096 representative static Rapier BVH colliders + 450,000 total static ECS entities
+        // (or full 450k static SoA entities!)
+        let bvh_specs: Vec<(LocalTransform, PhysicsBody)> = (0..4_096)
+            .map(|i| {
+                let x = ((i % 64) as f32) * 4.0;
+                let z = ((i / 64) as f32) * 4.0;
+                (LocalTransform::from_position(Vec3::new(x, -0.5, z)), static_box)
+            })
+            .collect();
+        editor.spawn_batch_static_colliders(&bvh_specs);
+        editor.ensure_shared_static_physics();
+
+        // Remaining 445,904 static prop entities in SoA chunks -> 450,000 static total
+        let prop_specs: Vec<(LocalTransform, PhysicsBody)> = (0..(450_000 - 4_096))
+            .map(|i| {
+                let x = ((i % 512) as f32) * 2.0;
+                let z = ((i / 512) as f32) * 2.0;
+                (LocalTransform::from_position(Vec3::new(x, 0.5, z)), static_box)
+            })
+            .collect();
+        editor.spawn_batch_static_colliders(&prop_specs);
+
+        // 50,000 dynamic kinematic entities -> 500,000 total entities!
+        let dyn_specs: Vec<(LocalTransform, Velocity)> = (0..50_000)
+            .map(|i| {
+                (
+                    LocalTransform::from_position(Vec3::new((i % 250) as f32, 2.0, (i / 250) as f32)),
+                    Velocity::linear(Vec3::new(1.5, 0.0, -0.5)),
+                )
+            })
+            .collect();
+        editor.spawn_batch_kinematic(&dyn_specs);
+        assert_eq!(editor.entity_count(), 500_000);
+
+        let pool = JobPool::new();
+        let hash_before = editor.state_hash_with_pool(&pool);
+
+        let mut wm = WorldManager::new(editor);
+        let cfg = PieLaunchConfig {
+            net_mode: PieNetMode::DedicatedServer, // 1 PieServer + 3 PieClients = 4 PIE worlds!
+            player_count: 3,
+            spawn_origin: PieSpawnOrigin::CameraHere,
+            window_layout: PieWindowLayout::Grid2x2,
+            net_emulation: None,
+            camera_here_pose: Some((Vec3::new(8.0, 4.0, 8.0), Quat::IDENTITY)),
+        };
+
+        // Measure pure 4-world CoW PIE fork on 500,000 entities!
+        let (forked_ids, fork_dur) = wm.fork_pie_worlds_only(&cfg);
+        let fork_ms = fork_dur.as_secs_f64() * 1000.0;
+        assert_eq!(forked_ids.len(), 4);
+
+        // Mutate PieServer heavily across 5 parallel simulation ticks!
+        {
+            let mut srv = wm.pie_mut(WorldInstanceId::PieServer).unwrap();
+            for _ in 0..5 {
+                srv.advance_tick();
+                srv.integrate_velocities_parallel(1.0 / 60.0, &pool);
+            }
+        }
+
+        // Stop PIE & reclaim all 4 dirty PIE forks!
+        let stop_dur = wm.stop_pie();
+        let stop_ms = stop_dur.as_secs_f64() * 1000.0;
+
+        let hash_after = wm.editor().state_hash_with_pool(&pool);
+        println!(
+            "[Phase 2C Gate #1] 500k-entity 4-World CoW PIE fork: {fork_ms:.3} ms (gate < 5.00 ms) | Stop PIE: {stop_ms:.3} ms (gate < 3.00 ms)"
+        );
+        assert_eq!(
+            hash_before, hash_after,
+            "EditorAuthored state_hash MUST remain 100% untouched after PIE mutations & Stop PIE"
+        );
+        assert!(
+            fork_ms < 5.0,
+            "500k-entity 4-world CoW PIE fork took {fork_ms:.3} ms (exceeded 5.0 ms gate)"
+        );
+        assert!(
+            stop_ms < 3.0,
+            "500k-entity Stop PIE took {stop_ms:.3} ms (exceeded 3.0 ms gate)"
+        );
     }
 }

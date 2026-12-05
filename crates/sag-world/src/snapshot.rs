@@ -5,6 +5,7 @@
 use crate::chunk::{ArchetypeStore, TableGraph, TableSignature};
 use crate::components::{hash_f32, hash_str, ArchetypeRegistry, ComponentRegistry};
 use crate::entity::{EcsTableId, EntityId, EntityMetaTable};
+use crate::gameplay::GameModeRules;
 use crate::hierarchy::HierarchyGraph;
 use crate::physics::{DynamicPhysicsSnapshot, SharedStaticPhysics};
 use crate::schema::SchemaRegistry;
@@ -75,6 +76,7 @@ pub struct WorldSnapshot {
     pub(crate) table_graph: Arc<TableGraph>,
     pub(crate) component_registry: Arc<ComponentRegistry>,
     pub(crate) object_archetypes: Arc<ArchetypeRegistry>,
+    pub(crate) game_mode_rules: Option<Arc<GameModeRules>>,
     pub(crate) sparse: SparseTable,
     pub(crate) blueprint_runtimes: PagedSparseSet<BlueprintRuntimeBlob>,
     pub(crate) hierarchy: HierarchyGraph,
@@ -186,6 +188,7 @@ mod tests {
             table_graph: Arc::new(TableGraph::default()),
             component_registry: Arc::new(ComponentRegistry::with_builtins()),
             object_archetypes: Arc::new(ArchetypeRegistry::new()),
+            game_mode_rules: None,
             sparse: SparseTable::new(),
             blueprint_runtimes: PagedSparseSet::new(),
             hierarchy: HierarchyGraph::new(),

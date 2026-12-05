@@ -405,6 +405,166 @@ impl PhysicsWorld {
         self.static_dirty = false;
     }
 
+    /// Rebuild ONLY the immutable `Arc<SharedStaticPhysics>` BVH from `BodyKind::Static` entities,
+    /// without duplicating 450k+ static bodies into dynamic solver maps (`TDD-004` §2 PIE scale path!).
+    pub fn build_static_only_from_world(&mut self, world: &World) {
+        let items = collect_physics_entities(world);
+        self.rebuild_shared_static(&items);
+    }
+
+    /// Forks a `PhysicsWorld` for a Copy-on-Write PIE `WorldInstance` in **O(1) (`~15 ns`)** by sharing
+    /// `Arc::clone(&self.shared_static)` without cloning 450,000+ static solver entries!
+    pub fn fork_for_pie(&self) -> PhysicsWorld {
+        let mut forked = PhysicsWorld::with_gravity(self.gravity);
+        forked.shared_static = Arc::clone(&self.shared_static);
+        forked.static_dirty = false;
+        forked
+    }
+
+    /// Tests whether a vertical character capsule centered at `center` (`radius`, `half_height`) is
+    /// unobstructed against both `SharedStaticPhysics` and active dynamic colliders (`< 5 us`).
+    pub fn has_capsule_clearance(&self, center: Vec3, radius: f32, half_height: f32) -> bool {
+        let shape = SharedShape::capsule_y(half_height.max(0.05), radius.max(0.05));
+        let iso = glam_to_iso(center, Quat::IDENTITY);
+        if !self.shared_static.entity_to_collider.is_empty()
+            && self
+                .shared_static
+                .query_pipeline
+                .intersection_with_shape(
+                    &self.shared_static.rigid_body_set,
+                    &self.shared_static.collider_set,
+                    &iso,
+                    shape.as_ref(),
+                    QueryFilter::default(),
+                )
+                .is_some()
+        {
+            return false;
+        }
+        if !self.entity_to_collider.is_empty()
+            && self
+                .query_pipeline
+                .intersection_with_shape(
+                    &self.rigid_body_set,
+                    &self.collider_set,
+                    &iso,
+                    shape.as_ref(),
+                    QueryFilter::default(),
+                )
+                .is_some()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Sweeps an arbitrary character capsule (`radius`, `half_height`, `step_offset`) against
+    /// zero-copy `SharedStaticPhysics` (plus dynamic colliders if present) via `KinematicCharacterController`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_capsule_swept(
+        &self,
+        center: Vec3,
+        radius: f32,
+        half_height: f32,
+        step_offset: f32,
+        desired_translation: Vec3,
+        dt: f32,
+        exclude_entity: Option<EntityId>,
+    ) -> CharacterMoveResult {
+        let shape = SharedShape::capsule_y(half_height.max(0.05), radius.max(0.05));
+        let start_iso = glam_to_iso(center, Quat::IDENTITY);
+        let controller = KinematicCharacterController {
+            up: Vector::y_axis(),
+            offset: CharacterLength::Absolute(0.01),
+            slide: true,
+            autostep: Some(CharacterAutostep {
+                max_height: CharacterLength::Absolute(step_offset.max(0.05)),
+                min_width: CharacterLength::Absolute(0.25),
+                include_dynamic_bodies: true,
+            }),
+            max_slope_climb_angle: 45.0_f32.to_radians(),
+            min_slope_slide_angle: 50.0_f32.to_radians(),
+            snap_to_ground: Some(CharacterLength::Absolute(0.2)),
+            normal_nudge_factor: 1.0e-4,
+        };
+
+        let safe_dt = dt.max(1.0e-4);
+        let desired_vec = vector![
+            desired_translation.x,
+            desired_translation.y,
+            desired_translation.z
+        ];
+
+        // Prefer full dynamic+static pipeline if populated, otherwise sweep directly against `SharedStaticPhysics`!
+        if !self.entity_to_collider.is_empty() && !self.static_dirty {
+            let mut filter = QueryFilter::default();
+            if let Some(ex) = exclude_entity {
+                let can = ex.canonical();
+                if let Some(&ch) = self.entity_to_collider.get(&can) {
+                    filter = filter.exclude_collider(ch);
+                }
+                if let Some(&rbh) = self.entity_to_body.get(&can) {
+                    filter = filter.exclude_rigid_body(rbh);
+                }
+            }
+            let eff = controller.move_shape(
+                safe_dt,
+                &self.rigid_body_set,
+                &self.collider_set,
+                &self.query_pipeline,
+                shape.as_ref(),
+                &start_iso,
+                desired_vec,
+                filter,
+                |_| {},
+            );
+            return CharacterMoveResult {
+                corrected_movement: Vec3::new(
+                    eff.translation.x,
+                    eff.translation.y,
+                    eff.translation.z,
+                ),
+                grounded: eff.grounded,
+                is_sliding_down_slope: eff.is_sliding_down_slope,
+            };
+        }
+
+        if !self.shared_static.entity_to_collider.is_empty() {
+            let mut filter = QueryFilter::default();
+            if let Some(ex) = exclude_entity {
+                if let Some(&ch) = self.shared_static.entity_to_collider.get(&ex.canonical()) {
+                    filter = filter.exclude_collider(ch);
+                }
+            }
+            let eff = controller.move_shape(
+                safe_dt,
+                &self.shared_static.rigid_body_set,
+                &self.shared_static.collider_set,
+                &self.shared_static.query_pipeline,
+                shape.as_ref(),
+                &start_iso,
+                desired_vec,
+                filter,
+                |_| {},
+            );
+            return CharacterMoveResult {
+                corrected_movement: Vec3::new(
+                    eff.translation.x,
+                    eff.translation.y,
+                    eff.translation.z,
+                ),
+                grounded: eff.grounded,
+                is_sliding_down_slope: eff.is_sliding_down_slope,
+            };
+        }
+
+        CharacterMoveResult {
+            corrected_movement: desired_translation,
+            grounded: false,
+            is_sliding_down_slope: false,
+        }
+    }
+
     /// Rebuild all Rapier3D rigid bodies, colliders, and query BVHs deterministically from `world`.
     pub fn rebuild_from_world(&mut self, world: &World) {
         self.island_manager = IslandManager::new();

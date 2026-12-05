@@ -1,0 +1,14 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "arena_floor",
+    display_name: "Arena Floor",
+    semantic_role: Environment,
+    bounds_local: Aabb(min: (-2.0, -0.5, -2.0), max: (2.0, 0.0, 2.0)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (2.0, 0.25, 2.0)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: ChamferedBox(bevel: 0.02, grid_scale_m: 1.0)),
+    ),
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://env/arena_floor"),
+)

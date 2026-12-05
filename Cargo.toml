@@ -11,6 +11,7 @@ members = [
   "crates/sag-bus",
   "crates/sag-cli",
   "crates/sag-assets",
+  "crates/sag-audio",
   "crates/sag-render",
   "crates/sag-director",
   "crates/sag-app",
@@ -52,7 +53,14 @@ gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 notify = "7.0"
 clap = { version = "4.5", features = ["derive"] }
-ureq = { version = "2.10", features = ["json"] }
+arc-swap = "1.9"
+crossbeam-channel = "0.5"
+memmap2 = "0.9"
+egui_dock = { version = "0.15", features = ["serde"] }
+kira = { version = "0.12", default-features = false, features = ["cpal", "wav", "ogg", "vorbis", "pcm"] }
+ktx2 = "0.5"
+meshopt = "0.7"
+half = { version = "2.7", features = ["bytemuck"] }
 syn = { version = "2.0", features = ["full"] }
 quote = "1.0"
 proc-macro2 = "1.0"
@@ -67,6 +75,7 @@ sag-sdk = { path = "crates/sag-sdk" }
 sag-plugins = { path = "crates/sag-plugins" }
 sag-bus = { path = "crates/sag-bus" }
 sag-assets = { path = "crates/sag-assets" }
+sag-audio = { path = "crates/sag-audio" }
 sag-render = { path = "crates/sag-render" }
 sag-director = { path = "crates/sag-director" }
 

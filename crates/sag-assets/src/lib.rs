@@ -1,15 +1,30 @@
 //! `sag-assets` — Typed Asset Slot Contracts, Parametric Semantic Proxies,
 //! Human Art Override Contract Validation, and Live Hot-Swap Registry.
 
+pub mod cas;
+pub mod cooker;
 pub mod error;
 pub mod mesh;
+pub mod object_bundle;
 pub mod proxy_gen;
 pub mod registry;
 pub mod slots;
 pub mod validator;
 
+pub use cas::{AssetHandle, AssetId, CasKind, CasStats, CasStore, SagPakArchive, SagPakTocEntry};
+pub use cooker::{
+    cook_audio_file, cook_ktx2_bytes, cook_mesh_data, cook_rgba8_to_mips, cook_texture_file,
+    decode_oct_snorm16x2, encode_oct_snorm16x2, import_glb_bundle, BackgroundAssetCooker,
+    CookedAssetReady, CookedAudio, CookedMesh, CookedMipLevel, CookedTexture, ImportedGltfBundle,
+    LodSlice, PositionUvVertex, ShadingAttrVertex, TexPixelFormat,
+};
 pub use error::AssetError;
 pub use mesh::{MeshData, ProxyVertex};
+pub use object_bundle::{
+    is_valid_archetype_slug, load_object_bundles_from_dir, AlphaMode, AudioFallbackSynth,
+    AudioSlot, AutoFitMode, MaterialSlot, MeshSlot, ObjectBundleManifest, ObjectSocketDef,
+    OwnedAssetSlots, PbrFactors, SocketTransform, VfxSlot,
+};
 pub use proxy_gen::generate_proxy_mesh;
 pub use registry::{slot_id_to_rel_path, AssetOverrideWatcher, AssetRegistry};
 pub use slots::{
@@ -17,8 +32,9 @@ pub use slots::{
     OverridePolicy, PivotKind, ProxyRecipe, SemanticRole, SlotId, SocketDef,
 };
 pub use validator::{
-    auto_fit_mesh_to_slot, load_glb_override, validate_override, validate_override_for_slot,
-    IssueSeverity, ValidationIssue, ValidationReport,
+    auto_fit_mesh_to_slot, auto_fit_mesh_uniform, auto_fit_mesh_with_mode, load_glb_override,
+    validate_override, validate_override_for_slot, validate_textures_for_slot, IssueSeverity,
+    ValidationIssue, ValidationReport,
 };
 
 #[cfg(test)]
@@ -486,6 +502,189 @@ AssetSlotManifest(
         assert_eq!(
             SlotId::from_slot_path(slot_id),
             SlotId::from_slot_path(slot_id)
+        );
+    }
+
+    #[test]
+    fn cooked_sagmesh_28b_vertex_mikktspace_4_lods_and_cas_dedup_sagpak() {
+        let tmp = TempDirGuard::new("cas_sagmesh_sagpak");
+        let slot = make_slot(
+            ProxyRecipe::Cylinder { segments: 32 },
+            SemanticRole::Cover,
+            Aabb::new([-0.6, 0.0, -0.6], [0.6, 4.2, 0.6]),
+        );
+        let mesh = generate_proxy_mesh(&slot);
+        let cooked = cook_mesh_data(&mesh).expect("cook_mesh_data");
+
+        assert_eq!(
+            std::mem::size_of::<PositionUvVertex>() + std::mem::size_of::<ShadingAttrVertex>(),
+            28
+        );
+        assert_eq!(cooked.pos_uv_stream.len(), mesh.vertices.len());
+        assert_eq!(cooked.shading_stream.len(), mesh.vertices.len());
+        assert_eq!(cooked.lods[0].index_count, mesh.indices.len() as u32);
+        assert!(cooked.lods[1].index_count <= cooked.lods[0].index_count);
+        assert!(cooked.lods[2].index_count <= cooked.lods[1].index_count);
+        assert!(cooked.lods[3].index_count <= cooked.lods[2].index_count);
+        assert!(cooked.sockets.contains_key("top_torch"));
+
+        // Binary .sagmesh roundtrip
+        let bytes = cooked.to_sagmesh_bytes();
+        let decoded = CookedMesh::from_sagmesh_bytes(&bytes).expect("decode .sagmesh");
+        assert_eq!(decoded, cooked);
+
+        // CAS deduplication across multiple puts + .sagpak mmap archive
+        let cas = CasStore::for_project(&tmp.path);
+        let h1 = cas.put_mesh(cooked.clone(), true).unwrap();
+        let h2 = cas.put_mesh(cooked, true).unwrap();
+        assert_eq!(h1.id(), h2.id());
+        assert_eq!(h1.ref_count(), 3); // CasStore map + h1 + h2
+        assert_eq!(cas.stats().unique_blobs, 1);
+        assert!(cas.stats().dedup_hits >= 1);
+
+        let tex = cook_rgba8_to_mips(128, 128, vec![200u8; 128 * 128 * 4], true).unwrap();
+        assert_eq!(tex.mips.len(), 8); // 128, 64, 32, 16, 8, 4, 2, 1
+        assert_eq!(tex.pinned_tail_start_mip, 1); // 64x64 and smaller pinned!
+        let th = cas.put_texture(tex, true).unwrap();
+
+        let pak_path = tmp.path.join("dist").join("game.sagpak");
+        let packed_count = cas.pack_sagpak(&pak_path).unwrap();
+        assert_eq!(packed_count, 2);
+
+        let archive = SagPakArchive::open(&pak_path).unwrap();
+        assert_eq!(archive.len(), 2);
+        let m_slice = archive.get_verified_slice(h1.id()).expect("verified mesh slice");
+        let m_from_pak = CookedMesh::from_sagmesh_bytes(m_slice).unwrap();
+        assert_eq!(m_from_pak.asset_id, h1.id());
+        let t_slice = archive.get_verified_slice(th.id()).expect("verified tex slice");
+        let t_from_pak = CookedTexture::from_sagtex_bytes(t_slice).unwrap();
+        assert_eq!(t_from_pak.width, 128);
+    }
+
+    #[test]
+    fn object_bundle_manifest_parses_tdd_005_ron_and_uniform_autofit_preserves_aspect() {
+        let tdd_ron = r#"
+ObjectArchetypeManifest(
+  schema_version: 2,
+  archetype_id: "courtyard_pillar",
+  display_name: "Courtyard Pillar",
+  semantic_role: Cover,
+  config_refs: ["destructible_stone"],
+  bounds_local: Aabb(min: (-0.6, 0.0, -0.6), max: (0.6, 4.2, 0.6)),
+  pivot: BottomCenter,
+  collider: Box(half_extents: (0.6, 2.1, 0.6)),
+  components: { "Health": (max: 500.0, current: 500.0) },
+  assets: OwnedAssetSlots(
+    mesh: MeshSlot(
+      proxy_recipe: ChamferedBox(bevel: 0.08, grid_scale_m: 1.0),
+      override_file: Some("overrides/mesh.glb"),
+      auto_fit_mode: UniformPreserveAspect,
+      budgets: MeshBudget(max_triangles_pc: 8000, max_triangles_mobile: 2000, max_tex_dim: 2048),
+    ),
+    materials: {
+      "stone_main": MaterialSlot(
+        base_color_tex: Some("overrides/albedo.ktx2"),
+        normal_tex: Some("overrides/normal.ktx2"),
+        orm_tex: Some("overrides/orm.ktx2"),
+        emissive_tex: None,
+        factors: PbrFactors(base_color: (1.0, 1.0, 1.0, 1.0), metallic: 0.05, roughness: 0.72, emissive: 0.0),
+        alpha_mode: Opaque,
+      ),
+    },
+    audio: { "impact": AudioSlot(fallback_synth: StoneThud, override_file: Some("overrides/impact.wav")) },
+    vfx: { "crumble": VfxSlot(emitter_path: Some("overrides/crumble.vfx.ron")) },
+  ),
+  sockets: [
+    SocketDef(name: "top_torch", translation: (0.0, 4.2, 0.0), rotation_quat: (0.0, 0.70710677, 0.0, 0.70710677), scale: (1.0, 1.0, 1.0)),
+  ],
+)
+"#;
+        let bundle = ObjectBundleManifest::from_ron_str(tdd_ron).expect("parse TDD-005 RON");
+        assert_eq!(bundle.archetype_id, "courtyard_pillar");
+        assert_eq!(bundle.components["Health"]["max"], serde_json::json!(500.0));
+        assert_eq!(bundle.components["Health"]["current"], serde_json::json!(500.0));
+        assert_eq!(bundle.sockets.len(), 1);
+        let sxf = bundle.sockets[0].to_socket_transform();
+        assert!((sxf.rotation.y - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+
+        // Verify JSON & RON map syntax also round-trip cleanly and path traversal is rejected!
+        let json_rt = serde_json::to_string(&bundle).expect("serialize JSON");
+        let from_json: ObjectBundleManifest =
+            serde_json::from_str(&json_rt).expect("deserialize JSON");
+        assert_eq!(from_json.components, bundle.components);
+        let ron_rt = bundle.to_ron_string().expect("serialize RON");
+        let from_ron = ObjectBundleManifest::from_ron_str(&ron_rt).expect("roundtrip RON");
+        assert_eq!(from_ron.components, bundle.components);
+
+        let mut evil = bundle.clone();
+        evil.archetype_id = "../escape".to_string();
+        let tmp = TempDirGuard::new("object_bundles");
+        assert!(matches!(
+            evil.save_to_objects_dir(&tmp.path.join("objects")),
+            Err(AssetError::InvalidArchetypeId(_))
+        ));
+        bundle
+            .save_to_objects_dir(&tmp.path.join("objects"))
+            .expect("save bundle");
+
+        let mut reg = AssetRegistry::new(&tmp.path);
+        reg.load_all().expect("load_all with objects/ only");
+        assert!(reg.get_mesh("courtyard_pillar").is_some());
+        assert!(reg.get_cooked_mesh("courtyard_pillar").is_some());
+
+        // Verify uniform Auto-Fit preserves aspect ratio rather than squashing!
+        let slot = bundle.to_asset_slot(); // slot extents = (1.2, 4.2, 1.2)
+        let mut wide_mesh = generate_proxy_mesh(&make_slot(
+            ProxyRecipe::ChamferedBox {
+                bevel: 0.02,
+                grid_scale_m: 1.0,
+            },
+            SemanticRole::Cover,
+            Aabb::new([-1.0, 0.0, -0.5], [1.0, 2.0, 0.5]), // extents = (2.0, 2.0, 1.0) -> 1:1 X:Y
+        ));
+        auto_fit_mesh_uniform(&slot, &mut wide_mesh);
+        let fitted_ext = wide_mesh.bounds.extents();
+        // Uniform factor = min(1.2/2.0=0.6, 4.2/2.0=2.1, 1.2/1.0=1.2) = 0.6 -> X:Y stays 1:1!
+        assert!((fitted_ext[0] - 1.2).abs() < 1e-3);
+        assert!((fitted_ext[1] - 1.2).abs() < 1e-3);
+        assert!((fitted_ext[2] - 0.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn background_asset_cooker_debounces_and_delivers_ready_tickets() {
+        let tmp = TempDirGuard::new("bg_cooker");
+        let overrides = tmp.path.join("objects").join("pillar").join("overrides");
+        std::fs::create_dir_all(&overrides).unwrap();
+        let cas = std::sync::Arc::new(CasStore::for_project(&tmp.path));
+        let cooker = BackgroundAssetCooker::start(
+            std::slice::from_ref(&overrides),
+            std::sync::Arc::clone(&cas),
+            std::time::Duration::from_millis(60),
+        )
+        .expect("start bg cooker");
+
+        let glb_path = overrides.join("mesh.glb");
+        write_box_glb(
+            &glb_path,
+            Aabb::new([-0.5, 0.0, -0.5], [0.5, 2.0, 0.5]),
+            Some(("muzzle", [0.0, 1.5, -0.5])),
+        );
+        cooker.enqueue_path(&glb_path);
+
+        let mut received = Vec::new();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            received.extend(cooker.drain_ready());
+            if !received.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            received
+                .iter()
+                .any(|t| matches!(t, CookedAssetReady::Mesh { .. })),
+            "expected CookedAssetReady::Mesh ticket from debounced worker"
         );
     }
 }

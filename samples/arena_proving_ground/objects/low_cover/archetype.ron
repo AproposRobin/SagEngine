@@ -1,0 +1,14 @@
+ObjectArchetypeManifest(
+    schema_version: 2,
+    archetype_id: "low_cover",
+    display_name: "Low Cover",
+    semantic_role: Cover,
+    bounds_local: Aabb(min: (-1.4, 0.0, -0.45), max: (1.4, 1.15, 0.45)),
+    pivot: BottomCenter,
+    collider: Box(half_extents: (1.4, 0.575, 0.45)),
+    assets: OwnedAssetSlots(
+        mesh: MeshSlot(proxy_recipe: ChamferedBox(bevel: 0.06, grid_scale_m: 0.5)),
+    ),
+    override_policy: AllowHumanAndAi,
+    legacy_slot_alias: Some("slot://env/low_cover"),
+)

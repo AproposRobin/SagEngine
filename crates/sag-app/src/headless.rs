@@ -56,9 +56,10 @@ pub fn run_headless(cfg: &HeadlessConfig<'_>) -> Result<(), AppError> {
     #[cfg(feature = "bus")]
     let mut daemon_verified = false;
     #[cfg(feature = "bus")]
-    let daemon_addr = if cfg.daemon_test {
+    let (daemon_addr, daemon_token) = if cfg.daemon_test {
         let addr = engine.start_bus_daemon()?;
-        let mut client = sag_bus::BusClient::connect(&addr.to_string())?;
+        let token = engine.daemon_session_token();
+        let mut client = sag_bus::BusClient::connect_with_token(&addr.to_string(), token.clone())?;
         let discover = client.call("discover", serde_json::json!({}))?;
         let status = client.call("status", serde_json::json!({}))?;
         let reported_entities = status
@@ -74,15 +75,16 @@ pub fn run_headless(cfg: &HeadlessConfig<'_>) -> Result<(), AppError> {
         tracing::info!(
             addr = %addr,
             protocol_version = %discover
-                .get("protocol_version")
+                .get("ver")
+                .or_else(|| discover.get("protocol_version"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("unknown"),
+                .unwrap_or("2.0.0"),
             "BusDaemon loopback JSON-RPC verified"
         );
         daemon_verified = true;
-        Some(addr)
+        (Some(addr), token)
     } else {
-        None
+        (None, None)
     };
 
     let start = Instant::now();
@@ -103,7 +105,8 @@ pub fn run_headless(cfg: &HeadlessConfig<'_>) -> Result<(), AppError> {
     if cfg.daemon_test {
         // Confirm daemon responds with the stepped tick before shutting down.
         if let Some(addr) = daemon_addr {
-            let mut client = sag_bus::BusClient::connect(&addr.to_string())?;
+            let mut client =
+                sag_bus::BusClient::connect_with_token(&addr.to_string(), daemon_token)?;
             let post_status = client.call("status", serde_json::json!({}))?;
             let remote_tick = post_status.get("tick").and_then(|v| v.as_u64()).unwrap_or(0);
             if remote_tick != engine.tick() {
@@ -115,6 +118,7 @@ pub fn run_headless(cfg: &HeadlessConfig<'_>) -> Result<(), AppError> {
             }
         }
         engine.stop_bus_daemon();
+        sag_bus::remove_editor_lock_if_owned(&engine.project_root());
     }
 
     let summary = serde_json::json!({

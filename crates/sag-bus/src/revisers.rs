@@ -29,8 +29,14 @@ impl ReviserStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ReviserTarget {
     Entity(u64),
+    Archetype {
+        archetype_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<String>,
+    },
     Volume(String),
     WorldPoint([f32; 3]),
+    /// Legacy v1 slot target retained for seamless `.ron` backward compatibility.
     AssetSlot(String),
 }
 
@@ -110,6 +116,31 @@ pub fn parse_reviser_target(spec: &str) -> Result<ReviserTarget, String> {
     if trimmed.starts_with("vol/") {
         return Ok(ReviserTarget::Volume(trimmed.to_string()));
     }
+    if let Some(rest) = trimmed.strip_prefix("arch:").or_else(|| trimmed.strip_prefix("archetype:")) {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Err("archetype target cannot be empty".to_string());
+        }
+        if let Some((arch, slot)) = rest.split_once(':') {
+            return Ok(ReviserTarget::Archetype {
+                archetype_id: arch.trim().to_string(),
+                slot: Some(slot.trim().to_string()).filter(|s| !s.is_empty()),
+            });
+        }
+        return Ok(ReviserTarget::Archetype {
+            archetype_id: rest.to_string(),
+            slot: None,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("objects/") {
+        let arch = rest.trim_matches('/');
+        if !arch.is_empty() {
+            return Ok(ReviserTarget::Archetype {
+                archetype_id: arch.to_string(),
+                slot: None,
+            });
+        }
+    }
     if trimmed.starts_with("slot://") {
         return Ok(ReviserTarget::AssetSlot(trimmed.to_string()));
     }
@@ -141,7 +172,7 @@ pub fn parse_reviser_target(spec: &str) -> Result<ReviserTarget, String> {
         return Ok(ReviserTarget::WorldPoint([x, y, z]));
     }
     Err(format!(
-        "unrecognized target '{spec}'; expected entity:<id>, volume:<id>, vol/<id>, slot://<path>, or point:<x>,<y>,<z>"
+        "unrecognized target '{spec}'; expected entity:<id>, arch:<id>[:<slot>], volume:<id>, vol/<id>, slot://<path>, or point:<x>,<y>,<z>"
     ))
 }
 

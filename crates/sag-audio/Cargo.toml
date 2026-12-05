@@ -1,0 +1,18 @@
+[package]
+name = "sag-audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Kira-backed 3D Spatial Audio, Procedural Greybox Synth Fallbacks, Raycast Occlusion LPF, Acoustic Volume Reverb & Multi-Window PIE Focus Router (TDD-007)"
+
+[dependencies]
+sag-kernel = { workspace = true }
+sag-assets = { workspace = true }
+sag-world = { workspace = true }
+kira = { workspace = true }
+glam = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

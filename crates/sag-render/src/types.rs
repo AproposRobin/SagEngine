@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -221,6 +221,84 @@ impl SpriteInstance2D {
             _pad: [0.0; 3],
         }
     }
+}
+
+/// Physical-pixel sub-rectangle of the window swapchain occupied by `DockTab::MainViewport`
+/// (`TDD-003` §2 & Risk #4: zero-blit central scissor hole).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ViewportRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ViewportRect {
+    /// Clamps this rect safely inside `[0..max_w, 0..max_h]` with at least `1x1` extent.
+    pub fn clamp_to_surface(self, max_w: u32, max_h: u32) -> Self {
+        let mw = max_w.max(1);
+        let mh = max_h.max(1);
+        let x = self.x.min(mw - 1);
+        let y = self.y.min(mh - 1);
+        let width = self.width.max(1).min(mw - x);
+        let height = self.height.max(1).min(mh - y);
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    pub fn aspect_ratio(self) -> f32 {
+        self.width.max(1) as f32 / self.height.max(1) as f32
+    }
+}
+
+/// Active 3D manipulation gizmo mode (`W` = Move, `E` = Rotate, `R` = Scale, `TDD-003` §1–§3).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GizmoModeKind {
+    Move,
+    Rotate,
+    Scale,
+}
+
+/// Hovered or dragged 3D gizmo handle highlighted in bright gold.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GizmoAxisId {
+    #[default]
+    None,
+    X,
+    Y,
+    Z,
+    XY,
+    XZ,
+    YZ,
+    Uniform,
+}
+
+/// Screen-constant 3D Transform Gizmo draw specification rendered post-scene with cleared depth.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GizmoDrawSpec {
+    pub origin: Vec3,
+    pub rotation: Quat,
+    pub world_scale: f32,
+    pub mode: GizmoModeKind,
+    pub active_axis: GizmoAxisId,
+}
+
+/// Rich semantic legend entry written to `semantic_legend.json` during `sag capture` (`TDD-002` §2).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticLegendEntry {
+    pub entity_id: u64,
+    pub slot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archetype_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
 }
 
 /// Wireframe / translucent bounding box overlay for Informative Volumes and debug zones.
